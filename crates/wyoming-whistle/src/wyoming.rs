@@ -1,6 +1,8 @@
 //! Wyoming Protocol framing, PCM audio normalization/resampling, and TCP server loop.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwap;
@@ -471,8 +473,17 @@ fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
 
 /// Active streaming transcription session for a single utterance.
 pub trait StreamingSession: Send + 'static {
-    /// Pushes 16 kHz mono `f32` PCM samples and runs any due interim decode passes.
-    fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta>;
+    /// Pushes 16 kHz mono `f32` PCM samples and runs any due interim decode passes,
+    /// cooperatively aborting with [`WhistleError::Cancelled`] if `cancel` is set.
+    fn push_pcm_f32(
+        &mut self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Vec<StreamDelta>, WhistleError>;
+
+    /// Appends 16 kHz mono `f32` PCM samples into the session buffer without
+    /// triggering an interim decode pass (used to flush tail audio before `finish`).
+    fn buffer_pcm_f32(&mut self, samples: &[f32]);
 
     /// Returns the cumulative confirmed transcript so far.
     fn confirmed_text(&self) -> &str;
@@ -569,11 +580,22 @@ impl Drop for WhistleStreamSession {
 }
 
 impl StreamingSession for WhistleStreamSession {
-    fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta> {
+    fn push_pcm_f32(
+        &mut self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> std::result::Result<Vec<StreamDelta>, WhistleError> {
         self.session
             .as_mut()
             .expect("stream session is always present until finish or drop")
-            .push_pcm_f32(samples)
+            .push_pcm_f32_cancellable(samples, cancel)
+    }
+
+    fn buffer_pcm_f32(&mut self, samples: &[f32]) {
+        self.session
+            .as_mut()
+            .expect("stream session is always present until finish or drop")
+            .buffer_pcm_f32(samples);
     }
 
     fn confirmed_text(&self) -> &str {
@@ -814,14 +836,57 @@ impl AudioFormat {
 const MAX_STREAM_PENDING_SAMPLES: usize =
     (MAX_AUDIO_SECONDS as usize) * (TARGET_SAMPLE_RATE as usize);
 
-type InterimTask = tokio::task::JoinHandle<(Box<dyn StreamingSession>, Vec<StreamDelta>)>;
+type InterimOutput = (
+    Box<dyn StreamingSession>,
+    std::result::Result<Vec<StreamDelta>, WhistleError>,
+);
+type InterimTask = tokio::task::JoinHandle<InterimOutput>;
+
+/// Returns `true` when both buffered audio length and real wall-clock elapsed time
+/// satisfy the streaming cadence thresholds, preventing wasted interim passes on
+/// fast bursts of pre-recorded or buffered audio.
+fn interim_pass_due(
+    pending_samples: usize,
+    has_run_pass: bool,
+    audio_started_at: Instant,
+    last_interim_started_at: Option<Instant>,
+    now: Instant,
+    config: &StreamConfig,
+) -> bool {
+    let threshold_ms = if has_run_pass {
+        config.step_interval_ms
+    } else {
+        config.min_audio_ms
+    };
+    let threshold_samples = ((threshold_ms * u64::from(TARGET_SAMPLE_RATE)) / 1000) as usize;
+    if pending_samples < threshold_samples {
+        return false;
+    }
+
+    let min_audio = Duration::from_millis(config.min_audio_ms);
+    if now.saturating_duration_since(audio_started_at) < min_audio {
+        return false;
+    }
+
+    if let Some(last_started) = last_interim_started_at {
+        let step_interval = Duration::from_millis(config.step_interval_ms);
+        if now.saturating_duration_since(last_started) < step_interval {
+            return false;
+        }
+    }
+
+    true
+}
 
 struct ActiveStream {
     session: Option<Box<dyn StreamingSession>>,
     in_flight: Option<InterimTask>,
+    interim_cancel: Arc<AtomicBool>,
     pending_pcm: Vec<f32>,
     remainder_bytes: Vec<u8>,
     total_samples: usize,
+    audio_started_at: Instant,
+    last_interim_started_at: Option<Instant>,
     has_run_pass: bool,
     started_emitted: bool,
     last_emitted_text: String,
@@ -848,9 +913,12 @@ impl ActiveStream {
         Self {
             session,
             in_flight: None,
+            interim_cancel: Arc::new(AtomicBool::new(false)),
             pending_pcm: Vec::new(),
             remainder_bytes: Vec::new(),
             total_samples: 0,
+            audio_started_at: Instant::now(),
+            last_interim_started_at: None,
             has_run_pass: false,
             started_emitted: false,
             last_emitted_text: String::new(),
@@ -930,13 +998,15 @@ impl ActiveStream {
             return;
         }
 
-        let threshold_ms = if self.has_run_pass {
-            state.streaming.engine.step_interval_ms
-        } else {
-            state.streaming.engine.min_audio_ms
-        };
-        let threshold_samples = ((threshold_ms * u64::from(TARGET_SAMPLE_RATE)) / 1000) as usize;
-        if self.pending_pcm.len() < threshold_samples {
+        let now = Instant::now();
+        if !interim_pass_due(
+            self.pending_pcm.len(),
+            self.has_run_pass,
+            self.audio_started_at,
+            self.last_interim_started_at,
+            now,
+            &state.streaming.engine,
+        ) {
             return;
         }
 
@@ -953,26 +1023,26 @@ impl ActiveStream {
             .take()
             .expect("session checked to be Some before taking");
         let chunk = std::mem::take(&mut self.pending_pcm);
+        self.interim_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.interim_cancel);
         self.has_run_pass = true;
+        self.last_interim_started_at = Some(now);
 
         self.in_flight = Some(tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let deltas = session.push_pcm_f32(&chunk);
-            (session, deltas)
+            let res = session.push_pcm_f32(&chunk, &cancel);
+            (session, res)
         }));
     }
 
     async fn handle_interim_result<W: AsyncWrite + Unpin>(
         &mut self,
-        result: std::result::Result<
-            (Box<dyn StreamingSession>, Vec<StreamDelta>),
-            tokio::task::JoinError,
-        >,
+        result: std::result::Result<InterimOutput, tokio::task::JoinError>,
         writer: &mut W,
     ) -> Result<()> {
         self.in_flight = None;
 
-        let (session, deltas) = match result {
+        let (session, push_res) = match result {
             Ok(pair) => pair,
             Err(err) => {
                 warn!(error = %err, "interim streaming task panicked");
@@ -984,6 +1054,18 @@ impl ActiveStream {
             self.language = Some(lang);
         }
         self.session = Some(session);
+
+        let deltas = match push_res {
+            Ok(deltas) => deltas,
+            Err(WhistleError::Cancelled) => {
+                debug!("interim streaming pass cancelled");
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(error = %err, "interim streaming pass failed");
+                return Ok(());
+            }
+        };
 
         for delta in deltas {
             if let Some(lang) = delta.language {
@@ -1022,11 +1104,22 @@ impl ActiveStream {
         writer: &mut W,
     ) -> Result<()> {
         if let Some(handle) = self.in_flight.take() {
+            self.interim_cancel.store(true, Ordering::Relaxed);
             match handle.await {
-                Ok((session, deltas)) => {
-                    for delta in deltas {
-                        if let Some(lang) = delta.language {
-                            self.language = Some(lang);
+                Ok((session, push_res)) => {
+                    match push_res {
+                        Ok(deltas) => {
+                            for delta in deltas {
+                                if let Some(lang) = delta.language {
+                                    self.language = Some(lang);
+                                }
+                            }
+                        }
+                        Err(WhistleError::Cancelled) => {
+                            debug!("cancelled in-flight interim streaming pass on audio-stop");
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "in-flight interim streaming pass failed during audio-stop");
                         }
                     }
                     if let Some(lang) = session.language() {
@@ -1039,6 +1132,7 @@ impl ActiveStream {
                 }
             }
         }
+        self.interim_cancel.store(false, Ordering::Relaxed);
 
         let (final_text, final_lang) = if self.total_samples < MIN_AUDIO_SAMPLES
             && !self.has_run_pass
@@ -1062,7 +1156,7 @@ impl ActiveStream {
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 if !tail.is_empty() {
-                    let _ = session.push_pcm_f32(&tail);
+                    session.buffer_pcm_f32(&tail);
                 }
                 session.finish()
             })
@@ -1110,6 +1204,7 @@ impl ActiveStream {
     }
 
     fn abort(mut self) {
+        self.interim_cancel.store(true, Ordering::Relaxed);
         if let Some(handle) = self.in_flight.take() {
             handle.abort();
         }
@@ -1119,6 +1214,7 @@ impl ActiveStream {
 
 impl Drop for ActiveStream {
     fn drop(&mut self) {
+        self.interim_cancel.store(true, Ordering::Relaxed);
         if let Some(handle) = self.in_flight.take() {
             handle.abort();
         }
@@ -1649,5 +1745,80 @@ mod tests {
             serde_json::from_str(std::str::from_utf8(&wire).unwrap().trim()).unwrap();
         assert_eq!(parsed["type"], "transcript-stop");
         assert!(parsed.get("data").is_none());
+    }
+
+    #[test]
+    fn wall_clock_pacing_blocks_fast_burst_and_allows_real_time_cadence() {
+        let cfg = StreamConfig {
+            min_audio_ms: 1000,
+            step_interval_ms: 1000,
+            ..StreamConfig::default()
+        };
+        let started = Instant::now();
+
+        // Fast burst: 3.75 s of audio delivered in 5 ms must NOT launch an interim pass.
+        assert!(!interim_pass_due(
+            60_000,
+            false,
+            started,
+            None,
+            started + Duration::from_millis(5),
+            &cfg,
+        ));
+        assert!(!interim_pass_due(
+            60_000,
+            false,
+            started,
+            None,
+            started + Duration::from_millis(999),
+            &cfg,
+        ));
+
+        // Real-time first pass: both sample cadence (16,000) and wall-clock (>= 1000 ms) met.
+        assert!(interim_pass_due(
+            16_000,
+            false,
+            started,
+            None,
+            started + Duration::from_millis(1000),
+            &cfg,
+        ));
+
+        // Wall-clock satisfied, but sample threshold not yet met.
+        assert!(!interim_pass_due(
+            15_999,
+            false,
+            started,
+            None,
+            started + Duration::from_millis(1500),
+            &cfg,
+        ));
+
+        // Subsequent passes require both step_interval_ms wall-clock and sample cadence.
+        let first_started = started + Duration::from_millis(1000);
+        assert!(!interim_pass_due(
+            16_000,
+            true,
+            started,
+            Some(first_started),
+            first_started + Duration::from_millis(999),
+            &cfg,
+        ));
+        assert!(!interim_pass_due(
+            15_999,
+            true,
+            started,
+            Some(first_started),
+            first_started + Duration::from_millis(1000),
+            &cfg,
+        ));
+        assert!(interim_pass_due(
+            16_000,
+            true,
+            started,
+            Some(first_started),
+            first_started + Duration::from_millis(1000),
+            &cfg,
+        ));
     }
 }

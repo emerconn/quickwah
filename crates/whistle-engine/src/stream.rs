@@ -8,9 +8,11 @@
 //!   `window_overlap_ms` tail retention and 1..=3 word boundary deduplication
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::audio;
+use crate::beam;
 use crate::{
     InferenceWorkspace, Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, Result,
     TranscribeOptions, Transcript, WhistleError, WhistleModel,
@@ -21,6 +23,12 @@ pub const MIN_STEP_INTERVAL_MS: u64 = 250;
 
 /// Maximum allowed `max_window_ms` (30 s Whistle single-pass limit).
 pub const MAX_WINDOW_MS: u64 = 30_000;
+
+/// Default decoder layer count for lightweight interim passes (`4`).
+pub const DEFAULT_INTERIM_LAYERS: Option<usize> = Some(4);
+
+/// Default beam width for lightweight interim passes (`1`, greedy decode).
+pub const DEFAULT_INTERIM_BEAM_SIZE: usize = 1;
 
 /// Samples per millisecond at 16 kHz.
 const SAMPLES_PER_MS: usize = audio::SAMPLE_RATE / 1000;
@@ -42,6 +50,16 @@ pub struct StreamConfig {
     pub max_window_ms: u64,
     /// Tail audio overlap (ms) retained across a window roll (default: `1500`).
     pub window_overlap_ms: u64,
+    /// Optional reduced decoder layer count for interim passes (default: `Some(4)`).
+    ///
+    /// Clamped to `min(opts.layers, interim_layers)` at runtime. Must be in `2..=8` when `Some`;
+    /// `None` runs interim passes at full `opts.layers`.
+    pub interim_layers: Option<usize>,
+    /// Beam width for interim passes (default: `1`, greedy decode; must be `>= 1`).
+    ///
+    /// Final passes (`finish` / `finish_with_workspace`) always run at full `opts.layers` and
+    /// full beam width (`5`).
+    pub interim_beam_size: usize,
 }
 
 impl Default for StreamConfig {
@@ -51,6 +69,8 @@ impl Default for StreamConfig {
             step_interval_ms: 1000,
             max_window_ms: 28_000,
             window_overlap_ms: 1500,
+            interim_layers: DEFAULT_INTERIM_LAYERS,
+            interim_beam_size: DEFAULT_INTERIM_BEAM_SIZE,
         }
     }
 }
@@ -75,6 +95,18 @@ impl StreamConfig {
                 "window_overlap_ms {} must be < max_window_ms {}",
                 self.window_overlap_ms, self.max_window_ms
             )));
+        }
+        if let Some(layers) = self.interim_layers
+            && !(MIN_DECODER_LAYERS..=MAX_DECODER_LAYERS).contains(&layers)
+        {
+            return Err(WhistleError::InvalidStreamConfig(format!(
+                "interim_layers {layers} must be in {MIN_DECODER_LAYERS}..={MAX_DECODER_LAYERS}"
+            )));
+        }
+        if self.interim_beam_size == 0 {
+            return Err(WhistleError::InvalidStreamConfig(
+                "interim_beam_size must be >= 1".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -126,12 +158,16 @@ pub struct StreamSession {
     step_interval_samples: usize,
     max_window_samples: usize,
     window_overlap_samples: usize,
+    interim_layers: usize,
+    interim_beam_size: usize,
 
     window_buf: Vec<f32>,
+    overflow_buf: Vec<f32>,
     samples_since_last_pass: usize,
     total_samples_pushed: u64,
     has_decoded_in_window: bool,
     has_rolled: bool,
+    last_pass_was_full_quality: bool,
 
     detected_language: Option<Language>,
     agreement: AgreementState,
@@ -160,6 +196,10 @@ impl StreamSession {
         let step_interval_samples = ms_to_samples(config.step_interval_ms);
         let max_window_samples = ms_to_samples(config.max_window_ms).min(audio::MAX_AUDIO_SAMPLES);
         let window_overlap_samples = ms_to_samples(config.window_overlap_ms);
+        let interim_layers = config
+            .interim_layers
+            .map_or(opts.layers, |l| opts.layers.min(l));
+        let interim_beam_size = config.interim_beam_size;
         let initial_cap = max_window_samples.min(64_000);
         let detected_language = opts.language;
 
@@ -171,11 +211,15 @@ impl StreamSession {
             step_interval_samples,
             max_window_samples,
             window_overlap_samples,
+            interim_layers,
+            interim_beam_size,
             window_buf: Vec::with_capacity(initial_cap),
+            overflow_buf: Vec::new(),
             samples_since_last_pass: 0,
             total_samples_pushed: 0,
             has_decoded_in_window: false,
             has_rolled: false,
+            last_pass_was_full_quality: false,
             detected_language,
             agreement: AgreementState::default(),
             last_pass_text: String::new(),
@@ -185,9 +229,161 @@ impl StreamSession {
 
     /// Appends 16 kHz mono `i16` PCM samples and runs any due decode passes or window rolls.
     pub fn push_pcm_i16(&mut self, samples: &[i16]) -> Vec<StreamDelta> {
-        let mut deltas = Vec::new();
+        self.push_pcm_i16_inner(samples, None)
+            .expect("uncancellable push_pcm_i16 cannot be cancelled")
+    }
+
+    /// Appends 16 kHz mono `i16` PCM samples and runs any due decode passes or window rolls,
+    /// cooperatively aborting with [`WhistleError::Cancelled`] if `cancel` becomes `true`.
+    ///
+    /// When cancelled mid-pass, all pushed samples remain buffered in this session and
+    /// `confirmed_text` / workspace state stay valid so [`Self::finish_with_workspace`]
+    /// can be called immediately afterwards.
+    pub fn push_pcm_i16_cancellable(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<StreamDelta>> {
+        self.push_pcm_i16_inner(samples, Some(cancel))
+    }
+
+    /// Appends 16 kHz mono `f32` PCM samples (in `[-1.0, 1.0]`) and runs any due decode passes
+    /// or window rolls.
+    pub fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta> {
+        self.push_pcm_f32_inner(samples, None)
+            .expect("uncancellable push_pcm_f32 cannot be cancelled")
+    }
+
+    /// Appends 16 kHz mono `f32` PCM samples (in `[-1.0, 1.0]`) and runs any due decode passes
+    /// or window rolls, cooperatively aborting with [`WhistleError::Cancelled`] if `cancel`
+    /// becomes `true`.
+    ///
+    /// When cancelled mid-pass, all pushed samples remain buffered in this session and
+    /// `confirmed_text` / workspace state stay valid so [`Self::finish_with_workspace`]
+    /// can be called immediately afterwards.
+    pub fn push_pcm_f32_cancellable(
+        &mut self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<StreamDelta>> {
+        self.push_pcm_f32_inner(samples, Some(cancel))
+    }
+
+    /// Buffers 16 kHz mono `i16` PCM samples without running interim passes.
+    ///
+    /// If the buffered audio reaches `max_window_ms`, a full-quality window roll is still
+    /// performed so utterances longer than 30 s remain valid for [`Self::finish_with_workspace`].
+    pub fn buffer_pcm_i16(&mut self, samples: &[i16]) {
+        let _ = self.flush_overflow_into_window(None, None);
+        let mut offset = 0usize;
+        while offset < samples.len() {
+            if self.window_buf.len() >= self.max_window_samples {
+                let _ = self.roll_full_window(None);
+            }
+            let space = self
+                .max_window_samples
+                .saturating_sub(self.window_buf.len());
+            let take = (samples.len() - offset).min(space);
+            self.window_buf.extend(
+                samples[offset..offset + take]
+                    .iter()
+                    .map(|&s| f32::from(s) / 32768.0),
+            );
+            if take > 0 {
+                self.samples_since_last_pass += take;
+                self.total_samples_pushed += take as u64;
+                self.last_pass_was_full_quality = false;
+            }
+            offset += take;
+        }
+    }
+
+    /// Buffers 16 kHz mono `f32` PCM samples without running interim passes.
+    ///
+    /// If the buffered audio reaches `max_window_ms`, a full-quality window roll is still
+    /// performed so utterances longer than 30 s remain valid for [`Self::finish_with_workspace`].
+    pub fn buffer_pcm_f32(&mut self, samples: &[f32]) {
+        let _ = self.flush_overflow_into_window(None, None);
+        let mut offset = 0usize;
+        while offset < samples.len() {
+            if self.window_buf.len() >= self.max_window_samples {
+                let _ = self.roll_full_window(None);
+            }
+            let space = self
+                .max_window_samples
+                .saturating_sub(self.window_buf.len());
+            let take = (samples.len() - offset).min(space);
+            self.window_buf
+                .extend_from_slice(&samples[offset..offset + take]);
+            if take > 0 {
+                self.samples_since_last_pass += take;
+                self.total_samples_pushed += take as u64;
+                self.last_pass_was_full_quality = false;
+            }
+            offset += take;
+        }
+    }
+
+    fn flush_overflow_into_window(
+        &mut self,
+        mut deltas: Option<&mut Vec<StreamDelta>>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if self.overflow_buf.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.overflow_buf);
         let mut offset = 0usize;
 
+        while offset < pending.len() {
+            if self.window_buf.len() >= self.max_window_samples {
+                match self.roll_full_window(cancel) {
+                    Ok(Some(delta)) => {
+                        if let Some(d) = deltas.as_deref_mut() {
+                            d.push(delta);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(WhistleError::Cancelled) => {
+                        self.overflow_buf.extend_from_slice(&pending[offset..]);
+                        return Err(WhistleError::Cancelled);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            let space = self
+                .max_window_samples
+                .saturating_sub(self.window_buf.len());
+            let take = (pending.len() - offset).min(space);
+            self.window_buf
+                .extend_from_slice(&pending[offset..offset + take]);
+            if take > 0 {
+                self.samples_since_last_pass += take;
+                self.total_samples_pushed += take as u64;
+                self.last_pass_was_full_quality = false;
+            }
+            offset += take;
+        }
+
+        Ok(())
+    }
+
+    fn push_pcm_i16_inner(
+        &mut self,
+        samples: &[i16],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<StreamDelta>> {
+        let mut deltas = Vec::new();
+        if let Err(err) = self.flush_overflow_into_window(Some(&mut deltas), cancel) {
+            if matches!(err, WhistleError::Cancelled) {
+                self.overflow_buf
+                    .extend(samples.iter().map(|&s| f32::from(s) / 32768.0));
+            }
+            return Err(err);
+        }
+
+        let mut offset = 0usize;
         while offset < samples.len() {
             let space = self
                 .max_window_samples
@@ -198,22 +394,39 @@ impl StreamSession {
                     .iter()
                     .map(|&s| f32::from(s) / 32768.0),
             );
-            self.samples_since_last_pass += take;
-            self.total_samples_pushed += take as u64;
+            if take > 0 {
+                self.samples_since_last_pass += take;
+                self.total_samples_pushed += take as u64;
+                self.last_pass_was_full_quality = false;
+            }
             offset += take;
 
-            self.maybe_step_or_roll(&mut deltas);
+            if let Err(err) = self.maybe_step_or_roll(&mut deltas, cancel) {
+                if matches!(err, WhistleError::Cancelled) && offset < samples.len() {
+                    self.overflow_buf
+                        .extend(samples[offset..].iter().map(|&s| f32::from(s) / 32768.0));
+                }
+                return Err(err);
+            }
         }
 
-        deltas
+        Ok(deltas)
     }
 
-    /// Appends 16 kHz mono `f32` PCM samples (in `[-1.0, 1.0]`) and runs any due decode passes
-    /// or window rolls.
-    pub fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta> {
+    fn push_pcm_f32_inner(
+        &mut self,
+        samples: &[f32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<StreamDelta>> {
         let mut deltas = Vec::new();
-        let mut offset = 0usize;
+        if let Err(err) = self.flush_overflow_into_window(Some(&mut deltas), cancel) {
+            if matches!(err, WhistleError::Cancelled) {
+                self.overflow_buf.extend_from_slice(samples);
+            }
+            return Err(err);
+        }
 
+        let mut offset = 0usize;
         while offset < samples.len() {
             let space = self
                 .max_window_samples
@@ -221,14 +434,22 @@ impl StreamSession {
             let take = (samples.len() - offset).min(space);
             self.window_buf
                 .extend_from_slice(&samples[offset..offset + take]);
-            self.samples_since_last_pass += take;
-            self.total_samples_pushed += take as u64;
+            if take > 0 {
+                self.samples_since_last_pass += take;
+                self.total_samples_pushed += take as u64;
+                self.last_pass_was_full_quality = false;
+            }
             offset += take;
 
-            self.maybe_step_or_roll(&mut deltas);
+            if let Err(err) = self.maybe_step_or_roll(&mut deltas, cancel) {
+                if matches!(err, WhistleError::Cancelled) && offset < samples.len() {
+                    self.overflow_buf.extend_from_slice(&samples[offset..]);
+                }
+                return Err(err);
+            }
         }
 
-        deltas
+        Ok(deltas)
     }
 
     /// Returns the cumulative confirmed (immutable) transcript text so far.
@@ -251,9 +472,52 @@ impl StreamSession {
 
     /// Finalizes the stream, returning both the full [`Transcript`] and the reusable
     /// [`InferenceWorkspace`].
+    ///
+    /// On single-window utterances (no window rolls occurred), returns the clean full-quality
+    /// (`opts.layers`, full beam) transcript directly without interim punctuation pollution.
+    /// When window rolls occurred (`> max_window_ms`), stitches the clean rolled-off prefix
+    /// with the full-quality final window transcript.
     pub fn finish_with_workspace(mut self) -> Result<(Transcript, InferenceWorkspace)> {
-        if self.total_samples_pushed >= MIN_FINISH_AUDIO_SAMPLES as u64 {
-            if self.samples_since_last_pass > 0 {
+        self.flush_overflow_into_window(None, None)?;
+
+        if self.total_samples_pushed < MIN_FINISH_AUDIO_SAMPLES as u64 {
+            let language = self
+                .detected_language
+                .or(self.opts.language)
+                .unwrap_or(Language::En);
+            return Ok((
+                Transcript {
+                    text: String::new(),
+                    language,
+                    tokens: Vec::new(),
+                },
+                self.ws,
+            ));
+        }
+
+        if self.has_rolled && self.window_buf.len() < MIN_FINISH_AUDIO_SAMPLES {
+            let text = self.agreement.rolled_text;
+            let language = self
+                .detected_language
+                .or(self.opts.language)
+                .unwrap_or(Language::En);
+            let tokens = if text.is_empty() {
+                Vec::new()
+            } else {
+                self.model.cact().tokenizer.encode(&text)
+            };
+            return Ok((
+                Transcript {
+                    text,
+                    language,
+                    tokens,
+                },
+                self.ws,
+            ));
+        }
+
+        let (final_text, final_tokens) =
+            if self.samples_since_last_pass > 0 || !self.last_pass_was_full_quality {
                 let transcript =
                     self.model
                         .transcribe(&self.window_buf, &self.opts, &mut self.ws)?;
@@ -261,23 +525,30 @@ impl StreamSession {
                     self.detected_language = Some(transcript.language);
                     self.opts.language = Some(transcript.language);
                 }
-                let _ = self.agreement.apply_pass(&transcript.text, true);
-                self.last_pass_text = transcript.text;
-                self.last_pass_tokens = transcript.tokens;
+                (transcript.text, transcript.tokens)
             } else {
-                let _ = self.agreement.commit_pending();
-            }
-        }
+                (self.last_pass_text, self.last_pass_tokens)
+            };
 
-        let text = self.agreement.confirmed_text;
         let language = self
             .detected_language
             .or(self.opts.language)
             .unwrap_or(Language::En);
+
+        if !self.has_rolled {
+            return Ok((
+                Transcript {
+                    text: final_text,
+                    language,
+                    tokens: final_tokens,
+                },
+                self.ws,
+            ));
+        }
+
+        let text = self.agreement.stitch_final_window(&final_text);
         let tokens = if text.is_empty() {
             Vec::new()
-        } else if !self.has_rolled && text == self.last_pass_text {
-            self.last_pass_tokens
         } else {
             self.model.cact().tokenizer.encode(&text)
         };
@@ -298,26 +569,16 @@ impl StreamSession {
         self.ws
     }
 
-    fn maybe_step_or_roll(&mut self, deltas: &mut Vec<StreamDelta>) {
+    fn maybe_step_or_roll(
+        &mut self,
+        deltas: &mut Vec<StreamDelta>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         if self.window_buf.len() >= self.max_window_samples {
-            if self.samples_since_last_pass > 0 {
-                if let Some(delta) = self.run_pass(true) {
-                    deltas.push(delta);
-                }
-            } else {
-                let committed = self.agreement.commit_pending();
-                if !committed.is_empty() {
-                    deltas.push(StreamDelta {
-                        committed,
-                        confirmed_text: self.agreement.confirmed_text().to_owned(),
-                        pending: String::new(),
-                        language: self.detected_language,
-                        pass_ms: 0,
-                    });
-                }
+            if let Some(delta) = self.roll_full_window(cancel)? {
+                deltas.push(delta);
             }
-            self.roll_window();
-            return;
+            return Ok(());
         }
 
         let should_decode = if self.has_decoded_in_window {
@@ -329,23 +590,68 @@ impl StreamSession {
             self.window_buf.len() >= self.min_audio_samples
         };
 
-        if should_decode && let Some(delta) = self.run_pass(false) {
+        if should_decode && let Some(delta) = self.run_pass(false, false, cancel)? {
             deltas.push(delta);
         }
+        Ok(())
     }
 
-    fn run_pass(&mut self, commit_all: bool) -> Option<StreamDelta> {
+    fn roll_full_window(&mut self, cancel: Option<&AtomicBool>) -> Result<Option<StreamDelta>> {
+        let delta = if self.samples_since_last_pass > 0 || !self.last_pass_was_full_quality {
+            self.run_pass(true, true, cancel)?
+        } else {
+            let committed = self.agreement.commit_pending();
+            if committed.is_empty() {
+                None
+            } else {
+                Some(StreamDelta {
+                    committed,
+                    confirmed_text: self.agreement.confirmed_text().to_owned(),
+                    pending: String::new(),
+                    language: self.detected_language,
+                    pass_ms: 0,
+                })
+            }
+        };
+        self.roll_window();
+        Ok(delta)
+    }
+
+    fn run_pass(
+        &mut self,
+        commit_all: bool,
+        full_quality: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<StreamDelta>> {
+        let (pass_layers, pass_beam_size) = if full_quality {
+            (self.opts.layers, beam::BEAM_WIDTH)
+        } else {
+            (self.interim_layers, self.interim_beam_size)
+        };
+        let pass_opts = TranscribeOptions {
+            language: self.opts.language,
+            layers: pass_layers,
+            keywords: self.opts.keywords.clone(),
+        };
+
         let start = Instant::now();
-        let Ok(transcript) = self
-            .model
-            .transcribe(&self.window_buf, &self.opts, &mut self.ws)
-        else {
-            return None;
+        let transcript = match self.model.transcribe_internal(
+            &self.window_buf,
+            &pass_opts,
+            pass_beam_size,
+            &mut self.ws,
+            cancel,
+        ) {
+            Ok(t) => t,
+            Err(WhistleError::Cancelled) => return Err(WhistleError::Cancelled),
+            Err(_) => return Ok(None),
         };
         let pass_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         self.samples_since_last_pass = 0;
         self.has_decoded_in_window = true;
+        self.last_pass_was_full_quality =
+            pass_layers == self.opts.layers && pass_beam_size == beam::BEAM_WIDTH;
 
         if !transcript.text.trim().is_empty() && self.detected_language.is_none() {
             self.detected_language = Some(transcript.language);
@@ -356,17 +662,18 @@ impl StreamSession {
         self.last_pass_text = transcript.text;
         self.last_pass_tokens = transcript.tokens;
 
-        Some(StreamDelta {
+        Ok(Some(StreamDelta {
             committed,
             confirmed_text: self.agreement.confirmed_text().to_owned(),
             pending,
             language: self.detected_language,
             pass_ms,
-        })
+        }))
     }
 
     fn roll_window(&mut self) {
-        self.agreement.on_window_roll();
+        self.agreement
+            .on_window_roll_with_text(&self.last_pass_text);
 
         if self.window_overlap_samples == 0 {
             self.window_buf.clear();
@@ -377,6 +684,9 @@ impl StreamSession {
 
         self.samples_since_last_pass = 0;
         self.has_decoded_in_window = false;
+        self.last_pass_was_full_quality = false;
+        self.last_pass_text.clear();
+        self.last_pass_tokens.clear();
         self.has_rolled = true;
     }
 }
@@ -386,6 +696,8 @@ impl StreamSession {
 struct AgreementState {
     confirmed_words: Vec<String>,
     confirmed_text: String,
+    rolled_words: Vec<String>,
+    rolled_text: String,
     prev_words: Vec<String>,
     committed_in_window: usize,
     roll_boundary_tail: Vec<String>,
@@ -456,6 +768,7 @@ impl AgreementState {
         newly
     }
 
+    #[cfg(test)]
     fn on_window_roll(&mut self) {
         let keep = self.confirmed_words.len().min(MAX_OVERLAP_DEDUP_WORDS);
         self.roll_boundary_tail.clear();
@@ -463,6 +776,57 @@ impl AgreementState {
             .extend_from_slice(&self.confirmed_words[self.confirmed_words.len() - keep..]);
         self.prev_words.clear();
         self.committed_in_window = 0;
+    }
+
+    fn on_window_roll_with_text(&mut self, full_window_text: &str) {
+        let raw_words: Vec<&str> = full_window_text.split_whitespace().collect();
+        let skip = if self.roll_boundary_tail.is_empty() {
+            0
+        } else {
+            overlap_prefix_len(&self.roll_boundary_tail, &raw_words)
+        };
+        let new_words: Vec<String> = raw_words[skip..].iter().map(|&w| w.to_owned()).collect();
+        if !new_words.is_empty() {
+            let joined = new_words.join(" ");
+            if !self.rolled_text.is_empty() {
+                self.rolled_text.push(' ');
+            }
+            self.rolled_text.push_str(&joined);
+            self.rolled_words.extend(new_words);
+        }
+
+        let keep = self.rolled_words.len().min(MAX_OVERLAP_DEDUP_WORDS);
+        self.roll_boundary_tail.clear();
+        self.roll_boundary_tail
+            .extend_from_slice(&self.rolled_words[self.rolled_words.len() - keep..]);
+        self.prev_words.clear();
+        self.committed_in_window = 0;
+    }
+
+    fn stitch_final_window(&self, final_window_text: &str) -> String {
+        let raw_words: Vec<&str> = final_window_text.split_whitespace().collect();
+        let skip = if self.roll_boundary_tail.is_empty() {
+            0
+        } else {
+            overlap_prefix_len(&self.roll_boundary_tail, &raw_words)
+        };
+        let tail = if skip == 0 {
+            final_window_text.trim().to_owned()
+        } else {
+            raw_words[skip..].join(" ")
+        };
+        match (self.rolled_text.is_empty(), tail.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => self.rolled_text.clone(),
+            (true, false) => tail,
+            (false, false) => {
+                let mut out = String::with_capacity(self.rolled_text.len() + 1 + tail.len());
+                out.push_str(&self.rolled_text);
+                out.push(' ');
+                out.push_str(&tail);
+                out
+            }
+        }
     }
 
     fn append_confirmed(&mut self, words: &[String]) -> String {
@@ -533,6 +897,8 @@ mod tests {
         assert_eq!(cfg.step_interval_ms, 1000);
         assert_eq!(cfg.max_window_ms, 28_000);
         assert_eq!(cfg.window_overlap_ms, 1500);
+        assert_eq!(cfg.interim_layers, Some(4));
+        assert_eq!(cfg.interim_beam_size, 1);
         assert!(cfg.validate().is_ok());
 
         // Boundary valid values
@@ -542,10 +908,50 @@ mod tests {
                 step_interval_ms: 250,
                 max_window_ms: 30_000,
                 window_overlap_ms: 29_999,
+                interim_layers: Some(2),
+                interim_beam_size: 1,
             }
             .validate()
             .is_ok()
         );
+        assert!(
+            StreamConfig {
+                interim_layers: Some(8),
+                interim_beam_size: 5,
+                ..StreamConfig::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            StreamConfig {
+                interim_layers: None,
+                interim_beam_size: 1,
+                ..StreamConfig::default()
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // interim_layers outside 2..=8
+        for bad in [0usize, 1, 9] {
+            let err = StreamConfig {
+                interim_layers: Some(bad),
+                ..StreamConfig::default()
+            }
+            .validate()
+            .expect_err("interim_layers outside 2..=8 must fail");
+            assert!(matches!(err, WhistleError::InvalidStreamConfig(_)));
+        }
+
+        // interim_beam_size == 0
+        let err = StreamConfig {
+            interim_beam_size: 0,
+            ..StreamConfig::default()
+        }
+        .validate()
+        .expect_err("interim_beam_size == 0 must fail");
+        assert!(matches!(err, WhistleError::InvalidStreamConfig(_)));
 
         // step_interval_ms < 250
         let err = StreamConfig {
@@ -719,5 +1125,21 @@ mod tests {
         assert_eq!(committed, "hello world");
         assert_eq!(st.confirmed_text(), "hello world");
         assert_eq!(st.commit_pending(), "");
+    }
+
+    #[test]
+    fn rolled_window_stitch_final_window_preserves_clean_punctuation() {
+        let mut st = AgreementState::default();
+        // Noisy interim passes in window 1
+        let _ = st.apply_pass("And so, my fellow Americans.", false);
+        let _ = st.apply_pass("And so, my fellow Americans. Ask not", false);
+        // Clean full-quality window 1 text recorded at roll
+        st.on_window_roll_with_text("And so my fellow Americans, ask not what your country");
+        // Clean full-quality final window 2 text with 2-word overlap
+        let stitched = st.stitch_final_window("your country can do for you.");
+        assert_eq!(
+            stitched,
+            "And so my fellow Americans, ask not what your country can do for you."
+        );
     }
 }

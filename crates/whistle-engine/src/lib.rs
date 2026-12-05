@@ -15,6 +15,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Minimum supported decoder layer count for dynamic depth execution.
 pub const MIN_DECODER_LAYERS: usize = 2;
@@ -146,6 +147,10 @@ pub enum WhistleError {
     /// Feature or pipeline stage not yet implemented.
     #[error("not yet implemented: {0}")]
     NotImplemented(&'static str),
+
+    /// Transcription was cancelled via a cooperative cancellation flag.
+    #[error("transcription cancelled")]
+    Cancelled,
 }
 
 pub use keywords::{KeywordAutomaton, KeywordState};
@@ -272,6 +277,33 @@ impl WhistleModel {
         opts: &TranscribeOptions,
         ws: &mut InferenceWorkspace,
     ) -> Result<Transcript> {
+        self.transcribe_internal(pcm_16k_f32, opts, beam::BEAM_WIDTH, ws, None)
+    }
+
+    /// Transcribes 16 kHz mono `f32` PCM audio with cooperative cancellation.
+    ///
+    /// Periodically checks `cancel` between encoder blocks and decoder beam steps,
+    /// returning [`WhistleError::Cancelled`] promptly when `cancel` becomes `true`.
+    pub fn transcribe_cancellable(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+        ws: &mut InferenceWorkspace,
+        cancel: &AtomicBool,
+    ) -> Result<Transcript> {
+        self.transcribe_internal(pcm_16k_f32, opts, beam::BEAM_WIDTH, ws, Some(cancel))
+    }
+
+    /// Internal transcription entry point supporting configurable beam width and
+    /// optional cooperative cancellation.
+    pub(crate) fn transcribe_internal(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+        beam_size: usize,
+        ws: &mut InferenceWorkspace,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Transcript> {
         if !(MIN_DECODER_LAYERS..=MAX_DECODER_LAYERS).contains(&opts.layers) {
             return Err(WhistleError::InvalidLayerCount {
                 requested: opts.layers,
@@ -286,6 +318,9 @@ impl WhistleModel {
                 audio::MAX_AUDIO_SAMPLES
             )));
         }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(WhistleError::Cancelled);
+        }
 
         let features = self
             .frontend
@@ -298,18 +333,31 @@ impl WhistleModel {
             });
         }
 
-        let (enc_out, t_enc) =
-            encoder::encode_mel(&self.cact, &features.mel, features.frames, &mut ws.encoder);
-        let cross = encoder::prepare_cross_attention(&self.cact, &enc_out, t_enc, &mut ws.encoder);
+        let (enc_out, t_enc) = encoder::encode_mel_cancellable(
+            &self.cact,
+            &features.mel,
+            features.frames,
+            &mut ws.encoder,
+            cancel,
+        )?;
+        let cross = encoder::prepare_cross_attention_cancellable(
+            &self.cact,
+            &enc_out,
+            t_enc,
+            &mut ws.encoder,
+            cancel,
+        )?;
 
-        Ok(beam::beam_search(
+        beam::beam_search_with_config(
             &self.cact,
             &cross,
             opts.language,
             opts.layers,
+            beam_size,
             opts.keywords.as_deref(),
             &mut ws.decoder,
-        ))
+            cancel,
+        )
     }
 
     /// Computes encoder audio embeddings from 16 kHz mono `f32` PCM audio.

@@ -1,5 +1,7 @@
 //! Convolutional stem, 8-block macaron encoder, and decoder cross-attention K/V pre-projection.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::audio::MEL_BINS;
 use crate::cact::{CactModel, QMat};
 use crate::kernels::{
@@ -7,6 +9,15 @@ use crate::kernels::{
     mhc_finish, qmat_vec, rope_inplace, sigmoid, silu, softmax_inplace, zc_rms_norm,
     zc_rms_norm_inplace,
 };
+use crate::{Result, WhistleError};
+
+#[inline]
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(WhistleError::Cancelled);
+    }
+    Ok(())
+}
 
 /// Reusable scratch buffers for the convolutional stem and 8-block encoder.
 #[derive(Debug, Default)]
@@ -61,9 +72,25 @@ pub fn encode_mel(
     mel_frames: usize,
     ws: &mut EncoderWorkspace,
 ) -> (Vec<f32>, usize) {
+    encode_mel_cancellable(model, mel, mel_frames, ws, None)
+        .expect("uncancellable encode_mel cannot be cancelled")
+}
+
+/// Runs the 3-stage convolutional stem and 8-block macaron encoder on CMVN log-mel features,
+/// checking `cancel` between encoder blocks and returning [`WhistleError::Cancelled`] if set.
+pub fn encode_mel_cancellable(
+    model: &CactModel,
+    mel: &[f32],
+    mel_frames: usize,
+    ws: &mut EncoderWorkspace,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<f32>, usize)> {
+    check_cancelled(cancel)?;
+
     let d_model = model.header.d_model;
     let lanes = model.manifest.enc_lanes;
     let t_enc = run_stem(model, mel, mel_frames, ws);
+    check_cancelled(cancel)?;
 
     // Replicate stem output (in ws.u[0..t_enc * d_model]) into all 4 mHC lanes.
     ws.stream.resize(t_enc * lanes * d_model, 0.0);
@@ -75,7 +102,7 @@ pub fn encode_mel(
         }
     }
 
-    run_encoder_blocks(model, t_enc, ws);
+    run_encoder_blocks(model, t_enc, ws, cancel)?;
 
     // Stack exit: mean across 4 lanes -> ZCRMSNorm(..., encoder.final_norm)
     let mut out = vec![0.0f32; t_enc * d_model];
@@ -93,7 +120,7 @@ pub fn encode_mel(
         zc_rms_norm_inplace(dst, &model.encoder_final_norm);
     }
 
-    (out, t_enc)
+    Ok((out, t_enc))
 }
 
 /// Pre-projects decoder cross-attention K and V for all 8 decoder layers once per clip.
@@ -104,6 +131,21 @@ pub fn prepare_cross_attention(
     t_enc: usize,
     ws: &mut EncoderWorkspace,
 ) -> CrossAttentionCache {
+    prepare_cross_attention_cancellable(model, enc_out, t_enc, ws, None)
+        .expect("uncancellable prepare_cross_attention cannot be cancelled")
+}
+
+/// Pre-projects decoder cross-attention K and V for all 8 decoder layers once per clip,
+/// checking `cancel` periodically and returning [`WhistleError::Cancelled`] if set.
+pub fn prepare_cross_attention_cancellable(
+    model: &CactModel,
+    enc_out: &[f32],
+    t_enc: usize,
+    ws: &mut EncoderWorkspace,
+    cancel: Option<&AtomicBool>,
+) -> Result<CrossAttentionCache> {
+    check_cancelled(cancel)?;
+
     let mmap = model.raw_bytes();
     let d_model = model.header.d_model;
     let num_heads = model.header.num_heads;
@@ -139,6 +181,9 @@ pub fn prepare_cross_attention(
     let mut v_layers = vec![vec![0.0f32; t_enc * v_stride]; num_layers];
 
     for t in 0..t_enc {
+        if t % 32 == 0 {
+            check_cancelled(cancel)?;
+        }
         let mem_t = &ws.cross_mem[t * d_model..(t + 1) * d_model];
         ws.quant
             .set(mem_t, model.cross_attn_blocks[0].k_proj.group_size);
@@ -161,11 +206,11 @@ pub fn prepare_cross_attention(
         }
     }
 
-    CrossAttentionCache {
+    Ok(CrossAttentionCache {
         frames: t_enc,
         k: k_layers,
         v: v_layers,
-    }
+    })
 }
 
 /// Runs the 3-stage convolutional stem and writes `[t_enc, d_model]` into `ws.u`.
@@ -309,7 +354,12 @@ fn run_stem_dw_pw(
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_encoder_blocks(model: &CactModel, t_enc: usize, ws: &mut EncoderWorkspace) {
+fn run_encoder_blocks(
+    model: &CactModel,
+    t_enc: usize,
+    ws: &mut EncoderWorkspace,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let mmap = model.raw_bytes();
     let d_model = model.header.d_model;
     let lanes = model.manifest.enc_lanes;
@@ -344,6 +394,8 @@ fn run_encoder_blocks(model: &CactModel, t_enc: usize, ws: &mut EncoderWorkspace
     ws.cv_buf.resize(d_model, 0.0);
 
     for (l, blk) in model.encoder_blocks.iter().enumerate() {
+        check_cancelled(cancel)?;
+
         // 1. mhc.begin(l) + 2. half-step Hadamard MLP 0
         for t in 0..t_enc {
             let stream_t = &ws.stream[t * lanes * d_model..(t + 1) * lanes * d_model];
@@ -446,6 +498,7 @@ fn run_encoder_blocks(model: &CactModel, t_enc: usize, ws: &mut EncoderWorkspace
         }
 
         // 4. Convolution Module
+        check_cancelled(cancel)?;
         for t in 0..t_enc {
             let h_t = &ws.h[t * d_model..(t + 1) * d_model];
             zc_rms_norm(h_t, &blk.conv_norm, &mut ws.norm_buf);
@@ -506,4 +559,6 @@ fn run_encoder_blocks(model: &CactModel, t_enc: usize, ws: &mut EncoderWorkspace
             mhc_finish(stream_t, h_t, u_t, &ws.steps[t], d_model);
         }
     }
+
+    Ok(())
 }

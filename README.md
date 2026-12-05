@@ -4,10 +4,11 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 
 Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container with `whistle.cact` baked into its own cached layer, runtime-dispatched SIMD (**AVX2+FMA**, **SSSE3/SSE4.1** for non-AVX CPUs like Celeron J4125, and **ARM64 NEON/dotprod**), live Wyoming transcript streaming, and Home Assistant WebSocket keyword biasing.
 
-## Live Streaming & Long-Form Audio (`v0.2.0`)
+## Live Streaming & Long-Form Audio (`v0.2.1`)
 
 - **Wyoming transcript streaming**: Advertises `supports_transcript_streaming: true` in `info` and emits `transcript-start`, incremental `transcript-chunk` deltas, `transcript-stop`, and the final `transcript` event during live speech.
 - **2-pass word commitment**: Uses a LocalAgreement-2 sliding commitment strategy so only words confirmed across consecutive decode passes are emitted as `transcript-chunk` deltas (zero flicker), while the final `transcript` on `audio-stop` returns the full finalized text.
+- **Zero-penalty streaming (`v0.2.1`)**: Interim streaming passes use lightweight greedy decoding capped at 4 decoder layers, cooperatively cancel in-flight work immediately upon `audio-stop`, and apply a wall-clock burst gate so rapid non-real-time bursts skip redundant interim passes while preserving full-quality final decoding.
 - **>30 s sliding window carry-over**: Long utterances exceeding the model's 30-second encoder window automatically advance with a 5-second overlap and word-level overlap deduplication, avoiding truncation or repeated boundary words.
 - **Batch fallback**: Pass `--no-streaming` or `WHISTLE_STREAMING=false` to advertise `supports_transcript_streaming: false` and emit only the final `transcript` on `audio-stop`.
 
@@ -66,7 +67,7 @@ Drop-in compatible with `arpena/whistle-wyoming` flags and environment variables
 ```yaml
 services:
   whistle:
-    image: ghcr.io/emerconn/wyoming-whistle:v0.2.0
+    image: ghcr.io/emerconn/wyoming-whistle:v0.2.1
     restart: unless-stopped
     read_only: true
     ports:

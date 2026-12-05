@@ -1,11 +1,21 @@
 //! 5-beam search decoder with loop braking, length normalization, and keyword biasing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::cact::{CactModel, LANG_TOKEN_BASE, TEXT_VOCAB_SIZE};
 use crate::decoder::{DecoderWorkspace, LogitMode, active_layers_for_depth, decoder_step};
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::log_softmax_inplace;
 use crate::keywords::{KeywordAutomaton, KeywordState};
-use crate::{Language, Transcript};
+use crate::{Language, Result, Transcript, WhistleError};
+
+#[inline]
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(WhistleError::Cancelled);
+    }
+    Ok(())
+}
 
 /// Number of live hypotheses maintained by Whistle's beam search.
 pub const BEAM_WIDTH: usize = 5;
@@ -100,7 +110,6 @@ fn insert_top_k(top: &mut [(f64, u32, KeywordState); PER_BEAM], cand: (f64, u32,
 
 /// Runs Whistle's 5-beam autoregressive search over pre-projected cross-attention memory.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn beam_search(
     model: &CactModel,
     cross: &CrossAttentionCache,
@@ -109,7 +118,36 @@ pub fn beam_search(
     keywords: Option<&KeywordAutomaton>,
     ws: &mut DecoderWorkspace,
 ) -> Transcript {
-    ws.ensure_sized(model, BEAM_WIDTH);
+    beam_search_with_config(
+        model,
+        cross,
+        forced_language,
+        layers,
+        BEAM_WIDTH,
+        keywords,
+        ws,
+        None,
+    )
+    .expect("uncancellable beam_search cannot be cancelled")
+}
+
+/// Runs autoregressive beam search with configurable `beam_size` (`1` = fast greedy decode)
+/// and optional cooperative cancellation checked between decoder steps.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn beam_search_with_config(
+    model: &CactModel,
+    cross: &CrossAttentionCache,
+    forced_language: Option<Language>,
+    layers: usize,
+    beam_size: usize,
+    keywords: Option<&KeywordAutomaton>,
+    ws: &mut DecoderWorkspace,
+    cancel: Option<&AtomicBool>,
+) -> Result<Transcript> {
+    check_cancelled(cancel)?;
+
+    let width = beam_size.max(1);
+    ws.ensure_sized(model, width);
 
     let active_layers = active_layers_for_depth(layers);
     let max_len = model.header.max_seq_len.saturating_sub(1);
@@ -161,7 +199,7 @@ pub fn beam_search(
     let lang_token = LANG_TOKEN_BASE + (lang_idx as u32);
     let initial_kw = keywords.map_or_else(KeywordState::default, KeywordAutomaton::initial_state);
 
-    let mut beams = Vec::with_capacity(BEAM_WIDTH);
+    let mut beams = Vec::with_capacity(width);
     beams.push(Beam {
         cache_slot: 0,
         next_input: lang_token,
@@ -169,8 +207,8 @@ pub fn beam_search(
         tokens: Vec::new(),
         kw_state: initial_kw,
     });
-    let mut next_beams = Vec::with_capacity(BEAM_WIDTH);
-    let mut proposals = Vec::with_capacity(BEAM_WIDTH * PER_BEAM);
+    let mut next_beams = Vec::with_capacity(width);
+    let mut proposals = Vec::with_capacity(width * PER_BEAM);
 
     let mut finished = 0usize;
     let mut best_score = f64::NEG_INFINITY;
@@ -181,7 +219,8 @@ pub fn beam_search(
     let mut use_a = true;
     let mut pos = 1usize;
 
-    while !beams.is_empty() && finished < BEAM_WIDTH && pos < model.header.max_seq_len {
+    while !beams.is_empty() && finished < width && pos < model.header.max_seq_len {
+        check_cancelled(cancel)?;
         proposals.clear();
 
         let (cur_caches, next_caches) = if use_a {
@@ -192,6 +231,7 @@ pub fn beam_search(
 
         // 1. Advance each live beam by one step and collect top-6 text-token proposals.
         for (beam_idx, beam) in beams.iter().enumerate() {
+            check_cancelled(cancel)?;
             decoder_step(
                 model,
                 &active_layers,
@@ -221,12 +261,12 @@ pub fn beam_search(
         // 2. Rank all proposals descending by cumulative score.
         proposals.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-        // 3. Walk proposals in rank order until BEAM_WIDTH live beams are collected.
+        // 3. Walk proposals in rank order until `width` live beams are collected.
         next_beams.clear();
         let steps_to_copy = pos + 1;
 
         for prop in &proposals {
-            if next_beams.len() >= BEAM_WIDTH || finished >= BEAM_WIDTH {
+            if next_beams.len() >= width || finished >= width {
                 break;
             }
 
@@ -260,6 +300,15 @@ pub fn beam_search(
                     has_best = true;
                 }
                 finished += 1;
+            } else if width == 1 {
+                // Greedy decoding keeps the single beam's cache in place (zero KV copies).
+                next_beams.push(Beam {
+                    cache_slot: parent.cache_slot,
+                    next_input: prop.token,
+                    score: prop.score,
+                    tokens: cand_tokens,
+                    kw_state: prop.kw_state,
+                });
             } else {
                 let dst_slot = next_beams.len();
                 next_caches[dst_slot].copy_prefix_from(
@@ -279,7 +328,9 @@ pub fn beam_search(
         }
 
         std::mem::swap(&mut beams, &mut next_beams);
-        use_a = !use_a;
+        if width > 1 {
+            use_a = !use_a;
+        }
         pos += 1;
     }
 
@@ -295,11 +346,11 @@ pub fn beam_search(
     }
 
     let text = model.tokenizer.decode(&best_tokens);
-    Transcript {
+    Ok(Transcript {
         text,
         language,
         tokens: best_tokens,
-    }
+    })
 }
 
 #[cfg(test)]
