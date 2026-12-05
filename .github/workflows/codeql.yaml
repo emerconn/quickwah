@@ -49,7 +49,7 @@ jobs:
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^\.github/workflows/' <<< "$changed"; then
+          if grep -Eq '^\.github/(workflows|actions)/' <<< "$changed"; then
             echo "actions=true" >> "$GITHUB_OUTPUT"
           else
             echo "actions=false" >> "$GITHUB_OUTPUT"

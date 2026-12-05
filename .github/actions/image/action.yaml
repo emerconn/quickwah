@@ -1,0 +1,102 @@
+name: Build and smoke-test container image
+description: Builds a local OCI image for a single architecture and verifies Wyoming describe -> info.
+
+inputs:
+  arch:
+    description: Target architecture label (amd64 or arm64)
+    required: true
+  platform:
+    description: Docker Buildx platform (e.g. linux/amd64)
+    required: true
+  target:
+    description: Dockerfile build target
+    required: false
+    default: runtime
+  prebuilt-bin:
+    description: Optional PREBUILT_BIN build-arg (used with target=ci)
+    required: false
+    default: ""
+  cache-scope:
+    description: GitHub Actions BuildKit cache scope
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Build local image for smoke test
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        target: ${{ inputs.target }}
+        platforms: ${{ inputs.platform }}
+        build-args: ${{ inputs.prebuilt-bin != '' && format('PREBUILT_BIN={0}', inputs.prebuilt-bin) || '' }}
+        load: true
+        tags: wyoming-whistle:smoke-${{ inputs.arch }}
+        cache-from: type=gha,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
+        cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
+
+    - name: Smoke test container (Wyoming describe -> info)
+      shell: bash
+      env:
+        IMAGE_TAG: wyoming-whistle:smoke-${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        cleanup() {
+          docker logs smoke-test || true
+          docker rm -f smoke-test || true
+        }
+        trap cleanup EXIT
+
+        docker run -d --name smoke-test \
+          -p 127.0.0.1:10300:10300 \
+          "${IMAGE_TAG}"
+
+        python3 - <<'PY'
+        import json
+        import socket
+        import sys
+        import time
+
+        deadline = time.monotonic() + 30.0
+        last_err = None
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", 10300), timeout=5.0) as sock:
+                    sock.settimeout(10.0)
+                    sock.sendall(b'{"type":"describe"}\n')
+                    buf = b""
+                    while b"\n" not in buf:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    header_line, rest = buf.split(b"\n", 1)
+                    header = json.loads(header_line.decode("utf-8"))
+                    data_len = int(header.get("data_length", 0))
+                    while len(rest) < data_len:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        rest += chunk
+                    if data_len > 0:
+                        data = json.loads(rest[:data_len].decode("utf-8"))
+                    else:
+                        data = header.get("data", {})
+                    assert header.get("type") == "info", f"Unexpected header: {header}"
+                    asr_programs = data.get("asr", [])
+                    assert any(p.get("name") == "whistle" for p in asr_programs), (
+                        f"Expected 'whistle' ASR program in info response: {data}"
+                    )
+                    print("Smoke test passed:", json.dumps({"header": header, "data": data}))
+                    sys.exit(0)
+            except Exception as exc:
+                last_err = exc
+                time.sleep(0.5)
+
+        print(f"Smoke test failed: {last_err}", file=sys.stderr)
+        sys.exit(1)
+        PY
