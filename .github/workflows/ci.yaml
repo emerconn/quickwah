@@ -109,7 +109,7 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   docker:
-    name: Docker [${{ matrix.arch }}]
+    name: Image [${{ matrix.arch }}]
     needs: changes
     if: needs.changes.outputs.docker == 'true'
     runs-on: ${{ matrix.os }}
