@@ -109,10 +109,20 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   docker:
-    name: Docker
+    name: Docker [${{ matrix.arch }}]
     needs: changes
     if: needs.changes.outputs.docker == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+            platform: linux/amd64
+          - os: ubuntu-26.04-arm
+            arch: arm64
+            platform: linux/arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,14 +135,16 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
-          tags: wyoming-whistle:ci-smoke
-          cache-from: type=gha,scope=ci-docker
-          cache-to: type=gha,mode=max,scope=ci-docker
+          tags: wyoming-whistle:ci-smoke-${{ matrix.arch }}
+          cache-from: type=gha,scope=ci-docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.arch }}
 
       - name: Smoke test container (Wyoming describe -> info)
         shell: bash
+        env:
+          IMAGE_TAG: wyoming-whistle:ci-smoke-${{ matrix.arch }}
         run: |
           set -euo pipefail
           cleanup() {
@@ -143,7 +155,7 @@ jobs:
 
           docker run -d --name smoke-test \
             -p 127.0.0.1:10300:10300 \
-            wyoming-whistle:ci-smoke
+            "${IMAGE_TAG}"
 
           python3 - <<'PY'
           import json
