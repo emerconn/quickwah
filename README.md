@@ -83,4 +83,6 @@ services:
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0. See [LICENSE](LICENSE) for details and third-party model weight notices.
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`).
+
+The Cactus Whistle model weights (`whistle.cact`, published by Cactus Compute at [huggingface.co/Cactus-Compute/whistle](https://huggingface.co/Cactus-Compute/whistle)) are not distributed in this repository and are licensed separately under the Apache License, Version 2.0. See [NOTICE](NOTICE) for details.

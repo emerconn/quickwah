@@ -1,0 +1,5 @@
+Third-Party Model Weights Notice
+
+The Cactus Whistle model weights (`whistle.cact`, published by Cactus Compute
+at https://huggingface.co/Cactus-Compute/whistle) are not distributed in this
+repository and are licensed separately under the Apache License, Version 2.0.

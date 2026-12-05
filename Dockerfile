@@ -57,7 +57,7 @@ FROM scratch AS runtime-base
 
 LABEL org.opencontainers.image.source="https://github.com/emerconn/wyoming-whistle" \
       org.opencontainers.image.description="Pure-Rust Wyoming Protocol STT server powered by Cactus Whistle" \
-      org.opencontainers.image.licenses="MIT OR Apache-2.0"
+      org.opencontainers.image.licenses="AGPL-3.0-only"
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
