@@ -16,7 +16,7 @@ Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container wi
 
 ### Low-Power NAS — Synology DS920+ (Intel Celeron J4125, 4-core x86-64, SSE4.1 / no AVX)
 
-Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing `ghcr.io/arpena/whistle-wyoming:0.3.0` against `ghcr.io/emerconn/wyoming-whistle:v0.2.1`:
+Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
 
 | Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `wyoming-whistle:v0.2.1` |
 | --- | ---: | ---: |
@@ -27,8 +27,6 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing `g
 | `jfk.wav` (11.0 s, burst) | 7,348 ms (1.5× RT) | **2,433 ms** (4.5× RT, **3.02× faster**) |
 | `jfk_short.wav` (3.75 s, 1× live stream) | — | **715 ms** tail (1st chunk `+2.25 s`) |
 | `jfk.wav` (11.0 s, 1× live stream) | — | **2,453 ms** tail (1st chunk `+2.25 s`) |
-
-Transcripts matched verbatim across Python, Rust burst, and Rust live streaming on both clips.
 
 ### Desktop CPU — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
 
