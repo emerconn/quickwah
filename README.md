@@ -2,7 +2,14 @@
 
 Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text server powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) (`whistle.cact`, 16.9 MB), with zero Python, zero C/C++ FFI, and zero OpenSSL dependencies.
 
-Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container with `whistle.cact` baked into its own cached layer, runtime-dispatched SIMD (**AVX2+FMA**, **SSSE3/SSE4.1** for non-AVX CPUs like Celeron J4125, and **ARM64 NEON/dotprod**), and Home Assistant WebSocket keyword biasing.
+Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container with `whistle.cact` baked into its own cached layer, runtime-dispatched SIMD (**AVX2+FMA**, **SSSE3/SSE4.1** for non-AVX CPUs like Celeron J4125, and **ARM64 NEON/dotprod**), live Wyoming transcript streaming, and Home Assistant WebSocket keyword biasing.
+
+## Live Streaming & Long-Form Audio (`v0.2.0`)
+
+- **Wyoming transcript streaming**: Advertises `supports_transcript_streaming: true` in `info` and emits `transcript-start`, incremental `transcript-chunk` deltas, `transcript-stop`, and the final `transcript` event during live speech.
+- **2-pass word commitment**: Uses a LocalAgreement-2 sliding commitment strategy so only words confirmed across consecutive decode passes are emitted as `transcript-chunk` deltas (zero flicker), while the final `transcript` on `audio-stop` returns the full finalized text.
+- **>30 s sliding window carry-over**: Long utterances exceeding the model's 30-second encoder window automatically advance with a 5-second overlap and word-level overlap deduplication, avoiding truncation or repeated boundary words.
+- **Batch fallback**: Pass `--no-streaming` or `WHISTLE_STREAMING=false` to advertise `supports_transcript_streaming: false` and emit only the final `transcript` on `audio-stop`.
 
 ## Benchmarks
 
@@ -50,6 +57,8 @@ Drop-in compatible with `arpena/whistle-wyoming` flags and environment variables
 | `--ha-refresh-secs` | `WHISTLE_REFRESH_SECS` | `3600` | Seconds between Home Assistant entity keyword refreshes |
 | `--extra-keywords` | `WHISTLE_EXTRA_KEYWORDS` | *(none)* | Comma-separated extra keywords to bias during beam search |
 | `--max-concurrent` | `WHISTLE_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
+| `--stream-interval-ms` | `WHISTLE_STREAM_INTERVAL_MS` | `1000` | Interim streaming decode cadence in milliseconds (must be `>= 250`) |
+| `--no-streaming` | `WHISTLE_STREAMING` | `true` | Disable Wyoming transcript streaming (`WHISTLE_STREAMING=false` or `--no-streaming`) |
 | *(env only)* | `RUST_LOG` | `info` | Tracing filter level (`error`, `warn`, `info`, `debug`, `trace`) |
 
 ## Docker Compose Example
@@ -57,7 +66,7 @@ Drop-in compatible with `arpena/whistle-wyoming` flags and environment variables
 ```yaml
 services:
   whistle:
-    image: ghcr.io/emerconn/wyoming-whistle:v0.1.0
+    image: ghcr.io/emerconn/wyoming-whistle:v0.2.0
     restart: unless-stopped
     read_only: true
     ports:

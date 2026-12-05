@@ -11,9 +11,19 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use whistle_engine::{Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, WhistleModel};
+use whistle_engine::{
+    Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, StreamConfig, WhistleModel,
+};
 use wyoming_whistle::ha_keywords::{HaSyncConfig, clean_and_dedupe_keywords, run_sync_loop};
-use wyoming_whistle::wyoming::{ServerState, WhistleTranscriber, parse_wyoming_uri, run_server};
+use wyoming_whistle::wyoming::{
+    ServerState, ServerStreamConfig, WhistleTranscriber, parse_wyoming_uri, run_server,
+};
+
+/// Minimum allowed interim streaming decode interval in milliseconds.
+const MIN_STREAM_INTERVAL_MS: u64 = 250;
+
+/// Default interim streaming decode interval in milliseconds.
+const DEFAULT_STREAM_INTERVAL_MS: u64 = 1000;
 
 /// Pure-Rust Wyoming STT server powered by Cactus Whistle.
 #[derive(Parser)]
@@ -67,6 +77,46 @@ struct Args {
     /// Maximum concurrent inference requests (defaults to 1 for low-power CPUs).
     #[arg(long, env = "WHISTLE_MAX_CONCURRENT", default_value = "1")]
     max_concurrent: NonZeroUsize,
+
+    /// Interim streaming decode cadence in milliseconds (must be >= 250).
+    #[arg(
+        long,
+        env = "WHISTLE_STREAM_INTERVAL_MS",
+        default_value_t = DEFAULT_STREAM_INTERVAL_MS,
+        value_parser = clap::value_parser!(u64).range(MIN_STREAM_INTERVAL_MS..)
+    )]
+    stream_interval_ms: u64,
+
+    /// Disable Wyoming transcript streaming (reverts to batch-only `transcript` on `audio-stop`).
+    #[arg(long = "no-streaming")]
+    no_streaming: bool,
+
+    /// Enable or disable Wyoming transcript streaming via environment variable (`true`/`false`).
+    #[arg(
+        long = "streaming",
+        env = "WHISTLE_STREAMING",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        hide = true
+    )]
+    streaming: bool,
+}
+
+impl Args {
+    const fn streaming_enabled(&self) -> bool {
+        self.streaming && !self.no_streaming
+    }
+
+    fn server_stream_config(&self) -> ServerStreamConfig {
+        ServerStreamConfig {
+            enabled: self.streaming_enabled(),
+            engine: StreamConfig {
+                step_interval_ms: self.stream_interval_ms,
+                ..StreamConfig::default()
+            },
+        }
+    }
 }
 
 #[tokio::main]
@@ -84,6 +134,7 @@ async fn main() -> Result<()> {
     }
 
     let bind_addr = parse_wyoming_uri(&args.uri)?;
+    let stream_config = args.server_stream_config();
     let extra_keywords = clean_and_dedupe_keywords(args.extra_keywords);
 
     let ha_config = match (args.ha_url.as_deref(), args.ha_token) {
@@ -111,6 +162,8 @@ async fn main() -> Result<()> {
         layers = args.layers,
         threads = ?args.threads,
         max_concurrent = args.max_concurrent,
+        streaming = stream_config.enabled,
+        stream_interval_ms = stream_config.engine.step_interval_ms,
         extra_keywords = extra_keywords.len(),
         ha_sync_enabled = ha_config.is_some(),
         ha_refresh_secs = args.ha_refresh_secs,
@@ -127,13 +180,16 @@ async fn main() -> Result<()> {
 
     let max_concurrent = args.max_concurrent.get();
     let transcriber = Arc::new(WhistleTranscriber::new(Arc::clone(&model), max_concurrent));
-    let state = Arc::new(ServerState::new(
-        transcriber,
-        args.language,
-        usize::from(args.layers),
-        Arc::clone(&keywords),
-        max_concurrent,
-    ));
+    let state = Arc::new(
+        ServerState::new(
+            transcriber,
+            args.language,
+            usize::from(args.layers),
+            Arc::clone(&keywords),
+            max_concurrent,
+        )
+        .with_streaming(stream_config),
+    );
 
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -194,5 +250,35 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         () = ctrl_c => info!("received SIGINT"),
         () = terminate => info!("received SIGTERM"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_streaming_defaults_and_flags() {
+        let defaults = Args::try_parse_from(["wyoming-whistle"]).unwrap();
+        assert!(defaults.streaming_enabled());
+        assert_eq!(defaults.stream_interval_ms, 1000);
+        let cfg = defaults.server_stream_config();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.engine.step_interval_ms, 1000);
+
+        let disabled = Args::try_parse_from(["wyoming-whistle", "--no-streaming"]).unwrap();
+        assert!(!disabled.streaming_enabled());
+        assert!(!disabled.server_stream_config().enabled);
+
+        let custom_interval =
+            Args::try_parse_from(["wyoming-whistle", "--stream-interval-ms", "250"]).unwrap();
+        assert_eq!(custom_interval.stream_interval_ms, 250);
+
+        let too_low = Args::try_parse_from(["wyoming-whistle", "--stream-interval-ms", "249"]);
+        assert!(too_low.is_err());
+
+        let streaming_false =
+            Args::try_parse_from(["wyoming-whistle", "--streaming", "false"]).unwrap();
+        assert!(!streaming_false.streaming_enabled());
     }
 }

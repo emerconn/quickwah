@@ -9,6 +9,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod kernels;
 pub mod keywords;
+pub mod stream;
 
 use std::fmt;
 use std::path::Path;
@@ -138,12 +139,17 @@ pub enum WhistleError {
     #[error("invalid audio input: {0}")]
     InvalidAudio(String),
 
+    /// Invalid streaming session configuration.
+    #[error("invalid stream config: {0}")]
+    InvalidStreamConfig(String),
+
     /// Feature or pipeline stage not yet implemented.
     #[error("not yet implemented: {0}")]
     NotImplemented(&'static str),
 }
 
 pub use keywords::{KeywordAutomaton, KeywordState};
+pub use stream::{StreamConfig, StreamDelta, StreamSession};
 
 /// Per-request transcription configuration.
 #[derive(Debug, Clone)]

@@ -10,12 +10,12 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use whistle_engine::{
-    InferenceWorkspace, KeywordAutomaton, Language, TranscribeOptions, Transcript, WhistleError,
-    WhistleModel,
+    InferenceWorkspace, KeywordAutomaton, Language, StreamConfig, StreamDelta, StreamSession,
+    TranscribeOptions, Transcript, WhistleError, WhistleModel,
 };
 
 /// Target audio sample rate expected by Cactus Whistle (16 kHz).
@@ -269,7 +269,7 @@ pub fn parse_wyoming_uri(uri: &str) -> Result<String> {
 
 /// Builds the Wyoming `info` response event advertising the Cactus Whistle ASR service.
 #[must_use]
-pub fn build_info_event() -> WyomingEvent {
+pub fn build_info_event(supports_transcript_streaming: bool) -> WyomingEvent {
     let languages: Vec<Value> = Language::ALL
         .iter()
         .map(|lang| Value::String(lang.code().to_owned()))
@@ -300,7 +300,7 @@ pub fn build_info_event() -> WyomingEvent {
                         "version": version
                     }
                 ],
-                "supports_transcript_streaming": false
+                "supports_transcript_streaming": supports_transcript_streaming
             }
         ]
     });
@@ -312,12 +312,62 @@ pub fn build_info_event() -> WyomingEvent {
     WyomingEvent::with_data("info", data)
 }
 
-/// Builds a Wyoming `transcript` response event.
+fn insert_optional_metadata(
+    data: &mut Map<String, Value>,
+    language: Option<&str>,
+    context: Option<&Value>,
+) {
+    if let Some(lang) = language.filter(|s| !s.is_empty()) {
+        data.insert("language".to_owned(), Value::String(lang.to_owned()));
+    }
+    if let Some(ctx) = context.filter(|v| !v.is_null()) {
+        data.insert("context".to_owned(), ctx.clone());
+    }
+}
+
+/// Builds a Wyoming `transcript-start` streaming event.
+///
+/// Omits empty `data` cleanly when neither `language` nor `context` is present.
 #[must_use]
-pub fn build_transcript_event(text: &str) -> WyomingEvent {
-    let mut data = Map::with_capacity(1);
+pub fn build_transcript_start_event(
+    language: Option<&str>,
+    context: Option<&Value>,
+) -> WyomingEvent {
+    let mut data = Map::new();
+    insert_optional_metadata(&mut data, language, context);
+    WyomingEvent::with_data("transcript-start", data)
+}
+
+/// Builds a Wyoming `transcript-chunk` streaming event carrying cumulative confirmed text.
+#[must_use]
+pub fn build_transcript_chunk_event(
+    text: &str,
+    language: Option<&str>,
+    context: Option<&Value>,
+) -> WyomingEvent {
+    let mut data = Map::with_capacity(3);
     data.insert("text".to_owned(), Value::String(text.to_owned()));
+    insert_optional_metadata(&mut data, language, context);
+    WyomingEvent::with_data("transcript-chunk", data)
+}
+
+/// Builds a Wyoming `transcript` response event with final authoritative text.
+#[must_use]
+pub fn build_transcript_event(
+    text: &str,
+    language: Option<&str>,
+    context: Option<&Value>,
+) -> WyomingEvent {
+    let mut data = Map::with_capacity(3);
+    data.insert("text".to_owned(), Value::String(text.to_owned()));
+    insert_optional_metadata(&mut data, language, context);
     WyomingEvent::with_data("transcript", data)
+}
+
+/// Builds a Wyoming `transcript-stop` streaming event with empty `data`.
+#[must_use]
+pub fn build_transcript_stop_event() -> WyomingEvent {
+    WyomingEvent::new("transcript-stop")
 }
 
 /// Normalizes raw little-endian PCM bytes (`i16` or `i32`, mono or multi-channel,
@@ -419,22 +469,44 @@ fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     out
 }
 
+/// Active streaming transcription session for a single utterance.
+pub trait StreamingSession: Send + 'static {
+    /// Pushes 16 kHz mono `f32` PCM samples and runs any due interim decode passes.
+    fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta>;
+
+    /// Returns the cumulative confirmed transcript so far.
+    fn confirmed_text(&self) -> &str;
+
+    /// Returns the detected or forced language, if known.
+    fn language(&self) -> Option<Language>;
+
+    /// Finalizes the utterance, decoding any remaining tail audio.
+    fn finish(self: Box<Self>) -> std::result::Result<Transcript, WhistleError>;
+}
+
 /// Abstraction over speech-to-text inference so the Wyoming server can be
 /// tested with a mock runner without loading model weights.
 pub trait Transcriber: Send + Sync + 'static {
-    /// Runs synchronous transcription on 16 kHz mono `f32` PCM audio.
+    /// Runs synchronous batch transcription on 16 kHz mono `f32` PCM audio.
     fn transcribe(
         &self,
         pcm_16k_f32: &[f32],
         opts: &TranscribeOptions,
     ) -> std::result::Result<Transcript, WhistleError>;
+
+    /// Starts a streaming transcription session for a single utterance.
+    fn start_stream(
+        &self,
+        opts: TranscribeOptions,
+        config: StreamConfig,
+    ) -> std::result::Result<Box<dyn StreamingSession>, WhistleError>;
 }
 
 /// Production [`Transcriber`] backed by [`WhistleModel`] with a pre-allocated
 /// pool of reusable [`InferenceWorkspace`] instances (one per concurrency slot).
 pub struct WhistleTranscriber {
     model: Arc<WhistleModel>,
-    workspaces: Mutex<Vec<InferenceWorkspace>>,
+    workspaces: Arc<Mutex<Vec<InferenceWorkspace>>>,
 }
 
 impl WhistleTranscriber {
@@ -448,8 +520,16 @@ impl WhistleTranscriber {
         }
         Self {
             model,
-            workspaces: Mutex::new(workspaces),
+            workspaces: Arc::new(Mutex::new(workspaces)),
         }
+    }
+
+    fn take_workspace(&self) -> InferenceWorkspace {
+        let mut guard = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.pop().unwrap_or_else(|| self.model.new_workspace())
     }
 }
 
@@ -470,20 +550,68 @@ impl Drop for WorkspaceGuard<'_> {
     }
 }
 
+struct WhistleStreamSession {
+    session: Option<StreamSession>,
+    pool: Arc<Mutex<Vec<InferenceWorkspace>>>,
+}
+
+impl Drop for WhistleStreamSession {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let ws = session.into_workspace();
+            let mut guard = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(ws);
+        }
+    }
+}
+
+impl StreamingSession for WhistleStreamSession {
+    fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta> {
+        self.session
+            .as_mut()
+            .expect("stream session is always present until finish or drop")
+            .push_pcm_f32(samples)
+    }
+
+    fn confirmed_text(&self) -> &str {
+        self.session
+            .as_ref()
+            .expect("stream session is always present until finish or drop")
+            .confirmed_text()
+    }
+
+    fn language(&self) -> Option<Language> {
+        self.session
+            .as_ref()
+            .expect("stream session is always present until finish or drop")
+            .language()
+    }
+
+    fn finish(mut self: Box<Self>) -> std::result::Result<Transcript, WhistleError> {
+        let session = self
+            .session
+            .take()
+            .expect("stream session is always present until finish or drop");
+        let (transcript, ws) = session.finish_with_workspace()?;
+        let mut guard = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(ws);
+        Ok(transcript)
+    }
+}
+
 impl Transcriber for WhistleTranscriber {
     fn transcribe(
         &self,
         pcm_16k_f32: &[f32],
         opts: &TranscribeOptions,
     ) -> std::result::Result<Transcript, WhistleError> {
-        let ws = {
-            let mut guard = self
-                .workspaces
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.pop().unwrap_or_else(|| self.model.new_workspace())
-        };
-
+        let ws = self.take_workspace();
         let mut ws_guard = WorkspaceGuard {
             pool: &self.workspaces,
             workspace: Some(ws),
@@ -494,6 +622,37 @@ impl Transcriber for WhistleTranscriber {
             .as_mut()
             .expect("workspace is always present until Drop");
         self.model.transcribe(pcm_16k_f32, opts, ws_ref)
+    }
+
+    fn start_stream(
+        &self,
+        opts: TranscribeOptions,
+        config: StreamConfig,
+    ) -> std::result::Result<Box<dyn StreamingSession>, WhistleError> {
+        let ws = self.take_workspace();
+        let session = StreamSession::new(Arc::clone(&self.model), opts, config, ws)?;
+        Ok(Box::new(WhistleStreamSession {
+            session: Some(session),
+            pool: Arc::clone(&self.workspaces),
+        }))
+    }
+}
+
+/// Streaming configuration for the Wyoming TCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerStreamConfig {
+    /// Whether Wyoming transcript streaming is enabled (`true` by default).
+    pub enabled: bool,
+    /// Engine streaming configuration (cadence, window size, overlap).
+    pub engine: StreamConfig,
+}
+
+impl Default for ServerStreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engine: StreamConfig::default(),
+        }
     }
 }
 
@@ -509,10 +668,13 @@ pub struct ServerState<T: Transcriber> {
     pub keywords: Arc<ArcSwap<KeywordAutomaton>>,
     /// Bounded concurrency semaphore protecting CPU inference slots.
     pub semaphore: Arc<Semaphore>,
+    /// Transcript streaming settings.
+    pub streaming: ServerStreamConfig,
 }
 
 impl<T: Transcriber> ServerState<T> {
-    /// Creates a new shared server state with bounded inference concurrency.
+    /// Creates a new shared server state with bounded inference concurrency
+    /// and streaming enabled with default settings.
     #[must_use]
     pub fn new(
         transcriber: Arc<T>,
@@ -527,6 +689,24 @@ impl<T: Transcriber> ServerState<T> {
             layers,
             keywords,
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            streaming: ServerStreamConfig::default(),
+        }
+    }
+
+    /// Overrides the server's streaming configuration.
+    #[must_use]
+    pub const fn with_streaming(mut self, streaming: ServerStreamConfig) -> Self {
+        self.streaming = streaming;
+        self
+    }
+
+    fn build_transcribe_options(&self, effective_language: Option<Language>) -> TranscribeOptions {
+        let keywords_snapshot = self.keywords.load_full();
+        let keywords = (!keywords_snapshot.is_empty()).then_some(keywords_snapshot);
+        TranscribeOptions {
+            language: effective_language,
+            layers: self.layers,
+            keywords,
         }
     }
 }
@@ -629,6 +809,529 @@ impl AudioFormat {
     }
 }
 
+/// Maximum number of normalized 16 kHz samples buffered in `pending_pcm` while
+/// an interim streaming pass is in flight (60 s safety cap).
+const MAX_STREAM_PENDING_SAMPLES: usize =
+    (MAX_AUDIO_SECONDS as usize) * (TARGET_SAMPLE_RATE as usize);
+
+type InterimTask = tokio::task::JoinHandle<(Box<dyn StreamingSession>, Vec<StreamDelta>)>;
+
+struct ActiveStream {
+    session: Option<Box<dyn StreamingSession>>,
+    in_flight: Option<InterimTask>,
+    pending_pcm: Vec<f32>,
+    remainder_bytes: Vec<u8>,
+    total_samples: usize,
+    has_run_pass: bool,
+    started_emitted: bool,
+    last_emitted_text: String,
+    language: Option<Language>,
+    context: Option<Value>,
+    truncated_warned: bool,
+}
+
+impl ActiveStream {
+    fn start<T: Transcriber>(
+        state: &ServerState<T>,
+        effective_language: Option<Language>,
+        context: Option<Value>,
+    ) -> Self {
+        let opts = state.build_transcribe_options(effective_language);
+        let session = match state.transcriber.start_stream(opts, state.streaming.engine) {
+            Ok(session) => Some(session),
+            Err(err) => {
+                warn!(error = %err, "failed to initialize streaming session");
+                None
+            }
+        };
+
+        Self {
+            session,
+            in_flight: None,
+            pending_pcm: Vec::new(),
+            remainder_bytes: Vec::new(),
+            total_samples: 0,
+            has_run_pass: false,
+            started_emitted: false,
+            last_emitted_text: String::new(),
+            language: effective_language,
+            context,
+            truncated_warned: false,
+        }
+    }
+
+    fn ingest_chunk(&mut self, payload: &[u8], fmt: AudioFormat) {
+        if payload.is_empty() {
+            return;
+        }
+        if fmt.rate == 0 || fmt.channels == 0 || (fmt.width != 2 && fmt.width != 4) {
+            warn!(
+                rate = fmt.rate,
+                width = fmt.width,
+                channels = fmt.channels,
+                "ignoring streaming audio-chunk with unsupported PCM format"
+            );
+            return;
+        }
+
+        let frame_bytes = usize::from(fmt.width) * usize::from(fmt.channels);
+        let normalized = if self.remainder_bytes.is_empty() && payload.len() % frame_bytes == 0 {
+            normalize_pcm(payload, fmt.rate, fmt.width, fmt.channels)
+        } else {
+            self.remainder_bytes.extend_from_slice(payload);
+            let usable_len = (self.remainder_bytes.len() / frame_bytes) * frame_bytes;
+            if usable_len == 0 {
+                return;
+            }
+            let res = normalize_pcm(
+                &self.remainder_bytes[..usable_len],
+                fmt.rate,
+                fmt.width,
+                fmt.channels,
+            );
+            self.remainder_bytes.drain(..usable_len);
+            res
+        };
+
+        let samples = match normalized {
+            Ok(samples) => samples,
+            Err(err) => {
+                warn!(error = %err, "failed to normalize streaming PCM chunk");
+                return;
+            }
+        };
+
+        let remaining = MAX_STREAM_PENDING_SAMPLES.saturating_sub(self.pending_pcm.len());
+        if remaining == 0 {
+            if !self.truncated_warned {
+                warn!(
+                    max_samples = MAX_STREAM_PENDING_SAMPLES,
+                    "streaming pending buffer reached cap; dropping excess audio"
+                );
+                self.truncated_warned = true;
+            }
+            return;
+        }
+
+        let take = samples.len().min(remaining);
+        self.pending_pcm.extend_from_slice(&samples[..take]);
+        self.total_samples = self.total_samples.saturating_add(take);
+        if take < samples.len() && !self.truncated_warned {
+            warn!(
+                max_samples = MAX_STREAM_PENDING_SAMPLES,
+                "streaming pending buffer reached cap; truncating chunk"
+            );
+            self.truncated_warned = true;
+        }
+    }
+
+    fn maybe_spawn_interim<T: Transcriber>(&mut self, state: &ServerState<T>) {
+        if self.in_flight.is_some() || self.session.is_none() {
+            return;
+        }
+
+        let threshold_ms = if self.has_run_pass {
+            state.streaming.engine.step_interval_ms
+        } else {
+            state.streaming.engine.min_audio_ms
+        };
+        let threshold_samples = ((threshold_ms * u64::from(TARGET_SAMPLE_RATE)) / 1000) as usize;
+        if self.pending_pcm.len() < threshold_samples {
+            return;
+        }
+
+        let Ok(permit) = state.semaphore.clone().try_acquire_owned() else {
+            debug!(
+                pending_samples = self.pending_pcm.len(),
+                "skipping interim streaming pass because inference slot is busy"
+            );
+            return;
+        };
+
+        let mut session = self
+            .session
+            .take()
+            .expect("session checked to be Some before taking");
+        let chunk = std::mem::take(&mut self.pending_pcm);
+        self.has_run_pass = true;
+
+        self.in_flight = Some(tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let deltas = session.push_pcm_f32(&chunk);
+            (session, deltas)
+        }));
+    }
+
+    async fn handle_interim_result<W: AsyncWrite + Unpin>(
+        &mut self,
+        result: std::result::Result<
+            (Box<dyn StreamingSession>, Vec<StreamDelta>),
+            tokio::task::JoinError,
+        >,
+        writer: &mut W,
+    ) -> Result<()> {
+        self.in_flight = None;
+
+        let (session, deltas) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(error = %err, "interim streaming task panicked");
+                return Ok(());
+            }
+        };
+
+        if let Some(lang) = session.language() {
+            self.language = Some(lang);
+        }
+        self.session = Some(session);
+
+        for delta in deltas {
+            if let Some(lang) = delta.language {
+                self.language = Some(lang);
+            }
+            if delta.confirmed_text.is_empty() || delta.confirmed_text == self.last_emitted_text {
+                continue;
+            }
+            let lang_code = self.language.map(Language::code);
+            if !self.started_emitted {
+                write_event(
+                    writer,
+                    &build_transcript_start_event(lang_code, self.context.as_ref()),
+                )
+                .await?;
+                self.started_emitted = true;
+            }
+            write_event(
+                writer,
+                &build_transcript_chunk_event(
+                    &delta.confirmed_text,
+                    lang_code,
+                    self.context.as_ref(),
+                ),
+            )
+            .await?;
+            self.last_emitted_text = delta.confirmed_text;
+        }
+
+        Ok(())
+    }
+
+    async fn finish<T: Transcriber, W: AsyncWrite + Unpin>(
+        mut self,
+        state: &ServerState<T>,
+        writer: &mut W,
+    ) -> Result<()> {
+        if let Some(handle) = self.in_flight.take() {
+            match handle.await {
+                Ok((session, deltas)) => {
+                    for delta in deltas {
+                        if let Some(lang) = delta.language {
+                            self.language = Some(lang);
+                        }
+                    }
+                    if let Some(lang) = session.language() {
+                        self.language = Some(lang);
+                    }
+                    self.session = Some(session);
+                }
+                Err(err) => {
+                    warn!(error = %err, "in-flight interim streaming task failed during audio-stop");
+                }
+            }
+        }
+
+        let (final_text, final_lang) = if self.total_samples < MIN_AUDIO_SAMPLES
+            && !self.has_run_pass
+        {
+            debug!(
+                samples = self.total_samples,
+                min_samples = MIN_AUDIO_SAMPLES,
+                "streaming audio shorter than 100ms; returning empty transcript"
+            );
+            drop(self.session.take());
+            (String::new(), self.language)
+        } else if let Some(mut session) = self.session.take() {
+            let tail = std::mem::take(&mut self.pending_pcm);
+            let permit = state
+                .semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .context("inference semaphore closed")?;
+
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if !tail.is_empty() {
+                    let _ = session.push_pcm_f32(&tail);
+                }
+                session.finish()
+            })
+            .await
+            .context("streaming finish task panicked")?;
+
+            match result {
+                Ok(transcript) => {
+                    let lang = if transcript.text.is_empty() {
+                        self.language
+                    } else {
+                        Some(transcript.language)
+                    };
+                    info!(
+                        language = ?lang,
+                        chars = transcript.text.len(),
+                        "completed streaming transcription"
+                    );
+                    (transcript.text, lang)
+                }
+                Err(err) => {
+                    warn!(error = %err, "streaming finalization failed; returning empty transcript");
+                    (String::new(), self.language)
+                }
+            }
+        } else {
+            (String::new(), self.language)
+        };
+
+        let lang_code = final_lang.map(Language::code);
+        if !self.started_emitted {
+            write_event(
+                writer,
+                &build_transcript_start_event(lang_code, self.context.as_ref()),
+            )
+            .await?;
+        }
+        write_event(
+            writer,
+            &build_transcript_event(&final_text, lang_code, self.context.as_ref()),
+        )
+        .await?;
+        write_event(writer, &build_transcript_stop_event()).await?;
+        Ok(())
+    }
+
+    fn abort(mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            handle.abort();
+        }
+        drop(self.session.take());
+    }
+}
+
+impl Drop for ActiveStream {
+    fn drop(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            handle.abort();
+        }
+        drop(self.session.take());
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn append_batch_audio_chunk(
+    audio_buf: &mut Vec<u8>,
+    payload: &[u8],
+    fmt: AudioFormat,
+    truncated_warned: &mut bool,
+) {
+    let max_bytes = fmt.max_buffer_bytes();
+    let remaining = max_bytes.saturating_sub(audio_buf.len());
+    if remaining == 0 {
+        if !*truncated_warned {
+            warn!(
+                max_bytes,
+                "audio buffer reached {MAX_AUDIO_SECONDS}s cap; dropping excess audio"
+            );
+            *truncated_warned = true;
+        }
+    } else {
+        let take = payload.len().min(remaining);
+        audio_buf.extend_from_slice(&payload[..take]);
+        if take < payload.len() && !*truncated_warned {
+            warn!(
+                max_bytes,
+                "audio buffer reached {MAX_AUDIO_SECONDS}s cap; truncating utterance"
+            );
+            *truncated_warned = true;
+        }
+    }
+}
+
+fn spawn_event_reader(
+    read_half: tokio::net::tcp::OwnedReadHalf,
+) -> (mpsc::Receiver<Result<Option<WyomingEvent>>>, AbortOnDrop) {
+    let (ev_tx, ev_rx) = mpsc::channel(32);
+    let handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(read_half);
+        loop {
+            match read_event(&mut reader).await {
+                Ok(Some(ev)) => {
+                    if ev_tx.send(Ok(Some(ev))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = ev_tx.send(Ok(None)).await;
+                    break;
+                }
+                Err(err) => {
+                    let _ = ev_tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+    (ev_rx, AbortOnDrop(handle))
+}
+
+fn parse_request_language(data: &Map<String, Value>) -> Option<Language> {
+    data.get("language")
+        .and_then(Value::as_str)
+        .and_then(|code| {
+            let parsed = Language::from_code(code);
+            if parsed.is_none() {
+                warn!(language = code, "ignoring unsupported per-request language");
+            }
+            parsed
+        })
+}
+
+async fn emit_empty_streaming_transcript<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    language: Option<Language>,
+    context: Option<&Value>,
+) -> Result<()> {
+    let lang_code = language.map(Language::code);
+    write_event(writer, &build_transcript_start_event(lang_code, context)).await?;
+    write_event(writer, &build_transcript_event("", lang_code, context)).await?;
+    write_event(writer, &build_transcript_stop_event()).await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ConnectionSession {
+    request_language: Option<Language>,
+    request_context: Option<Value>,
+    audio_format: AudioFormat,
+    audio_started: bool,
+    audio_buf: Vec<u8>,
+    truncated_warned: bool,
+    active_stream: Option<ActiveStream>,
+}
+
+impl ConnectionSession {
+    fn abort_active(&mut self) {
+        if let Some(active) = self.active_stream.take() {
+            active.abort();
+        }
+    }
+
+    async fn handle_event<T: Transcriber, W: AsyncWrite + Unpin>(
+        &mut self,
+        event: WyomingEvent,
+        state: &ServerState<T>,
+        writer: &mut W,
+    ) -> Result<()> {
+        match event.event_type.as_str() {
+            "describe" => {
+                debug!("handling Wyoming describe event");
+                write_event(writer, &build_info_event(state.streaming.enabled)).await?;
+            }
+            "transcribe" => {
+                self.abort_active();
+                self.request_language = parse_request_language(&event.data);
+                self.request_context = event.data.get("context").filter(|v| !v.is_null()).cloned();
+                self.audio_buf.clear();
+                self.audio_started = false;
+                self.truncated_warned = false;
+                debug!(
+                    language = ?self.request_language,
+                    has_context = self.request_context.is_some(),
+                    "handling Wyoming transcribe event"
+                );
+            }
+            "audio-start" => {
+                self.abort_active();
+                self.audio_format = AudioFormat::from_data(&event.data, AudioFormat::default());
+                self.audio_buf.clear();
+                self.audio_started = true;
+                self.truncated_warned = false;
+                if state.streaming.enabled {
+                    let effective_language = self.request_language.or(state.default_language);
+                    self.active_stream = Some(ActiveStream::start(
+                        state,
+                        effective_language,
+                        self.request_context.clone(),
+                    ));
+                }
+            }
+            "audio-chunk" => {
+                if !self.audio_started {
+                    self.audio_format = AudioFormat::from_data(&event.data, self.audio_format);
+                    self.audio_started = true;
+                }
+                if state.streaming.enabled {
+                    let effective_language = self.request_language.or(state.default_language);
+                    let active = self.active_stream.get_or_insert_with(|| {
+                        ActiveStream::start(state, effective_language, self.request_context.clone())
+                    });
+                    active.ingest_chunk(&event.payload, self.audio_format);
+                    active.maybe_spawn_interim(state);
+                } else {
+                    append_batch_audio_chunk(
+                        &mut self.audio_buf,
+                        &event.payload,
+                        self.audio_format,
+                        &mut self.truncated_warned,
+                    );
+                }
+            }
+            "audio-stop" => {
+                self.handle_audio_stop(state, writer).await?;
+            }
+            other => debug!(event_type = other, "ignoring unhandled Wyoming event"),
+        }
+        Ok(())
+    }
+
+    async fn handle_audio_stop<T: Transcriber, W: AsyncWrite + Unpin>(
+        &mut self,
+        state: &ServerState<T>,
+        writer: &mut W,
+    ) -> Result<()> {
+        let effective_language = self.request_language.take().or(state.default_language);
+        let context = self.request_context.take();
+        let fmt = std::mem::take(&mut self.audio_format);
+        let raw_audio = std::mem::take(&mut self.audio_buf);
+        self.audio_started = false;
+        self.truncated_warned = false;
+
+        if state.streaming.enabled {
+            if let Some(active) = self.active_stream.take() {
+                active.finish(state, writer).await?;
+            } else {
+                emit_empty_streaming_transcript(writer, effective_language, context.as_ref())
+                    .await?;
+            }
+        } else {
+            let (text, lang) =
+                transcribe_utterance(state, &raw_audio, fmt, effective_language).await?;
+            write_event(
+                writer,
+                &build_transcript_event(&text, lang.map(Language::code), context.as_ref()),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Handles a single Wyoming TCP connection, supporting multiple sequential
 /// requests (`describe`, `transcribe` + `audio-*`) on the same stream.
 pub async fn handle_connection<T: Transcriber>(
@@ -637,99 +1340,38 @@ pub async fn handle_connection<T: Transcriber>(
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
     let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::new(write_half);
+    let (mut ev_rx, _reader_guard) = spawn_event_reader(read_half);
+    let mut conn = ConnectionSession::default();
 
-    let mut request_language: Option<Language> = None;
-    let mut audio_format = AudioFormat::default();
-    let mut audio_started = false;
-    let mut audio_buf: Vec<u8> = Vec::new();
-    let mut truncated_warned = false;
-
-    while let Some(event) = read_event(&mut reader).await? {
-        match event.event_type.as_str() {
-            "describe" => {
-                debug!("handling Wyoming describe event");
-                let info_event = build_info_event();
-                write_event(&mut writer, &info_event).await?;
-            }
-            "transcribe" => {
-                request_language =
-                    event
-                        .data
-                        .get("language")
-                        .and_then(Value::as_str)
-                        .and_then(|code| {
-                            let parsed = Language::from_code(code);
-                            if parsed.is_none() {
-                                warn!(language = code, "ignoring unsupported per-request language");
-                            }
-                            parsed
-                        });
-                audio_buf.clear();
-                audio_started = false;
-                truncated_warned = false;
-                debug!(language = ?request_language, "handling Wyoming transcribe event");
-            }
-            "audio-start" => {
-                audio_format = AudioFormat::from_data(&event.data, AudioFormat::default());
-                audio_buf.clear();
-                audio_started = true;
-                truncated_warned = false;
-                debug!(
-                    rate = audio_format.rate,
-                    width = audio_format.width,
-                    channels = audio_format.channels,
-                    "handling Wyoming audio-start event"
-                );
-            }
-            "audio-chunk" => {
-                if !audio_started {
-                    audio_format = AudioFormat::from_data(&event.data, audio_format);
-                    audio_started = true;
-                }
-                let max_bytes = audio_format.max_buffer_bytes();
-                let remaining = max_bytes.saturating_sub(audio_buf.len());
-                if remaining == 0 {
-                    if !truncated_warned {
-                        warn!(
-                            max_bytes,
-                            "audio buffer reached {MAX_AUDIO_SECONDS}s cap; dropping excess audio"
-                        );
-                        truncated_warned = true;
+    loop {
+        let next_msg = if let Some(handle) = conn
+            .active_stream
+            .as_mut()
+            .and_then(|s| s.in_flight.as_mut())
+        {
+            tokio::select! {
+                biased;
+                res = handle => {
+                    if let Some(active) = conn.active_stream.as_mut() {
+                        active.handle_interim_result(res, &mut writer).await?;
+                        active.maybe_spawn_interim(&state);
                     }
-                } else {
-                    let take = event.payload.len().min(remaining);
-                    audio_buf.extend_from_slice(&event.payload[..take]);
-                    if take < event.payload.len() && !truncated_warned {
-                        warn!(
-                            max_bytes,
-                            "audio buffer reached {MAX_AUDIO_SECONDS}s cap; truncating utterance"
-                        );
-                        truncated_warned = true;
-                    }
+                    continue;
                 }
+                msg = ev_rx.recv() => msg,
             }
-            "audio-stop" => {
-                let raw_audio = std::mem::take(&mut audio_buf);
-                let fmt = audio_format;
-                let effective_language = request_language.or(state.default_language);
+        } else {
+            ev_rx.recv().await
+        };
 
-                // Reset per-utterance state before running inference so subsequent
-                // requests on this TCP connection start clean.
-                request_language = None;
-                audio_format = AudioFormat::default();
-                audio_started = false;
-                truncated_warned = false;
+        let event = match next_msg {
+            Some(Ok(Some(ev))) => ev,
+            Some(Ok(None)) | None => break,
+            Some(Err(err)) => return Err(err),
+        };
 
-                let text =
-                    transcribe_utterance(&state, &raw_audio, fmt, effective_language).await?;
-                write_event(&mut writer, &build_transcript_event(&text)).await?;
-            }
-            other => {
-                debug!(event_type = other, "ignoring unhandled Wyoming event");
-            }
-        }
+        conn.handle_event(event, &state, &mut writer).await?;
     }
 
     Ok(())
@@ -740,12 +1382,12 @@ async fn transcribe_utterance<T: Transcriber>(
     raw_audio: &[u8],
     fmt: AudioFormat,
     effective_language: Option<Language>,
-) -> Result<String> {
+) -> Result<(String, Option<Language>)> {
     let pcm = match normalize_pcm(raw_audio, fmt.rate, fmt.width, fmt.channels) {
         Ok(samples) => samples,
         Err(err) => {
             warn!(error = %err, "failed to normalize incoming PCM audio");
-            return Ok(String::new());
+            return Ok((String::new(), effective_language));
         }
     };
 
@@ -755,16 +1397,10 @@ async fn transcribe_utterance<T: Transcriber>(
             min_samples = MIN_AUDIO_SAMPLES,
             "audio shorter than 100ms; returning empty transcript"
         );
-        return Ok(String::new());
+        return Ok((String::new(), effective_language));
     }
 
-    let keywords_snapshot = state.keywords.load_full();
-    let keywords = (!keywords_snapshot.is_empty()).then_some(keywords_snapshot);
-    let opts = TranscribeOptions {
-        language: effective_language,
-        layers: state.layers,
-        keywords,
-    };
+    let opts = state.build_transcribe_options(effective_language);
 
     let permit = state
         .semaphore
@@ -783,16 +1419,21 @@ async fn transcribe_utterance<T: Transcriber>(
 
     match result {
         Ok(transcript) => {
+            let lang = if transcript.text.is_empty() {
+                effective_language
+            } else {
+                Some(transcript.language)
+            };
             info!(
-                language = %transcript.language,
+                language = ?lang,
                 chars = transcript.text.len(),
                 "completed transcription"
             );
-            Ok(transcript.text)
+            Ok((transcript.text, lang))
         }
         Err(err) => {
             warn!(error = %err, "transcription failed; returning empty transcript");
-            Ok(String::new())
+            Ok((String::new(), effective_language))
         }
     }
 }
@@ -917,5 +1558,96 @@ mod tests {
         let resampled_up = normalize_pcm(&low_rate_pcm, 8_000, 2, 1).unwrap();
         assert_eq!(resampled_up.len(), 160);
         assert!(resampled_up[1] > resampled_up[0]);
+    }
+
+    #[test]
+    fn info_event_advertises_transcript_streaming_flag() {
+        let enabled = build_info_event(true);
+        assert_eq!(enabled.event_type, "info");
+        assert_eq!(
+            enabled.data["asr"][0]["supports_transcript_streaming"],
+            true
+        );
+        assert!(
+            enabled.data["asr"][0]["models"][0]
+                .get("supports_transcript_streaming")
+                .is_none()
+        );
+
+        let disabled = build_info_event(false);
+        assert_eq!(disabled.event_type, "info");
+        assert_eq!(
+            disabled.data["asr"][0]["supports_transcript_streaming"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_events_wire_serialization_and_context_echoing() {
+        let ctx = json!({"session_id": "abc-123", "nested": {"turn": 2}});
+
+        // 1. transcript-start with empty metadata omits `data` on the wire.
+        let mut wire = Vec::new();
+        write_event(&mut wire, &build_transcript_start_event(None, None))
+            .await
+            .unwrap();
+        let line = std::str::from_utf8(&wire).unwrap();
+        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["type"], "transcript-start");
+        assert!(parsed.get("data").is_none());
+
+        // 2. transcript-start with language + context preserves both.
+        wire.clear();
+        write_event(
+            &mut wire,
+            &build_transcript_start_event(Some("en"), Some(&ctx)),
+        )
+        .await
+        .unwrap();
+        let parsed: Value =
+            serde_json::from_str(std::str::from_utf8(&wire).unwrap().trim()).unwrap();
+        assert_eq!(parsed["type"], "transcript-start");
+        assert_eq!(parsed["data"]["language"], "en");
+        assert_eq!(parsed["data"]["context"], ctx);
+
+        // 3. transcript-chunk carries cumulative text, language, and context.
+        wire.clear();
+        write_event(
+            &mut wire,
+            &build_transcript_chunk_event("turn on the", Some("en"), Some(&ctx)),
+        )
+        .await
+        .unwrap();
+        let parsed: Value =
+            serde_json::from_str(std::str::from_utf8(&wire).unwrap().trim()).unwrap();
+        assert_eq!(parsed["type"], "transcript-chunk");
+        assert_eq!(parsed["data"]["text"], "turn on the");
+        assert_eq!(parsed["data"]["language"], "en");
+        assert_eq!(parsed["data"]["context"], ctx);
+
+        // 4. transcript carries final text, language, and context.
+        wire.clear();
+        write_event(
+            &mut wire,
+            &build_transcript_event("turn on the kitchen lights", Some("en"), Some(&ctx)),
+        )
+        .await
+        .unwrap();
+        let parsed: Value =
+            serde_json::from_str(std::str::from_utf8(&wire).unwrap().trim()).unwrap();
+        assert_eq!(parsed["type"], "transcript");
+        assert_eq!(parsed["data"]["text"], "turn on the kitchen lights");
+        assert_eq!(parsed["data"]["language"], "en");
+        assert_eq!(parsed["data"]["context"], ctx);
+
+        // 5. transcript-stop omits `data` on the wire.
+        wire.clear();
+        write_event(&mut wire, &build_transcript_stop_event())
+            .await
+            .unwrap();
+        let parsed: Value =
+            serde_json::from_str(std::str::from_utf8(&wire).unwrap().trim()).unwrap();
+        assert_eq!(parsed["type"], "transcript-stop");
+        assert!(parsed.get("data").is_none());
     }
 }

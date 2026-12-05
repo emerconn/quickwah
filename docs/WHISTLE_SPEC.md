@@ -511,3 +511,92 @@ uv venv --python 3.12 /tmp/cactus-venv
 uv pip install --python /tmp/cactus-venv/bin/python cactus-compute
 /tmp/cactus-venv/bin/python scripts/generate_golden.py
 ```
+
+---
+
+## 9. Streaming (`v0.2.0`)
+
+### 9.1 Wyoming Streaming STT Wire Protocol (`OHF-Voice/wyoming`)
+
+1. **Capability advertisement (`info` event)**:
+   - `supports_transcript_streaming: bool` lives on **`AsrProgram`** (`asr[0].supports_transcript_streaming`, sibling of `name`, `models`, etc., NOT on `AsrModel`).
+   - Set to `true` by default; set to `false` when `--no-streaming` / `WHISTLE_STREAMING=false` is configured.
+2. **Event schemas** (`wyoming.asr`):
+   - `transcript-start`: `{"type": "transcript-start", "data": {"language": "en", "context": {...}}}` — both `language` and `context` are optional (omit `"data"` if empty). Echo `context` from client's `transcribe` event if provided.
+   - `transcript-chunk`: `{"type": "transcript-chunk", "data": {"text": "<cumulative text so far>"}}` — `text` is required and carries the **entire transcript so far** (replaces previous chunk, NOT an additive delta). Optional `language` / `context`.
+   - `transcript`: `{"type": "transcript", "data": {"text": "<final authoritative text>"}}` — optional `language` / `context`. Sent **after `audio-stop` and before `transcript-stop`** for backwards compatibility with Home Assistant's `wyoming/stt.py` and non-streaming clients.
+   - `transcript-stop`: `{"type": "transcript-stop"}` — empty `data`, marks end of the streaming transcript sequence.
+3. **Wire lifecycle**:
+   - **Streaming enabled**: Client sends `transcribe` (opt) -> `audio-start` -> `audio-chunk`* -> `audio-stop`. Server emits `transcript-start` (lazily before first chunk or before final `transcript`) -> `transcript-chunk`* (each time committed text advances, deduplicated) -> (on `audio-stop`) `transcript` -> `transcript-stop`.
+   - **Streaming disabled (`--no-streaming` / `WHISTLE_STREAMING=false`)**: `info` advertises `supports_transcript_streaming: false`; server buffers audio and emits only `transcript` on `audio-stop` (`v0.1.0` behavior).
+   - **Home Assistant compatibility**: HA's `wyoming/stt.py` sends all `audio-chunk`s then `audio-stop`, then reads events until `Transcript.is_type(event.type)`. Emitting a small number of `transcript-chunk`s (only on confirmed word growth) keeps buffered TCP writes tiny (<2 KB), and sending `transcript` before `transcript-stop` guarantees both legacy HA and streaming-aware clients work seamlessly.
+
+### 9.2 Cactus Whistle 2-Pass Streaming Algorithm
+
+Matches `cactus.stream()` (`cactus-compute==4.3.1`):
+
+1. **Cadence & CPU budget** (tuned for 4-core Celeron J4125):
+   - Sample-driven cadence (deterministic, no wall-clock sleeps in engine): wait until `min_audio_ms` (default `1000 ms` = `16,000` samples) before the first pass, then re-decode every `step_interval_ms` (default `1000 ms` = `16,000` new samples; clamped `>= 250 ms`).
+   - Silence gate in `WhistleModel::transcribe` short-circuits silent buffers cheaply.
+   - Server coalesces audio while an interim pass is in flight (at most 1 concurrent pass per utterance) and uses `try_acquire_owned()` on the concurrency semaphore for interim passes so interim work never starves a finishing utterance.
+2. **2-Pass Local Agreement**:
+   - Each pass re-transcribes the active window (`<= 30 s`), splits into whitespace words `cur_words`, and compares against `prev_words` using normalized stems (`to_lowercase()` + strip trailing `[.,!?;:]`).
+   - Longest agreeing prefix `agree_len` beyond `committed_in_window` commits `cur_words[committed_in_window..agree_len]` (using the newer pass's surface form) into the immutable `confirmed_text`; `cur_words[agree_len..]` is `pending`.
+   - Once auto-detected language produces non-empty text, lock it for the remainder of the session.
+3. **>30 s Sliding Window Carry-Over**:
+   - When the active window reaches `max_window_ms` (default `28,000 ms` = `448,000` samples, safely under `480,000` = 30 s), run a pass if un-decoded audio exists, commit remaining window words, retain `window_overlap_ms` (default `1500 ms` = `24,000` samples) at the tail, and deduplicate up to 3 overlapping boundary words against the new window's head.
+4. **Finalization (`finish`)**:
+   - On `audio-stop`, decode any remaining audio since the last pass (if total audio >= `100 ms`), commit the remaining tail, and return the complete transcript.
+
+### 9.3 Rust Engine API (`whistle_engine::stream`)
+
+Re-exported at crate root (`whistle_engine::{StreamConfig, StreamDelta, StreamSession}`):
+
+```rust
+pub struct StreamConfig {
+    /// Minimum audio (ms) buffered before first interim pass (default: 1000).
+    pub min_audio_ms: u64,
+    /// New audio (ms) required between interim passes (default: 1000, min: 250).
+    pub step_interval_ms: u64,
+    /// Active window roll threshold (ms) before sliding-window carry-over (default: 28_000, max: 30_000).
+    pub max_window_ms: u64,
+    /// Tail audio overlap (ms) retained across window roll (default: 1500).
+    pub window_overlap_ms: u64,
+}
+
+pub struct StreamDelta {
+    /// Newly committed words from this pass (empty if only `pending` updated).
+    pub committed: String,
+    /// Cumulative confirmed (immutable) transcript across the whole stream so far.
+    pub confirmed_text: String,
+    /// Unconfirmed trailing hypothesis from the latest pass.
+    pub pending: String,
+    /// Detected or forced language (if known).
+    pub language: Option<Language>,
+    /// Wall-clock duration of this decode pass in milliseconds.
+    pub pass_ms: u64,
+}
+
+impl StreamSession {
+    pub fn new(
+        model: Arc<WhistleModel>,
+        opts: TranscribeOptions,
+        config: StreamConfig,
+        ws: InferenceWorkspace,
+    ) -> Result<Self>;
+    pub fn push_pcm_i16(&mut self, samples: &[i16]) -> Vec<StreamDelta>;
+    pub fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta>;
+    pub fn confirmed_text(&self) -> &str;
+    pub fn language(&self) -> Option<Language>;
+    pub fn finish(self) -> Result<String>;
+    pub fn finish_with_workspace(self) -> Result<(Transcript, InferenceWorkspace)>;
+    pub fn into_workspace(self) -> InferenceWorkspace;
+}
+```
+
+### 9.4 CLI / Environment Tunables (`wyoming-whistle`)
+
+| CLI Flag | Env Var | Default | Notes |
+|---|---|---|---|
+| `--stream-interval-ms <MS>` | `WHISTLE_STREAM_INTERVAL_MS` | `1000` | Interim decode cadence in ms (`>= 250`). |
+| `--no-streaming` | `WHISTLE_STREAMING` | `true` (streaming on) | `WHISTLE_STREAMING=false` or `--no-streaming` disables streaming and sets `supports_transcript_streaming: false`. |

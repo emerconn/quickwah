@@ -1,7 +1,10 @@
 //! Integration tests for the Wyoming TCP STT server and Home Assistant
 //! WebSocket keyword syncer.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures_util::{SinkExt, StreamExt};
@@ -10,10 +13,14 @@ use tokio::io::{BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
-use whistle_engine::{KeywordAutomaton, Language, TranscribeOptions, Transcript, WhistleError};
+use whistle_engine::{
+    KeywordAutomaton, Language, StreamConfig, StreamDelta, TranscribeOptions, Transcript,
+    WhistleError, WhistleModel,
+};
 use wyoming_whistle::ha_keywords::{HaSyncConfig, KeywordCompiler, sync_once};
 use wyoming_whistle::wyoming::{
-    ServerState, Transcriber, WyomingEvent, read_event, run_server, write_event,
+    ServerState, ServerStreamConfig, StreamingSession, Transcriber, WhistleTranscriber,
+    WyomingEvent, read_event, run_server, write_event,
 };
 
 #[derive(Debug, Default)]
@@ -28,6 +35,10 @@ struct RecordedCall {
 struct MockTranscriber {
     calls: Mutex<Vec<RecordedCall>>,
     response_text: String,
+    stream_steps: Vec<String>,
+    stream_samples_seen: Arc<Mutex<Vec<usize>>>,
+    sessions_dropped: Arc<AtomicUsize>,
+    interim_delay: Duration,
 }
 
 impl MockTranscriber {
@@ -35,7 +46,84 @@ impl MockTranscriber {
         Self {
             calls: Mutex::new(Vec::new()),
             response_text: response_text.into(),
+            stream_steps: Vec::new(),
+            stream_samples_seen: Arc::new(Mutex::new(Vec::new())),
+            sessions_dropped: Arc::new(AtomicUsize::new(0)),
+            interim_delay: Duration::ZERO,
         }
+    }
+
+    fn with_stream_steps(mut self, steps: Vec<&str>) -> Self {
+        self.stream_steps = steps.into_iter().map(str::to_owned).collect();
+        self
+    }
+
+    const fn with_interim_delay(mut self, delay: Duration) -> Self {
+        self.interim_delay = delay;
+        self
+    }
+}
+
+struct MockStreamSession {
+    steps: Vec<String>,
+    step_idx: usize,
+    confirmed: String,
+    final_text: String,
+    language: Option<Language>,
+    total_samples: usize,
+    samples_log: Arc<Mutex<Vec<usize>>>,
+    sessions_dropped: Arc<AtomicUsize>,
+    interim_delay: Duration,
+}
+
+impl Drop for MockStreamSession {
+    fn drop(&mut self) {
+        self.sessions_dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl StreamingSession for MockStreamSession {
+    fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta> {
+        if !self.interim_delay.is_zero() {
+            std::thread::sleep(self.interim_delay);
+        }
+        self.total_samples += samples.len();
+        if self.step_idx < self.steps.len() {
+            let next_confirmed = self.steps[self.step_idx].clone();
+            self.step_idx += 1;
+            let committed = if next_confirmed == self.confirmed {
+                String::new()
+            } else {
+                next_confirmed.clone()
+            };
+            self.confirmed = next_confirmed;
+            vec![StreamDelta {
+                committed,
+                confirmed_text: self.confirmed.clone(),
+                pending: String::new(),
+                language: Some(self.language.unwrap_or(Language::En)),
+                pass_ms: 5,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn confirmed_text(&self) -> &str {
+        &self.confirmed
+    }
+
+    fn language(&self) -> Option<Language> {
+        self.language
+    }
+
+    fn finish(self: Box<Self>) -> Result<Transcript, WhistleError> {
+        self.samples_log.lock().unwrap().push(self.total_samples);
+        Ok(Transcript {
+            text: self.final_text.clone(),
+            language: self.language.unwrap_or(Language::En),
+            tokens: vec![1, 2, 3],
+        })
     }
 }
 
@@ -57,6 +145,24 @@ impl Transcriber for MockTranscriber {
             language: opts.language.unwrap_or(Language::En),
             tokens: vec![1, 2, 3],
         })
+    }
+
+    fn start_stream(
+        &self,
+        opts: TranscribeOptions,
+        _config: StreamConfig,
+    ) -> Result<Box<dyn StreamingSession>, WhistleError> {
+        Ok(Box::new(MockStreamSession {
+            steps: self.stream_steps.clone(),
+            step_idx: 0,
+            confirmed: String::new(),
+            final_text: self.response_text.clone(),
+            language: opts.language,
+            total_samples: 0,
+            samples_log: Arc::clone(&self.stream_samples_seen),
+            sessions_dropped: Arc::clone(&self.sessions_dropped),
+            interim_delay: self.interim_delay,
+        }))
     }
 }
 
@@ -95,13 +201,13 @@ fn audio_start_map() -> Map<String, Value> {
 async fn wyoming_tcp_describe_and_sequential_transcriptions() {
     let transcriber = Arc::new(MockTranscriber::new("turn on the kitchen lights"));
     let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
-    let state = Arc::new(ServerState::new(
-        Arc::clone(&transcriber),
-        Some(Language::En),
-        6,
-        keywords,
-        1,
-    ));
+    let state = Arc::new(
+        ServerState::new(Arc::clone(&transcriber), Some(Language::En), 6, keywords, 1)
+            .with_streaming(ServerStreamConfig {
+                enabled: false,
+                ..ServerStreamConfig::default()
+            }),
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -113,7 +219,7 @@ async fn wyoming_tcp_describe_and_sequential_transcriptions() {
     let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::new(write_half);
 
-    // 1. Send `describe` -> expect `info` with all 7 Whistle languages.
+    // 1. Send `describe` -> expect `info` with all 7 Whistle languages and streaming disabled.
     write_event(&mut writer, &WyomingEvent::new("describe"))
         .await
         .unwrap();
@@ -131,9 +237,11 @@ async fn wyoming_tcp_describe_and_sequential_transcriptions() {
         .collect();
     assert_eq!(langs, vec!["en", "de", "fr", "es", "it", "nl", "pl"]);
 
-    // 2. Full transcription with per-request language override ("fr").
+    // 2. Full batch transcription with per-request language override ("fr") and context echoing.
+    let ctx = json!({"conversation_id": "conv-7"});
     let mut transcribe_data = Map::new();
     transcribe_data.insert("language".to_owned(), Value::String("fr".to_owned()));
+    transcribe_data.insert("context".to_owned(), ctx.clone());
     write_event(
         &mut writer,
         &WyomingEvent::with_data("transcribe", transcribe_data),
@@ -167,6 +275,8 @@ async fn wyoming_tcp_describe_and_sequential_transcriptions() {
     let transcript = read_event(&mut reader).await.unwrap().unwrap();
     assert_eq!(transcript.event_type, "transcript");
     assert_eq!(transcript.data["text"], "turn on the kitchen lights");
+    assert_eq!(transcript.data["language"], "fr");
+    assert_eq!(transcript.data["context"], ctx);
 
     // 3. Same TCP connection: too-short clip (< 100ms) returns empty transcript without model call.
     write_event(
@@ -342,13 +452,14 @@ async fn ha_websocket_mock_extracts_keywords_and_updates_arcswap() {
 async fn wyoming_tcp_handles_multiple_concurrent_connections() {
     let transcriber = Arc::new(MockTranscriber::new("hello world"));
     let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
-    let state = Arc::new(ServerState::new(
-        Arc::clone(&transcriber),
-        None,
-        8,
-        keywords,
-        1,
-    ));
+    let state = Arc::new(
+        ServerState::new(Arc::clone(&transcriber), None, 8, keywords, 1).with_streaming(
+            ServerStreamConfig {
+                enabled: false,
+                ..ServerStreamConfig::default()
+            },
+        ),
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -467,4 +578,461 @@ async fn ha_websocket_ignores_unsupported_floor_registry() {
     assert_eq!(*compiler.captured.lock().unwrap(), vec!["Garage Door"]);
 
     mock_ha.await.unwrap();
+}
+
+async fn send_audio_chunk<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    start_data: &Map<String, Value>,
+    samples: usize,
+) {
+    write_event(
+        writer,
+        &WyomingEvent::with_data_and_payload(
+            "audio-chunk",
+            start_data.clone(),
+            pcm_i16_silence(samples),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_short_streaming_utterance<
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+>(
+    reader: &mut R,
+    writer: &mut W,
+    start_data: &Map<String, Value>,
+) {
+    write_event(
+        writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+    send_audio_chunk(writer, start_data, 800).await;
+    write_event(writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read_event(reader).await.unwrap().unwrap().event_type,
+        "transcript-start"
+    );
+    let short_tx = read_event(reader).await.unwrap().unwrap();
+    assert_eq!(short_tx.event_type, "transcript");
+    assert_eq!(short_tx.data["text"], "");
+    assert!(short_tx.data.get("context").is_none());
+    let short_stop = read_event(reader).await.unwrap().unwrap();
+    assert_eq!(short_stop.event_type, "transcript-stop");
+    assert!(short_stop.data.is_empty());
+}
+
+#[tokio::test]
+async fn wyoming_tcp_streaming_end_to_end_with_mock() {
+    let transcriber = Arc::new(
+        MockTranscriber::new("turn on the kitchen lights").with_stream_steps(vec![
+            "turn on",
+            "turn on", // duplicate: must be deduplicated
+            "turn on the kitchen",
+        ]),
+    );
+    let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+    let state = Arc::new(
+        ServerState::new(Arc::clone(&transcriber), None, 8, keywords, 1).with_streaming(
+            ServerStreamConfig {
+                enabled: true,
+                engine: StreamConfig {
+                    min_audio_ms: 250,
+                    step_interval_ms: 250,
+                    ..StreamConfig::default()
+                },
+            },
+        ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(run_server(listener, state, shutdown_rx));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    // 1. `describe` -> `info` must advertise `supports_transcript_streaming: true`.
+    write_event(&mut writer, &WyomingEvent::new("describe"))
+        .await
+        .unwrap();
+    let info = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(info.event_type, "info");
+    assert_eq!(info.data["asr"][0]["supports_transcript_streaming"], true);
+
+    // 2. Streaming utterance with context echoing and deduplicated chunks.
+    let ctx = json!({"request_id": "stream-1"});
+    let mut transcribe_data = Map::new();
+    transcribe_data.insert("language".to_owned(), Value::String("en".to_owned()));
+    transcribe_data.insert("context".to_owned(), ctx.clone());
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("transcribe", transcribe_data),
+    )
+    .await
+    .unwrap();
+
+    let start_data = audio_start_map();
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Chunk 1 (250 ms = 4,000 samples) -> pass 1 -> transcript-start + transcript-chunk("turn on").
+    send_audio_chunk(&mut writer, &start_data, 4000).await;
+    let start_ev = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(start_ev.event_type, "transcript-start");
+    assert_eq!(start_ev.data["language"], "en");
+    assert_eq!(start_ev.data["context"], ctx);
+
+    let chunk1 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(chunk1.event_type, "transcript-chunk");
+    assert_eq!(chunk1.data["text"], "turn on");
+    assert_eq!(chunk1.data["language"], "en");
+    assert_eq!(chunk1.data["context"], ctx);
+
+    // Chunk 2 (250 ms) -> pass 2 returns duplicate "turn on" (must NOT emit duplicate chunk).
+    send_audio_chunk(&mut writer, &start_data, 4000).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Chunk 3 (250 ms) -> pass 3 advances to "turn on the kitchen".
+    send_audio_chunk(&mut writer, &start_data, 4000).await;
+    let chunk2 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(chunk2.event_type, "transcript-chunk");
+    assert_eq!(chunk2.data["text"], "turn on the kitchen");
+    assert_eq!(chunk2.data["context"], ctx);
+
+    // Tail audio + audio-stop -> final `transcript` followed by `transcript-stop`.
+    send_audio_chunk(&mut writer, &start_data, 1600).await;
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+
+    let final_ev = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(final_ev.event_type, "transcript");
+    assert_eq!(final_ev.data["text"], "turn on the kitchen lights");
+    assert_eq!(final_ev.data["language"], "en");
+    assert_eq!(final_ev.data["context"], ctx);
+
+    let stop_ev = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(stop_ev.event_type, "transcript-stop");
+    assert!(stop_ev.data.is_empty());
+
+    // 3. Second utterance on same connection: < 100 ms emits lazy transcript-start -> transcript("") -> transcript-stop.
+    assert_short_streaming_utterance(&mut reader, &mut writer, &start_data).await;
+
+    assert_eq!(
+        *transcriber.stream_samples_seen.lock().unwrap(),
+        vec![13_600]
+    );
+
+    drop(reader);
+    drop(writer);
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wyoming_tcp_streaming_skips_interim_when_semaphore_busy() {
+    let transcriber = Arc::new(
+        MockTranscriber::new("coalesced final transcript").with_stream_steps(vec!["interim"]),
+    );
+    let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+    let state = Arc::new(
+        ServerState::new(Arc::clone(&transcriber), Some(Language::En), 8, keywords, 1)
+            .with_streaming(ServerStreamConfig {
+                enabled: true,
+                engine: StreamConfig {
+                    min_audio_ms: 250,
+                    step_interval_ms: 250,
+                    ..StreamConfig::default()
+                },
+            }),
+    );
+
+    // Hold the only semaphore permit so interim passes must be skipped without blocking ingestion.
+    let held_permit = state.semaphore.clone().acquire_owned().await.unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(run_server(listener, Arc::clone(&state), shutdown_rx));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    let start_data = audio_start_map();
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+    for _ in 0..4 {
+        write_event(
+            &mut writer,
+            &WyomingEvent::with_data_and_payload(
+                "audio-chunk",
+                start_data.clone(),
+                pcm_i16_silence(4000),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+
+    // Release permit so final finish() can run with all 16,000 coalesced samples.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(held_permit);
+
+    let ev1 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev1.event_type, "transcript-start");
+    let ev2 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev2.event_type, "transcript");
+    assert_eq!(ev2.data["text"], "coalesced final transcript");
+    let ev3 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev3.event_type, "transcript-stop");
+
+    assert_eq!(
+        *transcriber.stream_samples_seen.lock().unwrap(),
+        vec![16_000]
+    );
+
+    drop(reader);
+    drop(writer);
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wyoming_tcp_streaming_real_model_if_present() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_path = repo_root.join("models/whistle.cact");
+    let wav_path = repo_root.join("tests/fixtures/jfk.wav");
+    if !model_path.exists() || !wav_path.exists() {
+        return;
+    }
+
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    // Standard 44-byte RIFF PCM header -> 16 kHz mono s16le payload.
+    assert!(wav_bytes.len() > 44 && &wav_bytes[0..4] == b"RIFF");
+    let pcm_bytes = wav_bytes[44..].to_vec();
+
+    let model = Arc::new(WhistleModel::from_file(&model_path).unwrap());
+    let transcriber = Arc::new(WhistleTranscriber::new(Arc::clone(&model), 1));
+    let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+    let state = Arc::new(
+        ServerState::new(transcriber, Some(Language::En), 8, keywords, 1).with_streaming(
+            ServerStreamConfig {
+                enabled: true,
+                engine: StreamConfig {
+                    min_audio_ms: 1000,
+                    step_interval_ms: 1000,
+                    ..StreamConfig::default()
+                },
+            },
+        ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(run_server(listener, state, shutdown_rx));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    let start_data = audio_start_map();
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Stream 1-second chunks (32,000 bytes each) with brief spacing so interim passes can fire.
+    let writer_task = tokio::spawn(async move {
+        for chunk in pcm_bytes.chunks(32_000) {
+            write_event(
+                &mut writer,
+                &WyomingEvent::with_data_and_payload(
+                    "audio-chunk",
+                    start_data.clone(),
+                    chunk.to_vec(),
+                ),
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+            .await
+            .unwrap();
+        writer
+    });
+
+    let mut events = Vec::new();
+    loop {
+        let ev = read_event(&mut reader).await.unwrap().unwrap();
+        let is_stop = ev.event_type == "transcript-stop";
+        events.push(ev);
+        if is_stop {
+            break;
+        }
+    }
+
+    let writer = writer_task.await.unwrap();
+
+    assert_eq!(events.first().unwrap().event_type, "transcript-start");
+    assert_eq!(events.last().unwrap().event_type, "transcript-stop");
+    let final_ev = &events[events.len() - 2];
+    assert_eq!(final_ev.event_type, "transcript");
+    assert_eq!(final_ev.data["language"], "en");
+
+    // Verify all interim `transcript-chunk` events are strictly advancing and non-empty.
+    let mut prev_chunk = String::new();
+    for ev in &events[1..events.len() - 2] {
+        assert_eq!(ev.event_type, "transcript-chunk");
+        let text = ev.data["text"].as_str().unwrap();
+        assert_ne!(text, "");
+        assert_ne!(text, prev_chunk);
+        prev_chunk = text.to_owned();
+    }
+
+    // Compare normalized words (2-pass streaming may commit words before trailing clause punctuation).
+    let norm_words = |s: &str| -> Vec<String> {
+        s.split_whitespace()
+            .map(|w| {
+                w.trim_end_matches(['.', ',', '!', '?', ';', ':'])
+                    .to_lowercase()
+            })
+            .collect()
+    };
+    assert_eq!(
+        norm_words(final_ev.data["text"].as_str().unwrap()),
+        norm_words(
+            "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country."
+        )
+    );
+
+    drop(reader);
+    drop(writer);
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wyoming_tcp_streaming_early_disconnect_recycles_resources() {
+    let transcriber = Arc::new(
+        MockTranscriber::new("recovered after disconnect")
+            .with_stream_steps(vec!["recovered"])
+            .with_interim_delay(Duration::from_millis(80)),
+    );
+    let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+    let state = Arc::new(
+        ServerState::new(Arc::clone(&transcriber), Some(Language::En), 8, keywords, 1)
+            .with_streaming(ServerStreamConfig {
+                enabled: true,
+                engine: StreamConfig {
+                    min_audio_ms: 250,
+                    step_interval_ms: 250,
+                    ..StreamConfig::default()
+                },
+            }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(run_server(listener, Arc::clone(&state), shutdown_rx));
+
+    // Client 1: start streaming, trigger an in-flight interim pass, then drop TCP mid-stream.
+    {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut writer = BufWriter::new(stream);
+        let start_data = audio_start_map();
+        write_event(
+            &mut writer,
+            &WyomingEvent::with_data("audio-start", start_data.clone()),
+        )
+        .await
+        .unwrap();
+        send_audio_chunk(&mut writer, &start_data, 4000).await;
+        // Brief pause so the server spawns the in-flight interim pass before disconnect.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Wait for the aborted in-flight blocking task to drop the session & release the semaphore.
+    let mut recycled = false;
+    for _ in 0..40 {
+        if transcriber.sessions_dropped.load(Ordering::SeqCst) == 1
+            && state.semaphore.available_permits() == 1
+        {
+            recycled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        recycled,
+        "early disconnect must drop StreamingSession (dropped={}) and release semaphore (permits={})",
+        transcriber.sessions_dropped.load(Ordering::SeqCst),
+        state.semaphore.available_permits()
+    );
+
+    // Client 2: follow-up streaming request must succeed cleanly.
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    let start_data = audio_start_map();
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+    send_audio_chunk(&mut writer, &start_data, 4000).await;
+    let ev1 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev1.event_type, "transcript-start");
+    let ev2 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev2.event_type, "transcript-chunk");
+    assert_eq!(ev2.data["text"], "recovered");
+
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+    let ev3 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev3.event_type, "transcript");
+    assert_eq!(ev3.data["text"], "recovered after disconnect");
+    let ev4 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev4.event_type, "transcript-stop");
+
+    drop(reader);
+    drop(writer);
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
+
+    assert_eq!(transcriber.sessions_dropped.load(Ordering::SeqCst), 2);
+    assert_eq!(state.semaphore.available_permits(), 1);
 }
