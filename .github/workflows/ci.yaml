@@ -46,7 +46,7 @@ jobs:
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yaml$|\.github/actions/image-check/)' <<< "$changed"; then
+          if grep -Eq '^(Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yaml$|\.github/actions/image/)' <<< "$changed"; then
             echo "docker=true" >> "$GITHUB_OUTPUT"
           else
             echo "docker=false" >> "$GITHUB_OUTPUT"
@@ -117,7 +117,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ./.github/actions/image-check
+      - uses: ./.github/actions/image
         with:
           arch: amd64
           platform: linux/amd64
@@ -131,7 +131,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ./.github/actions/image-check
+      - uses: ./.github/actions/image
         with:
           arch: arm64
           platform: linux/arm64
