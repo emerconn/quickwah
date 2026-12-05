@@ -14,7 +14,7 @@ Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container wi
 
 ## Benchmarks
 
-### NAS CPU — Intel Celeron J4125 (4-core x86-64, SSE4.1 / no AVX)
+### NAS — Intel Celeron J4125 (4-core x86-64, SSE4.1 / no AVX)
 
 Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
 
