@@ -1,6 +1,7 @@
 [package]
 name = "wyoming-whistle"
 description = "Pure-Rust Wyoming Protocol STT server powered by Cactus Whistle"
+publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
