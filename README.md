@@ -21,7 +21,7 @@ Measured end-to-end over Wyoming TCP (`1` warm-up + `2` timed runs, `WHISTLE_LAN
 | Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `v0.2.1` (`L=8`, streaming on) | Rust `v0.1.0` (`WHISTLE_LAYERS=6`) |
 | --- | ---: | ---: | ---: |
 | Container image size | 184 MB | **20.2 MB** (9.1× smaller, weights baked in) | 20.1 MB |
-| Container startup | — | **43 ms** (`--read-only`, UID `10001`) | 37 ms |
+| Container startup (`docker run` → `describe`) | 1,444 ms (warm cache, HF HEAD check) | **355 ms** (**4.1× faster**, ~32 ms in-container) | ~355 ms |
 | RSS (idle / post-request) | 56.9 MiB / 65.5 MiB | **29.4 MiB / 45.9 MiB** | — / 45.7 MiB |
 | `jfk_short.wav` (3.75 s, burst) | 2,331 ms (1.6× RT) | **723 ms** (5.2× RT, **3.22× faster**) | **646 ms** (5.8× RT, **3.61× faster**) |
 | `jfk.wav` (11.0 s, burst) | 7,348 ms (1.5× RT) | **2,433 ms** (4.5× RT, **3.02× faster**) | **2,126 ms** (5.2× RT, **3.46× faster**) |
