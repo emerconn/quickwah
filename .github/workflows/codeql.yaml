@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   changes:
-    name: Detect CodeQL changes
+    name: Changes [CodeQL]
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -45,7 +45,7 @@ jobs:
           fi
 
   analyze:
-    name: Analyze (Rust)
+    name: Analyze [Rust]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest

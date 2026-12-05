@@ -18,7 +18,7 @@ env:
 
 jobs:
   changes:
-    name: Detect CI changes
+    name: Changes [CI]
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
