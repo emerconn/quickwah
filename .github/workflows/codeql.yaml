@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   changes:
-    name: Detect changes
+    name: Detect CodeQL changes
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
