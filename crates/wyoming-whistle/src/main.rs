@@ -1,26 +1,37 @@
-//! Wyoming Protocol speech-to-text server backed by `whistle-engine`.
+//! Pure-Rust Wyoming Protocol speech-to-text server powered by `whistle-engine`.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use clap::Parser;
-use tracing::info;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use whistle_engine::{Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, WhistleModel};
+use wyoming_whistle::ha_keywords::{HaSyncConfig, clean_and_dedupe_keywords, run_sync_loop};
+use wyoming_whistle::wyoming::{ServerState, WhistleTranscriber, parse_wyoming_uri, run_server};
 
 /// Pure-Rust Wyoming STT server powered by Cactus Whistle.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(name = "wyoming-whistle", version, about)]
 struct Args {
     /// Wyoming server bind URI (e.g. `tcp://0.0.0.0:10300`).
-    #[arg(long, env = "WHISTLE_URI", default_value = "tcp://0.0.0.0:10300")]
+    #[arg(long, env = "WYOMING_URI", default_value = "tcp://0.0.0.0:10300")]
     uri: String,
 
     /// Path to the `whistle.cact` model weights file.
-    #[arg(long, env = "WHISTLE_MODEL", default_value = "/models/whistle.cact")]
+    #[arg(
+        long,
+        env = "WHISTLE_MODEL_PATH",
+        default_value = "/models/whistle.cact"
+    )]
     model: PathBuf,
 
-    /// Default ISO 639-1 language code (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`).
+    /// Optional forced ISO 639-1 language (`en|de|fr|es|it|nl|pl`) to skip language-ID latency.
     #[arg(long, env = "WHISTLE_LANGUAGE")]
     language: Option<Language>,
 
@@ -33,38 +44,65 @@ struct Args {
     )]
     layers: u8,
 
-    /// Number of worker threads for inference (defaults to available parallelism).
+    /// Optional Rayon worker thread count for inference.
     #[arg(long, env = "WHISTLE_THREADS")]
-    threads: Option<usize>,
+    threads: Option<NonZeroUsize>,
 
-    /// Comma-separated extra keywords to bias during beam search.
-    #[arg(long, env = "WHISTLE_EXTRA_KEYWORDS", value_delimiter = ',')]
-    extra_keywords: Vec<String>,
-
-    /// Optional Home Assistant base URL for entity keyword syncing.
+    /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
     #[arg(long, env = "HA_URL")]
     ha_url: Option<String>,
 
-    /// Optional Home Assistant long-lived access token.
-    #[arg(long, env = "HA_TOKEN")]
+    /// Optional Home Assistant long-lived access token (never logged).
+    #[arg(long, env = "HA_TOKEN", hide_env_values = true)]
     ha_token: Option<String>,
 
-    /// Interval in seconds between Home Assistant entity keyword syncs.
-    #[arg(long, env = "HA_SYNC_INTERVAL", default_value_t = 300)]
-    ha_sync_interval: u64,
+    /// Interval in seconds between Home Assistant keyword refreshes.
+    #[arg(long, env = "WHISTLE_REFRESH_SECS", default_value_t = 3600)]
+    ha_refresh_secs: u64,
 
-    /// Log level filter (`error`, `warn`, `info`, `debug`, `trace`).
-    #[arg(long, env = "WHISTLE_LOG_LEVEL", default_value = "info")]
-    log_level: String,
+    /// Optional comma-separated extra keywords to bias during beam search.
+    #[arg(long, env = "WHISTLE_EXTRA_KEYWORDS", value_delimiter = ',')]
+    extra_keywords: Vec<String>,
+
+    /// Maximum concurrent inference requests (defaults to 1 for low-power CPUs).
+    #[arg(long, env = "WHISTLE_MAX_CONCURRENT", default_value = "1")]
+    max_concurrent: NonZeroUsize,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let env_filter =
-        EnvFilter::try_new(&args.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
+
+    if let Some(num_threads) = args.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads.get())
+            .build_global()
+            .context("failed to configure Rayon global thread pool")?;
+    }
+
+    let bind_addr = parse_wyoming_uri(&args.uri)?;
+    let extra_keywords = clean_and_dedupe_keywords(args.extra_keywords);
+
+    let ha_config = match (args.ha_url.as_deref(), args.ha_token) {
+        (Some(url), Some(token)) if !token.trim().is_empty() => Some(HaSyncConfig::new(
+            url,
+            token,
+            args.ha_refresh_secs,
+            extra_keywords.clone(),
+        )?),
+        (Some(_), _) => {
+            warn!("--ha-url set without --ha-token; Home Assistant keyword sync disabled");
+            None
+        }
+        (None, Some(_)) => {
+            warn!("--ha-token set without --ha-url; Home Assistant keyword sync disabled");
+            None
+        }
+        (None, None) => None,
+    };
 
     info!(
         uri = %args.uri,
@@ -72,13 +110,89 @@ async fn main() -> Result<()> {
         language = ?args.language,
         layers = args.layers,
         threads = ?args.threads,
-        extra_keywords = args.extra_keywords.len(),
-        ha_sync_enabled = args.ha_url.is_some() && args.ha_token.is_some(),
-        ha_sync_interval = args.ha_sync_interval,
+        max_concurrent = args.max_concurrent,
+        extra_keywords = extra_keywords.len(),
+        ha_sync_enabled = ha_config.is_some(),
+        ha_refresh_secs = args.ha_refresh_secs,
         "starting wyoming-whistle"
     );
 
-    let _model = WhistleModel::from_file(&args.model)?;
+    let model = Arc::new(
+        WhistleModel::from_file(&args.model)
+            .with_context(|| format!("failed to load model from {}", args.model.display()))?,
+    );
 
-    Ok(())
+    let initial_automaton = model.compile_keywords(&extra_keywords);
+    let keywords = Arc::new(ArcSwap::from_pointee(initial_automaton));
+
+    let max_concurrent = args.max_concurrent.get();
+    let transcriber = Arc::new(WhistleTranscriber::new(Arc::clone(&model), max_concurrent));
+    let state = Arc::new(ServerState::new(
+        transcriber,
+        args.language,
+        usize::from(args.layers),
+        Arc::clone(&keywords),
+        max_concurrent,
+    ));
+
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("failed to bind Wyoming TCP listener on {bind_addr}"))?;
+    let local_addr = listener.local_addr()?;
+    info!(address = %local_addr, "Wyoming STT server listening");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let ha_task = ha_config.map(|cfg| {
+        let compiler = Arc::clone(&model);
+        let kw_swap = Arc::clone(&keywords);
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            run_sync_loop(cfg, compiler, kw_swap, rx).await;
+        })
+    });
+
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = signal_tx.send(true);
+    });
+
+    let server_res = run_server(listener, state, shutdown_rx).await;
+
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = ha_task {
+        let _ = handle.await;
+    }
+
+    server_res
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(error = %err, "failed to install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => info!("received SIGINT"),
+        () = terminate => info!("received SIGTERM"),
+    }
 }

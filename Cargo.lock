@@ -1119,7 +1119,6 @@ dependencies = [
 name = "whistle-engine"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "criterion",
  "memmap2",
  "rayon",
@@ -1251,6 +1250,8 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "clap",
+ "futures-util",
+ "rayon",
  "serde",
  "serde_json",
  "tokio",

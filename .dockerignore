@@ -1,0 +1,16 @@
+target/
+.git/
+.github/
+models/
+scripts/
+docs/
+.env
+.env.*
+.DS_Store
+*.swp
+*.swo
+.gitignore
+.gitleaks.toml
+deny.toml
+README.md
+LICENSE

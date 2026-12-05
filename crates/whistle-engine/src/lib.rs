@@ -72,11 +72,7 @@ impl Language {
     /// Parses an ISO 639-1 language code or BCP-47 locale tag (e.g. `"en"`, `"en-US"`, `"de_DE"`).
     #[must_use]
     pub fn from_code(input: &str) -> Option<Self> {
-        let primary = input
-            .trim()
-            .split(['-', '_'])
-            .next()
-            .unwrap_or_default();
+        let primary = input.trim().split(['-', '_']).next().unwrap_or_default();
 
         if primary.eq_ignore_ascii_case("en") {
             Some(Self::En)
@@ -147,25 +143,7 @@ pub enum WhistleError {
     NotImplemented(&'static str),
 }
 
-/// Compiled keyword-biasing automaton (`Send + Sync`) for beam search.
-#[derive(Debug, Clone, Default)]
-pub struct KeywordAutomaton {
-    keyword_count: usize,
-}
-
-impl KeywordAutomaton {
-    /// Returns the number of compiled keywords.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.keyword_count
-    }
-
-    /// Returns `true` if no keywords are registered.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.keyword_count == 0
-    }
-}
+pub use keywords::{KeywordAutomaton, KeywordState};
 
 /// Per-request transcription configuration.
 #[derive(Debug, Clone)]
@@ -202,35 +180,83 @@ pub struct Transcript {
 /// Reusable scratch buffers for zero-allocation steady-state inference.
 #[derive(Debug, Default)]
 pub struct InferenceWorkspace {
-    _private: (),
+    /// Reusable stem, encoder, and cross-attention preparation buffers.
+    pub encoder: encoder::EncoderWorkspace,
+    /// Reusable per-beam KV/conv/engram caches and single-step decoder scratch buffers.
+    pub decoder: decoder::DecoderWorkspace,
 }
 
 /// Loaded Cactus Whistle model ready for thread-safe concurrent inference.
 #[derive(Debug)]
 pub struct WhistleModel {
-    _private: (),
+    cact: cact::CactModel,
+    frontend: audio::AudioFrontend,
 }
 
 impl WhistleModel {
     /// Loads a `.cact` model file from disk.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let _path = path.as_ref();
-        Err(WhistleError::NotImplemented("WhistleModel::from_file"))
+        let cact = cact::CactModel::from_file(path)?;
+        let frontend = audio::AudioFrontend::new(&cact.mel_filterbank);
+        Ok(Self { cact, frontend })
+    }
+
+    /// Returns the underlying parsed `.cact` model weights and tokenizer.
+    #[must_use]
+    pub const fn cact(&self) -> &cact::CactModel {
+        &self.cact
+    }
+
+    /// Returns the precomputed audio frontend (Hann window, FFT twiddles, silence-gate band).
+    #[must_use]
+    pub const fn frontend(&self) -> &audio::AudioFrontend {
+        &self.frontend
     }
 
     /// Compiles a list of keyword phrases into a reusable [`KeywordAutomaton`].
+    ///
+    /// Following the Whistle specification, each non-empty phrase is expanded to
+    /// as-given, lowercase, and title-case spellings, and tokenized both with and
+    /// without a leading space (so mid-transcript `▁`-prefixed words and
+    /// start-of-transcript words both match). Any sequence containing a special
+    /// token is dropped.
     #[must_use]
     pub fn compile_keywords(&self, keywords: &[String]) -> KeywordAutomaton {
-        KeywordAutomaton {
-            keyword_count: keywords.len(),
+        let tok = &self.cact.tokenizer;
+        let mut sequences = Vec::with_capacity(keywords.len() * 6);
+
+        for raw in keywords {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_lowercase();
+            let title = title_case(trimmed);
+
+            let spellings = [trimmed, lower.as_str(), title.as_str()];
+            for spelling in spellings {
+                for with_space in [false, true] {
+                    let ids = if with_space {
+                        tok.encode(&format!(" {spelling}"))
+                    } else {
+                        tok.encode(spelling)
+                    };
+                    if !ids.is_empty() && ids.iter().all(|&id| !tok.is_special(id)) {
+                        sequences.push(ids);
+                    }
+                }
+            }
         }
+
+        KeywordAutomaton::from_token_sequences(&sequences)
     }
 
     /// Allocates a new reusable [`InferenceWorkspace`] sized for this model.
     #[must_use]
     pub fn new_workspace(&self) -> InferenceWorkspace {
-        let _ = self;
-        InferenceWorkspace::default()
+        let mut ws = InferenceWorkspace::default();
+        ws.decoder.ensure_sized(&self.cact, beam::BEAM_WIDTH);
+        ws
     }
 
     /// Transcribes 16 kHz mono `f32` PCM audio (samples in `[-1.0, 1.0]`).
@@ -240,7 +266,6 @@ impl WhistleModel {
         opts: &TranscribeOptions,
         ws: &mut InferenceWorkspace,
     ) -> Result<Transcript> {
-        let _ = (self, pcm_16k_f32, ws);
         if !(MIN_DECODER_LAYERS..=MAX_DECODER_LAYERS).contains(&opts.layers) {
             return Err(WhistleError::InvalidLayerCount {
                 requested: opts.layers,
@@ -248,18 +273,81 @@ impl WhistleModel {
                 max: MAX_DECODER_LAYERS,
             });
         }
-        Err(WhistleError::NotImplemented("WhistleModel::transcribe"))
+        if pcm_16k_f32.len() > audio::MAX_AUDIO_SAMPLES {
+            return Err(WhistleError::InvalidAudio(format!(
+                "audio length {} exceeds 30 s single-pass limit ({} samples)",
+                pcm_16k_f32.len(),
+                audio::MAX_AUDIO_SAMPLES
+            )));
+        }
+
+        let features = self
+            .frontend
+            .extract(pcm_16k_f32, &self.cact.mel_filterbank);
+        if features.is_silence {
+            return Ok(Transcript {
+                text: String::new(),
+                language: opts.language.unwrap_or(Language::En),
+                tokens: Vec::new(),
+            });
+        }
+
+        let (enc_out, t_enc) =
+            encoder::encode_mel(&self.cact, &features.mel, features.frames, &mut ws.encoder);
+        let cross = encoder::prepare_cross_attention(&self.cact, &enc_out, t_enc, &mut ws.encoder);
+
+        Ok(beam::beam_search(
+            &self.cact,
+            &cross,
+            opts.language,
+            opts.layers,
+            opts.keywords.as_deref(),
+            &mut ws.decoder,
+        ))
     }
 
     /// Computes encoder audio embeddings from 16 kHz mono `f32` PCM audio.
-    pub fn embed(
-        &self,
-        pcm_16k_f32: &[f32],
-        ws: &mut InferenceWorkspace,
-    ) -> Result<Vec<f32>> {
-        let _ = (self, pcm_16k_f32, ws);
-        Err(WhistleError::NotImplemented("WhistleModel::embed"))
+    pub fn embed(&self, pcm_16k_f32: &[f32], ws: &mut InferenceWorkspace) -> Result<Vec<f32>> {
+        if pcm_16k_f32.len() > audio::MAX_AUDIO_SAMPLES {
+            return Err(WhistleError::InvalidAudio(format!(
+                "audio length {} exceeds 30 s single-pass limit ({} samples)",
+                pcm_16k_f32.len(),
+                audio::MAX_AUDIO_SAMPLES
+            )));
+        }
+        let features = self
+            .frontend
+            .extract(pcm_16k_f32, &self.cact.mel_filterbank);
+        let (embeddings, _frames) =
+            encoder::encode_mel(&self.cact, &features.mel, features.frames, &mut ws.encoder);
+        Ok(embeddings)
     }
+}
+
+/// Converts a phrase to title case (capitalizing the first letter of each word,
+/// lowercasing remaining characters), matching Python's `str.title()` behavior
+/// for Whistle keyword biasing.
+fn title_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut new_word = true;
+    for ch in input.chars() {
+        if ch.is_alphabetic() {
+            if new_word {
+                for upper in ch.to_uppercase() {
+                    out.push(upper);
+                }
+                new_word = false;
+            } else {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        } else {
+            out.push(ch);
+            new_word = true;
+        }
+    }
+    out
 }
 
 const _: () = {

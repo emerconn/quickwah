@@ -1,0 +1,349 @@
+{
+  "model": {
+    "repo": "Cactus-Compute/whistle",
+    "file": "whistle.cact",
+    "size_bytes": 16919407,
+    "sha256": "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb"
+  },
+  "oracle": {
+    "package": "cactus-compute",
+    "version": "4.3.1"
+  },
+  "fixtures": {
+    "jfk_short": {
+      "wav": "jfk_short.wav",
+      "wav_sha256": "16967928dedd6b2f4563d1595aaf103e1eec553534eefeb79e065f8c75ec939a",
+      "channels": 1,
+      "sample_width_bytes": 2,
+      "sample_rate": 16000,
+      "num_samples": 60000,
+      "duration_s": 3.75,
+      "embed_file": "jfk_short.embed.f32",
+      "embed_frames": 47,
+      "embed_width": 512,
+      "embed_sha256": "248b345da9abca0652aa4bc57f3f6a466a495fa952827bc1de97d0190469ea8e",
+      "embed_l2_norm": 85.566576,
+      "embed_head_16": [
+        -0.31373,
+        1.429173,
+        -0.355728,
+        0.090948,
+        0.351232,
+        -1.009196,
+        -0.11716,
+        0.317825,
+        0.695831,
+        -0.734598,
+        0.341567,
+        -0.446862,
+        -0.014702,
+        1.676835,
+        0.350221,
+        -0.708057
+      ],
+      "transcribe_default": {
+        "text": "And so my fellow Americans.",
+        "language": "en"
+      },
+      "transcribe_forced": {
+        "en": {
+          "text": "And so my fellow Americans.",
+          "language": "en"
+        },
+        "pl": {
+          "text": "And so my fellow Americans.",
+          "language": "pl"
+        }
+      },
+      "transcribe_keywords": [
+        {
+          "keywords": [
+            "Americans"
+          ],
+          "text": "And so my fellow Americans.",
+          "language": "en"
+        },
+        {
+          "keywords": [
+            "fellow Americans",
+            "country"
+          ],
+          "text": "And so my fellow Americans.",
+          "language": "en"
+        }
+      ],
+      "transcribe_word_timestamps": {
+        "text": "And so my fellow Americans.",
+        "language": "en",
+        "words": [
+          {
+            "word": "And",
+            "start": 0.0,
+            "end": 0.64,
+            "probability": 0.802
+          },
+          {
+            "word": "so",
+            "start": 0.64,
+            "end": 0.96,
+            "probability": 0.986
+          },
+          {
+            "word": "my",
+            "start": 0.96,
+            "end": 1.28,
+            "probability": 0.697
+          },
+          {
+            "word": "fellow",
+            "start": 1.28,
+            "end": 1.68,
+            "probability": 0.912
+          },
+          {
+            "word": "Americans.",
+            "start": 1.68,
+            "end": 2.24,
+            "probability": 0.98
+          }
+        ]
+      }
+    },
+    "jfk": {
+      "wav": "jfk.wav",
+      "wav_sha256": "d7d4e74b8a333ed02186008bc109a1b1a19d16da668bd56e785d80d69a16a72f",
+      "channels": 1,
+      "sample_width_bytes": 2,
+      "sample_rate": 16000,
+      "num_samples": 176000,
+      "duration_s": 11.0,
+      "embed_file": "jfk.embed.f32",
+      "embed_frames": 138,
+      "embed_width": 512,
+      "embed_sha256": "4a1b3feddea6aadff5713b75613fb9f87cd9509bfae4bfc4d29cdd11ddccfb16",
+      "embed_l2_norm": 139.731025,
+      "embed_head_16": [
+        -1.700727,
+        -1.362526,
+        -0.897689,
+        -0.750463,
+        0.066872,
+        -1.326165,
+        -0.084269,
+        0.008721,
+        2.049232,
+        0.079493,
+        0.50739,
+        -1.016415,
+        -0.655677,
+        1.336857,
+        0.36977,
+        0.147395
+      ],
+      "transcribe_default": {
+        "text": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+        "language": "en"
+      },
+      "transcribe_forced": {
+        "en": {
+          "text": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+          "language": "en"
+        }
+      },
+      "transcribe_keywords": [
+        {
+          "keywords": [
+            "fellow Americans",
+            "country"
+          ],
+          "text": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+          "language": "en"
+        }
+      ],
+      "transcribe_word_timestamps": {
+        "text": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+        "language": "en",
+        "words": [
+          {
+            "word": "And",
+            "start": 0.4,
+            "end": 0.72,
+            "probability": 0.513
+          },
+          {
+            "word": "so,",
+            "start": 0.72,
+            "end": 1.04,
+            "probability": 0.99
+          },
+          {
+            "word": "my",
+            "start": 1.12,
+            "end": 1.28,
+            "probability": 0.996
+          },
+          {
+            "word": "fellow",
+            "start": 1.28,
+            "end": 1.68,
+            "probability": 0.942
+          },
+          {
+            "word": "Americans,",
+            "start": 1.68,
+            "end": 2.24,
+            "probability": 0.966
+          },
+          {
+            "word": "ask",
+            "start": 3.44,
+            "end": 3.76,
+            "probability": 0.954
+          },
+          {
+            "word": "not",
+            "start": 3.76,
+            "end": 4.4,
+            "probability": 0.937
+          },
+          {
+            "word": "what",
+            "start": 4.4,
+            "end": 5.6,
+            "probability": 0.912
+          },
+          {
+            "word": "your",
+            "start": 5.6,
+            "end": 6.0,
+            "probability": 0.996
+          },
+          {
+            "word": "country",
+            "start": 6.0,
+            "end": 6.4,
+            "probability": 0.998
+          },
+          {
+            "word": "can",
+            "start": 6.4,
+            "end": 6.72,
+            "probability": 0.996
+          },
+          {
+            "word": "do",
+            "start": 6.72,
+            "end": 6.96,
+            "probability": 1.0
+          },
+          {
+            "word": "for",
+            "start": 6.96,
+            "end": 7.2,
+            "probability": 0.994
+          },
+          {
+            "word": "you,",
+            "start": 7.2,
+            "end": 7.68,
+            "probability": 0.996
+          },
+          {
+            "word": "ask",
+            "start": 8.48,
+            "end": 8.56,
+            "probability": 0.957
+          },
+          {
+            "word": "what",
+            "start": 8.56,
+            "end": 8.88,
+            "probability": 0.991
+          },
+          {
+            "word": "you",
+            "start": 8.88,
+            "end": 9.2,
+            "probability": 0.997
+          },
+          {
+            "word": "can",
+            "start": 9.2,
+            "end": 9.44,
+            "probability": 0.995
+          },
+          {
+            "word": "do",
+            "start": 9.44,
+            "end": 9.68,
+            "probability": 0.999
+          },
+          {
+            "word": "for",
+            "start": 9.68,
+            "end": 9.92,
+            "probability": 0.998
+          },
+          {
+            "word": "your",
+            "start": 9.92,
+            "end": 10.16,
+            "probability": 0.997
+          },
+          {
+            "word": "country.",
+            "start": 10.16,
+            "end": 10.48,
+            "probability": 0.998
+          }
+        ]
+      }
+    },
+    "silence": {
+      "wav": "silence.wav",
+      "wav_sha256": "643f8a8dc8bd9c19225afffad2becfec5426180b3749cb208abdf1a6c8354efc",
+      "channels": 1,
+      "sample_width_bytes": 2,
+      "sample_rate": 16000,
+      "num_samples": 16000,
+      "duration_s": 1.0,
+      "embed_file": "silence.embed.f32",
+      "embed_frames": 13,
+      "embed_width": 512,
+      "embed_sha256": "98e5ec5fa06afee1891ebeb1a8c438d4c016639924f61b4662b4eb65fca098aa",
+      "embed_l2_norm": 50.168426,
+      "embed_head_16": [
+        0.034041,
+        1.116199,
+        0.488012,
+        -0.169766,
+        0.471051,
+        -0.610848,
+        -0.628334,
+        -0.696057,
+        0.570122,
+        -0.640491,
+        0.023886,
+        -0.978206,
+        -1.107102,
+        0.567538,
+        0.109805,
+        -0.73901
+      ],
+      "transcribe_default": {
+        "text": "",
+        "language": ""
+      },
+      "transcribe_forced": {},
+      "transcribe_keywords": [
+        {
+          "keywords": [
+            "hello"
+          ],
+          "text": "",
+          "language": ""
+        }
+      ]
+    }
+  }
+}

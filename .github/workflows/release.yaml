@@ -1,0 +1,280 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-push:
+    name: Build & Push (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            arch: amd64
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: arm64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version and image name
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="v0.0.0-${GITHUB_SHA::7}"
+          fi
+          IMAGE_NAME="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "image_name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build static musl binary
+        shell: bash
+        env:
+          # Baseline x86-64 on amd64 (no -C target-cpu=native or global AVX flags)
+          # so the binary runs on Celeron J4125 while using runtime SIMD dispatch.
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin wyoming-whistle --target "${{ matrix.target }}"
+          mkdir -p dist release-assets
+          cp "target/${{ matrix.target }}/release/wyoming-whistle" dist/wyoming-whistle
+          chmod 0755 dist/wyoming-whistle
+          file dist/wyoming-whistle
+          file dist/wyoming-whistle | grep -qiE "statically linked|static-pie linked"
+          tar -C dist -czf "release-assets/wyoming-whistle-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" wyoming-whistle
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball-${{ matrix.arch }}
+          path: release-assets/wyoming-whistle-*-linux-${{ matrix.arch }}.tar.gz
+          retention-days: 1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build local image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ci
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PREBUILT_BIN=dist/wyoming-whistle
+          load: true
+          tags: wyoming-whistle:smoke-${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Smoke test container (Wyoming describe -> info)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker logs smoke-test || true
+            docker rm -f smoke-test || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name smoke-test \
+            -p 127.0.0.1:10300:10300 \
+            "wyoming-whistle:smoke-${{ matrix.arch }}"
+
+          python3 - <<'PY'
+          import json
+          import socket
+          import sys
+          import time
+
+          deadline = time.monotonic() + 30.0
+          last_err = None
+          while time.monotonic() < deadline:
+              try:
+                  with socket.create_connection(("127.0.0.1", 10300), timeout=5.0) as sock:
+                      sock.settimeout(10.0)
+                      sock.sendall(b'{"type":"describe"}\n')
+                      buf = b""
+                      while b"\n" not in buf:
+                          chunk = sock.recv(4096)
+                          if not chunk:
+                              break
+                          buf += chunk
+                      header_line, rest = buf.split(b"\n", 1)
+                      header = json.loads(header_line.decode("utf-8"))
+                      data_len = int(header.get("data_length", 0))
+                      while len(rest) < data_len:
+                          chunk = sock.recv(4096)
+                          if not chunk:
+                              break
+                          rest += chunk
+                      if data_len > 0:
+                          data = json.loads(rest[:data_len].decode("utf-8"))
+                      else:
+                          data = header.get("data", {})
+                      assert header.get("type") == "info", f"Unexpected header: {header}"
+                      asr_programs = data.get("asr", [])
+                      assert any(p.get("name") == "whistle" for p in asr_programs), (
+                          f"Expected 'whistle' ASR program in info response: {data}"
+                      )
+                      print("Smoke test passed:", json.dumps({"header": header, "data": data}))
+                      sys.exit(0)
+              except Exception as exc:
+                  last_err = exc
+                  time.sleep(0.5)
+
+          print(f"Smoke test failed: {last_err}", file=sys.stderr)
+          sys.exit(1)
+          PY
+
+      - name: Push per-arch image by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ci
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PREBUILT_BIN=dist/wyoming-whistle
+          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      - name: Export image digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  merge-manifest:
+    name: Merge Multi-Arch Manifest
+    needs: [build-and-push]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          TAGS=(-t "${IMAGE_NAME}:sha-${SHORT_SHA}")
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            TAGS+=(
+              -t "${IMAGE_NAME}:${GITHUB_REF_NAME}"
+              -t "${IMAGE_NAME}:v${MAJOR}.${MINOR}"
+            )
+          fi
+
+          SOURCES=()
+          for f in /tmp/digests/*; do
+            SOURCES+=("${IMAGE_NAME}@sha256:$(basename "${f}")")
+          done
+
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "${IMAGE_NAME}:sha-${SHORT_SHA}"
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [build-and-push, merge-manifest]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-tarball-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum wyoming-whistle-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/wyoming-whistle-*.tar.gz
+            release-assets/SHA256SUMS
