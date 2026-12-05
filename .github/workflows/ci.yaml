@@ -46,7 +46,7 @@ jobs:
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+          if grep -Eq '^(Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yaml$|\.github/actions/image-check/)' <<< "$changed"; then
             echo "docker=true" >> "$GITHUB_OUTPUT"
           else
             echo "docker=false" >> "$GITHUB_OUTPUT"
@@ -108,97 +108,30 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
-  docker:
-    name: Image [${{ matrix.arch }}]
+  image-amd64:
+    name: Image [amd64]
     needs: changes
     if: needs.changes.outputs.docker == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            arch: amd64
-            platform: linux/amd64
-          - os: ubuntu-26.04-arm
-            arch: arm64
-            platform: linux/arm64
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build local image
-        uses: docker/build-push-action@v6
+      - uses: ./.github/actions/image-check
         with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          load: true
-          tags: wyoming-whistle:ci-smoke-${{ matrix.arch }}
-          cache-from: type=gha,scope=ci-docker-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.arch }}
+          arch: amd64
+          platform: linux/amd64
 
-      - name: Smoke test container (Wyoming describe -> info)
-        shell: bash
-        env:
-          IMAGE_TAG: wyoming-whistle:ci-smoke-${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          cleanup() {
-            docker logs smoke-test || true
-            docker rm -f smoke-test || true
-          }
-          trap cleanup EXIT
-
-          docker run -d --name smoke-test \
-            -p 127.0.0.1:10300:10300 \
-            "${IMAGE_TAG}"
-
-          python3 - <<'PY'
-          import json
-          import socket
-          import sys
-          import time
-
-          deadline = time.monotonic() + 30.0
-          last_err = None
-          while time.monotonic() < deadline:
-              try:
-                  with socket.create_connection(("127.0.0.1", 10300), timeout=5.0) as sock:
-                      sock.settimeout(10.0)
-                      sock.sendall(b'{"type":"describe"}\n')
-                      buf = b""
-                      while b"\n" not in buf:
-                          chunk = sock.recv(4096)
-                          if not chunk:
-                              break
-                          buf += chunk
-                      header_line, rest = buf.split(b"\n", 1)
-                      header = json.loads(header_line.decode("utf-8"))
-                      data_len = int(header.get("data_length", 0))
-                      while len(rest) < data_len:
-                          chunk = sock.recv(4096)
-                          if not chunk:
-                              break
-                          rest += chunk
-                      if data_len > 0:
-                          data = json.loads(rest[:data_len].decode("utf-8"))
-                      else:
-                          data = header.get("data", {})
-                      assert header.get("type") == "info", f"Unexpected header: {header}"
-                      asr_programs = data.get("asr", [])
-                      assert any(p.get("name") == "whistle" for p in asr_programs), (
-                          f"Expected 'whistle' ASR program in info response: {data}"
-                      )
-                      print("Smoke test passed:", json.dumps({"header": header, "data": data}))
-                      sys.exit(0)
-              except Exception as exc:
-                  last_err = exc
-                  time.sleep(0.5)
-
-          print(f"Smoke test failed: {last_err}", file=sys.stderr)
-          sys.exit(1)
-          PY
+  image-arm64:
+    name: Image [arm64]
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/image-check
+        with:
+          arch: arm64
+          platform: linux/arm64
