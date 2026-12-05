@@ -14,7 +14,7 @@ Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container wi
 
 ## Benchmarks
 
-### Low-Power NAS — Synology DS920+ (Intel Celeron J4125, 4-core x86-64, SSE4.1 / no AVX)
+### NAS CPU — Synology DS920+ (Intel Celeron J4125, 4-core x86-64, SSE4.1 / no AVX)
 
 Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
 
@@ -28,7 +28,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
 | `jfk_short.wav` (3.75 s, 1× live stream) | — | **715 ms** tail (1st chunk `+2.25 s`) |
 | `jfk.wav` (11.0 s, 1× live stream) | — | **2,453 ms** tail (1st chunk `+2.25 s`) |
 
-### Desktop CPU — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
+### Desktop — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
 
 | Clip | Wall-Clock Latency | Real-Time Factor |
 | --- | ---: | ---: |
