@@ -6,27 +6,34 @@ Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container wi
 
 ## Live Streaming & Long-Form Audio (`v0.2.1`)
 
-- **Wyoming transcript streaming**: Advertises `supports_transcript_streaming: true` in `info` and emits `transcript-start`, incremental `transcript-chunk` deltas, `transcript-stop`, and the final `transcript` event during live speech.
-- **2-pass word commitment**: Uses a LocalAgreement-2 sliding commitment strategy so only words confirmed across consecutive decode passes are emitted as `transcript-chunk` deltas (zero flicker), while the final `transcript` on `audio-stop` returns the full finalized text.
+- **Wyoming transcript streaming**: Advertises `supports_transcript_streaming: true` in `info` and emits `transcript-start`, cumulative `transcript-chunk` updates during live speech, the final `transcript` on `audio-stop`, and `transcript-stop`.
+- **2-pass word commitment**: Uses a LocalAgreement-2 sliding commitment strategy so only words confirmed across consecutive decode passes are emitted as `transcript-chunk` updates (zero flicker), while the final `transcript` on `audio-stop` returns the full finalized text.
 - **Zero-penalty streaming (`v0.2.1`)**: Interim streaming passes use lightweight greedy decoding capped at 4 decoder layers, cooperatively cancel in-flight work immediately upon `audio-stop`, and apply a wall-clock burst gate so rapid non-real-time bursts skip redundant interim passes while preserving full-quality final decoding.
-- **>30 s sliding window carry-over**: Long utterances exceeding the model's 30-second encoder window automatically advance with a 5-second overlap and word-level overlap deduplication, avoiding truncation or repeated boundary words.
+- **>30 s sliding window carry-over**: Long utterances exceeding the model's 30-second encoder window automatically roll at 28 seconds with a 1.5-second tail overlap and 1–3 word boundary deduplication, avoiding truncation or repeated boundary words.
 - **Batch fallback**: Pass `--no-streaming` or `WHISTLE_STREAMING=false` to advertise `supports_transcript_streaming: false` and emit only the final `transcript` on `audio-stop`.
 
 ## Benchmarks
 
 ### Low-Power NAS — Synology DS920+ (Intel Celeron J4125, 4-core x86-64, SSE4.1 / no AVX)
 
-Measured end-to-end over Wyoming TCP (`1` warm-up + `2` timed runs, `WHISTLE_LANGUAGE=en`) comparing the Python reference container against `ghcr.io/emerconn/wyoming-whistle:v0.1.0`:
+Measured end-to-end over Wyoming TCP (`1` warm-up + `2` timed runs, `WHISTLE_LANGUAGE=en`) comparing the Python reference container against `ghcr.io/emerconn/wyoming-whistle`:
 
-| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `wyoming-whistle:v0.1.0` (`L=8`) | Rust `v0.1.0` (`WHISTLE_LAYERS=6`) |
+| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `v0.2.1` (`L=8`, streaming on) | Rust `v0.1.0` (`WHISTLE_LAYERS=6`) |
 | --- | ---: | ---: | ---: |
-| Container image size | 184 MB | **20.1 MB** (9.2× smaller, weights baked in) | 20.1 MB |
-| Container startup | — | **37 ms** (`--read-only`, UID `10001`) | 37 ms |
-| RSS (idle / post-request) | 56.9 MiB / 65.5 MiB | **29.2 MiB / 45.7 MiB** | — / 45.7 MiB |
-| `jfk_short.wav` (3.75 s) | 2,331 ms (1.6× RT) | **736 ms** (5.1× RT, **3.17× faster**) | **646 ms** (5.8× RT, **3.61× faster**) |
-| `jfk.wav` (11.0 s) | 7,348 ms (1.5× RT) | **2,431 ms** (4.5× RT, **3.02× faster**) | **2,126 ms** (5.2× RT, **3.46× faster**) |
+| Container image size | 184 MB | **20.2 MB** (9.1× smaller, weights baked in) | 20.1 MB |
+| Container startup | — | **43 ms** (`--read-only`, UID `10001`) | 37 ms |
+| RSS (idle / post-request) | 56.9 MiB / 65.5 MiB | **29.4 MiB / 45.9 MiB** | — / 45.7 MiB |
+| `jfk_short.wav` (3.75 s, burst) | 2,331 ms (1.6× RT) | **723 ms** (5.2× RT, **3.22× faster**) | **646 ms** (5.8× RT, **3.61× faster**) |
+| `jfk.wav` (11.0 s, burst) | 7,348 ms (1.5× RT) | **2,433 ms** (4.5× RT, **3.02× faster**) | **2,126 ms** (5.2× RT, **3.46× faster**) |
 
-Transcripts matched verbatim between Python and Rust (`L=8`) on both clips.
+#### Live 1× Real-Time Streaming on Celeron J4125 (`v0.2.1`, 100 ms chunks paced every 100 ms)
+
+| Clip | Time to First `transcript-chunk` | End-of-Speech Tail (`audio-stop` → `transcript`) | vs `v0.2.0` Tail |
+| --- | ---: | ---: | ---: |
+| `jfk_short.wav` (3.75 s) | **2,249 ms** (2 live chunks) | **715 ms** (matches burst) | — |
+| `jfk.wav` (11.0 s) | **2,248 ms** (5 live chunks) | **2,453 ms** (matches burst) | **-1.56 s (-38.9%)** |
+
+Transcripts matched verbatim between Python, Rust burst (`L=8`), and Rust live streaming (`v0.2.1`, `L=8`) on both clips.
 
 ### Desktop CPU — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
 
