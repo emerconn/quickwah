@@ -4,15 +4,21 @@ on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      log_level:
+        description: "Renovate log level"
+        required: false
+        default: "info"
+        type: choice
+        options:
+          - info
+          - debug
 
 concurrency:
   group: renovate
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
   renovate:
@@ -20,16 +26,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+
       - name: Run Renovate
         env:
-          # Configure a repo secret RENOVATE_TOKEN (PAT or GitHub App token with
-          # contents, pull_requests, and issues write permissions) so Renovate PRs
-          # trigger CI workflows. Falls back to github.token if unset.
-          RENOVATE_TOKEN: ${{ secrets.RENOVATE_TOKEN || github.token }}
-          GITHUB_COM_TOKEN: ${{ secrets.RENOVATE_TOKEN || github.token }}
+          RENOVATE_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_COM_TOKEN: ${{ steps.app-token.outputs.token }}
           RENOVATE_PLATFORM: github
           RENOVATE_REPOSITORIES: ${{ github.repository }}
-          LOG_LEVEL: info
+          LOG_LEVEL: ${{ inputs.log_level || 'info' }}
         run: |
           docker run --rm \
             -e RENOVATE_TOKEN \
