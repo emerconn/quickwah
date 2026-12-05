@@ -16,24 +16,19 @@ Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container wi
 
 ### Low-Power NAS — Synology DS920+ (Intel Celeron J4125, 4-core x86-64, SSE4.1 / no AVX)
 
-Measured end-to-end over Wyoming TCP (`1` warm-up + `2` timed runs, `WHISTLE_LANGUAGE=en`) comparing the Python reference container against `ghcr.io/emerconn/wyoming-whistle`:
+Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing `ghcr.io/arpena/whistle-wyoming:0.3.0` against `ghcr.io/emerconn/wyoming-whistle:v0.2.1`:
 
-| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `v0.2.1` (`L=8`, streaming on) | Rust `v0.1.0` (`WHISTLE_LAYERS=6`) |
-| --- | ---: | ---: | ---: |
-| Container image size | 184 MB | **20.2 MB** (9.1× smaller, weights baked in) | 20.1 MB |
-| Container startup (`docker run` → `describe`) | 1,444 ms (warm cache, HF HEAD check) | **355 ms** (**4.1× faster**, ~32 ms in-container) | ~355 ms |
-| RSS (idle / post-request) | 56.9 MiB / 65.5 MiB | **29.4 MiB / 45.9 MiB** | — / 45.7 MiB |
-| `jfk_short.wav` (3.75 s, burst) | 2,331 ms (1.6× RT) | **723 ms** (5.2× RT, **3.22× faster**) | **646 ms** (5.8× RT, **3.61× faster**) |
-| `jfk.wav` (11.0 s, burst) | 7,348 ms (1.5× RT) | **2,433 ms** (4.5× RT, **3.02× faster**) | **2,126 ms** (5.2× RT, **3.46× faster**) |
+| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `wyoming-whistle:v0.2.1` |
+| --- | ---: | ---: |
+| Container image size | 184 MB | **20.2 MB** (9.1× smaller, weights baked in) |
+| Startup (`docker run` → `describe`) | 1,444 ms (warm cache) | **355 ms** (**4.1× faster**, ~32 ms in-container) |
+| RSS (idle / post-request) | 56.9 MiB / 65.5 MiB | **29.4 MiB / 45.9 MiB** |
+| `jfk_short.wav` (3.75 s, burst) | 2,331 ms (1.6× RT) | **723 ms** (5.2× RT, **3.22× faster**) |
+| `jfk.wav` (11.0 s, burst) | 7,348 ms (1.5× RT) | **2,433 ms** (4.5× RT, **3.02× faster**) |
+| `jfk_short.wav` (3.75 s, 1× live stream) | — | **715 ms** tail (1st chunk `+2.25 s`) |
+| `jfk.wav` (11.0 s, 1× live stream) | — | **2,453 ms** tail (1st chunk `+2.25 s`) |
 
-#### Live 1× Real-Time Streaming on Celeron J4125 (`v0.2.1`, 100 ms chunks paced every 100 ms)
-
-| Clip | Time to First `transcript-chunk` | End-of-Speech Tail (`audio-stop` → `transcript`) | vs `v0.2.0` Tail |
-| --- | ---: | ---: | ---: |
-| `jfk_short.wav` (3.75 s) | **2,249 ms** (2 live chunks) | **715 ms** (matches burst) | — |
-| `jfk.wav` (11.0 s) | **2,248 ms** (5 live chunks) | **2,453 ms** (matches burst) | **-1.56 s (-38.9%)** |
-
-Transcripts matched verbatim between Python, Rust burst (`L=8`), and Rust live streaming (`v0.2.1`, `L=8`) on both clips.
+Transcripts matched verbatim across Python, Rust burst, and Rust live streaming on both clips.
 
 ### Desktop CPU — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
 
