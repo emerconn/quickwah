@@ -8,6 +8,7 @@
   ],
   prConcurrentLimit: 5,
   prHourlyLimit: 0,
+  rebaseWhen: 'behind-base-branch',
   lockFileMaintenance: {
     enabled: true,
   },
