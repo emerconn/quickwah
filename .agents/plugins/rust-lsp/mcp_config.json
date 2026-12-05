@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-lsp": {
+      "command": "agent-lsp",
+      "args": [
+        "rust:rust-analyzer"
+      ]
+    }
+  }
+}

@@ -40,10 +40,10 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 
 ## Rust LSP (`agent-lsp`)
 
-`.mcp.json` configures [`agent-lsp`](https://www.agent-lsp.com/) over stdio with `rust:rust-analyzer`.
+`.mcp.json` (and `.agents/plugins/rust-lsp/mcp_config.json` for Antigravity) configures [`agent-lsp`](https://www.agent-lsp.com/) over stdio with `rust:rust-analyzer`.
 
 - **Local prerequisites**: `agent-lsp` on `PATH` and `rustup component add rust-analyzer`.
-- **When available, prefer `agent-lsp` MCP tools over grep/raw file scans** for Rust code intelligence:
-  - Symbol navigation: go-to-definition, find references, document/workspace symbols, call & type hierarchies.
-  - Impact & diagnostics: `blast_radius` before refactors; `lsp_diagnostics` for compiler/borrow-checker feedback.
+- **When available, prefer `agent-lsp` MCP tools over grep/raw file scans** for Rust code intelligence (call `start_lsp` with the workspace `root_dir` first if the server is not yet initialized):
+  - Symbol navigation: `go_to_definition`, `find_references`, `list_symbols`, `find_symbol`, `inspect_symbol`, `find_callers`, `type_hierarchy`.
+  - Impact & diagnostics: `blast_radius` before refactors; `get_diagnostics` for compiler/borrow-checker feedback.
   - Safe edits: `preview_edit` / `simulate_edit` to check diagnostic deltas before applying changes with `safe_apply_edit`.
