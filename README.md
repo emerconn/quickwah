@@ -1,6 +1,33 @@
 # wyoming-whistle
 
-Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text server powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) (`whistle.cact`, 16.9 MB), with zero C/C++ FFI or OpenSSL dependencies.
+Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text server powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) (`whistle.cact`, 16.9 MB), with zero Python, zero C/C++ FFI, and zero OpenSSL dependencies.
+
+Ships as a multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` container with `whistle.cact` baked into its own cached layer, runtime-dispatched SIMD (**AVX2+FMA**, **SSSE3/SSE4.1** for non-AVX CPUs like Celeron J4125, and **ARM64 NEON/dotprod**), and Home Assistant WebSocket keyword biasing.
+
+## Benchmarks
+
+### Low-Power NAS — Synology DS920+ (Intel Celeron J4125, 4-core x86-64, SSE4.1 / no AVX)
+
+Measured end-to-end over Wyoming TCP (`1` warm-up + `2` timed runs, `WHISTLE_LANGUAGE=en`) comparing the Python reference container against `ghcr.io/emerconn/wyoming-whistle:v0.1.0`:
+
+| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `wyoming-whistle:v0.1.0` (`L=8`) | Rust `v0.1.0` (`WHISTLE_LAYERS=6`) |
+| --- | ---: | ---: | ---: |
+| Container image size | 184 MB | **20.1 MB** (9.2× smaller, weights baked in) | 20.1 MB |
+| Container startup | — | **37 ms** (`--read-only`, UID `10001`) | 37 ms |
+| RSS (idle / post-request) | 56.9 MiB / 65.5 MiB | **29.2 MiB / 45.7 MiB** | — / 45.7 MiB |
+| `jfk_short.wav` (3.75 s) | 2,331 ms (1.6× RT) | **736 ms** (5.1× RT, **3.17× faster**) | **646 ms** (5.8× RT, **3.61× faster**) |
+| `jfk.wav` (11.0 s) | 7,348 ms (1.5× RT) | **2,431 ms** (4.5× RT, **3.02× faster**) | **2,126 ms** (5.2× RT, **3.46× faster**) |
+
+Transcripts matched verbatim between Python and Rust (`L=8`) on both clips.
+
+### Desktop CPU — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
+
+| Clip | Wall-Clock Latency | Real-Time Factor |
+| --- | ---: | ---: |
+| `silence.wav` (1.0 s, silence gate) | **0.61 ms** | — |
+| `jfk_short.wav` (3.75 s, Docker E2E TCP) | **168.8 ms** | **22.2× RT** |
+| `jfk_short.wav` (3.75 s, `L=8` / `L=6` / `L=4`) | **183.5 / 158.6 / 142.0 ms** | **20.4–26.4× RT** |
+| `jfk.wav` (11.0 s, `L=8`) | **522.0 ms** | **21.1× RT** |
 
 ## Workspace Layout
 
@@ -9,43 +36,39 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 
 ## CLI & Environment Reference
 
-Compatible with `arpena/whistle-wyoming` environment variables, plus engine tuning options:
+Drop-in compatible with `arpena/whistle-wyoming` flags and environment variables, plus engine tuning options:
 
 | Flag | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
-| `--uri` | `WHISTLE_URI` | `tcp://0.0.0.0:10300` | Wyoming server bind URI |
-| `--model` | `WHISTLE_MODEL` | `/models/whistle.cact` | Path to `whistle.cact` weights file |
-| `--language` | `WHISTLE_LANGUAGE` | *(auto-detect)* | Default ISO 639-1 language (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) |
-| `--layers` | `WHISTLE_LAYERS` | `8` | Decoder layers to execute (`2..=8`, lower is faster) |
+| `--uri` | `WYOMING_URI` | `tcp://0.0.0.0:10300` | Wyoming server bind URI |
+| `--model` | `WHISTLE_MODEL_PATH` | `/models/whistle.cact` | Path to `whistle.cact` weights file (baked into the image) |
+| `--language` | `WHISTLE_LANGUAGE` | *(auto-detect)* | Forced ISO 639-1 language (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) to skip language-ID latency |
+| `--layers` | `WHISTLE_LAYERS` | `8` | Decoder layers to execute (`2..=8`, Whistle intelligence ladder) |
 | `--threads` | `WHISTLE_THREADS` | *(auto)* | Rayon worker thread count for inference |
+| `--ha-url` | `HA_URL` | *(none)* | Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`) |
+| `--ha-token` | `HA_TOKEN` | *(none)* | Home Assistant long-lived access token (never logged) |
+| `--ha-refresh-secs` | `WHISTLE_REFRESH_SECS` | `3600` | Seconds between Home Assistant entity keyword refreshes |
 | `--extra-keywords` | `WHISTLE_EXTRA_KEYWORDS` | *(none)* | Comma-separated extra keywords to bias during beam search |
-| `--ha-url` | `HA_URL` | *(none)* | Home Assistant base URL (e.g. `http://homeassistant.local:8123`) |
-| `--ha-token` | `HA_TOKEN` | *(none)* | Home Assistant long-lived access token for entity keyword sync |
-| `--ha-sync-interval` | `HA_SYNC_INTERVAL` | `300` | Seconds between Home Assistant entity keyword refreshes |
-| `--log-level` | `WHISTLE_LOG_LEVEL` | `info` | Tracing filter level (`error`, `warn`, `info`, `debug`, `trace`) |
+| `--max-concurrent` | `WHISTLE_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
+| *(env only)* | `RUST_LOG` | `info` | Tracing filter level (`error`, `warn`, `info`, `debug`, `trace`) |
 
 ## Docker Compose Example
 
 ```yaml
 services:
-  wyoming-whistle:
-    image: ghcr.io/emerconn/wyoming-whistle:latest
+  whistle:
+    image: ghcr.io/emerconn/wyoming-whistle:v0.1.0
     restart: unless-stopped
+    read_only: true
     ports:
-      - "10300:10300"
-    volumes:
-      - ./models:/models:ro
+      - "127.0.0.1:10300:10300"
     environment:
-      WHISTLE_URI: tcp://0.0.0.0:10300
-      WHISTLE_MODEL: /models/whistle.cact
       WHISTLE_LANGUAGE: en
-      WHISTLE_LAYERS: "8"
-      WHISTLE_THREADS: "4"
-      WHISTLE_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
       HA_URL: http://homeassistant.local:8123
       HA_TOKEN: ${HA_TOKEN}
-      HA_SYNC_INTERVAL: "300"
-      WHISTLE_LOG_LEVEL: info
+      # Optional tuning:
+      # WHISTLE_LAYERS: "8"
+      # WHISTLE_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
 ```
 
 ## License
