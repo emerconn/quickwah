@@ -1,0 +1,8 @@
+/target
+models/*.cact
+.env
+.env.*
+!.env.example
+.DS_Store
+*.swp
+*.swo

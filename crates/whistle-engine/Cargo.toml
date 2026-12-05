@@ -1,0 +1,21 @@
+[package]
+name = "whistle-engine"
+description = "Pure-Rust inference engine for Cactus Whistle speech-to-text models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick = "1.1"
+memmap2 = "0.9"
+rayon = "1.10"
+thiserror = "2"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
