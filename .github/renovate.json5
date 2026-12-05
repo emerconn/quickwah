@@ -1,0 +1,105 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: [
+    'config:recommended',
+  ],
+  assignees: [
+    'emerconn',
+  ],
+  prConcurrentLimit: 5,
+  prHourlyLimit: 2,
+  lockFileMaintenance: {
+    enabled: true,
+  },
+  packageRules: [
+    {
+      matchUpdateTypes: [
+        'major',
+      ],
+      addLabels: [
+        'renovate/type/major',
+      ],
+    },
+    {
+      matchUpdateTypes: [
+        'minor',
+      ],
+      addLabels: [
+        'renovate/type/minor',
+      ],
+    },
+    {
+      matchUpdateTypes: [
+        'patch',
+      ],
+      addLabels: [
+        'renovate/type/patch',
+      ],
+    },
+    {
+      matchUpdateTypes: [
+        'digest',
+      ],
+      addLabels: [
+        'renovate/type/digest',
+      ],
+    },
+    {
+      matchManagers: [
+        'cargo',
+      ],
+      addLabels: [
+        'renovate/source/cargo',
+      ],
+    },
+    {
+      matchDatasources: [
+        'docker',
+      ],
+      addLabels: [
+        'renovate/source/container',
+      ],
+    },
+    {
+      matchManagers: [
+        'github-actions',
+      ],
+      addLabels: [
+        'renovate/source/github-action',
+      ],
+    },
+    {
+      // one PR for all non-major Cargo updates (keep major updates separate for review)
+      groupName: 'cargo dependencies (non-major)',
+      matchManagers: [
+        'cargo',
+      ],
+      matchUpdateTypes: [
+        'minor',
+        'patch',
+      ],
+    },
+    {
+      // one PR for non-major Dockerfile base image updates
+      groupName: 'docker base images',
+      matchManagers: [
+        'dockerfile',
+      ],
+      matchUpdateTypes: [
+        'minor',
+        'patch',
+        'digest',
+      ],
+    },
+    {
+      // one PR for all GitHub Actions
+      groupName: 'github actions',
+      commitMessageTopic: 'github actions', // PR title stays the group's even with a single update
+      commitMessageExtra: '',
+      matchManagers: [
+        'github-actions',
+      ],
+      separateMajorMinor: false,
+    },
+  ],
+}

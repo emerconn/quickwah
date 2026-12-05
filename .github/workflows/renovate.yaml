@@ -1,0 +1,40 @@
+name: Renovate
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  renovate:
+    name: Renovate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Run Renovate
+        env:
+          # Configure a repo secret RENOVATE_TOKEN (PAT or GitHub App token with
+          # contents, pull_requests, and issues write permissions) so Renovate PRs
+          # trigger CI workflows. Falls back to github.token if unset.
+          RENOVATE_TOKEN: ${{ secrets.RENOVATE_TOKEN || github.token }}
+          GITHUB_COM_TOKEN: ${{ secrets.RENOVATE_TOKEN || github.token }}
+          RENOVATE_PLATFORM: github
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          LOG_LEVEL: info
+        run: |
+          docker run --rm \
+            -e RENOVATE_TOKEN \
+            -e GITHUB_COM_TOKEN \
+            -e RENOVATE_PLATFORM \
+            -e RENOVATE_REPOSITORIES \
+            -e LOG_LEVEL \
+            ghcr.io/renovatebot/renovate:latest
