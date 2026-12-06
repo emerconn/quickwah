@@ -193,3 +193,81 @@ fn encoder_embed_parity_against_golden_fixtures() {
     assert!(cache.k[0].iter().all(|v| v.is_finite()));
     assert!(cache.v[0].iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn encoder_and_cross_attention_serial_vs_parallel_bit_exact_parity() {
+    let root = repo_root();
+    let model_path = root.join("models/whistle.cact");
+    if !model_path.is_file() {
+        eprintln!("skipping: {} not present", model_path.display());
+        return;
+    }
+
+    let model = WhistleModel::from_file(&model_path).expect("load whistle.cact");
+    let pool_1t = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("build 1T rayon pool");
+    let pool_8t = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("build 8T rayon pool");
+
+    let mut ws_1t = model.new_workspace();
+    let mut ws_8t = model.new_workspace();
+
+    for wav_name in ["jfk_short.wav", "jfk.wav"] {
+        let pcm = read_wav_f32(&root.join("tests/fixtures").join(wav_name));
+
+        let (emb_1t, cross_1t) = pool_1t.install(|| {
+            let emb = model.embed(&pcm, &mut ws_1t).expect("1T embed");
+            let frames = emb.len() / model.cact().header.d_model;
+            let cross = whistle_engine::encoder::prepare_cross_attention(
+                model.cact(),
+                &emb,
+                frames,
+                &mut ws_1t.encoder,
+            );
+            (emb, cross)
+        });
+
+        let (emb_8t, cross_8t) = pool_8t.install(|| {
+            let emb = model.embed(&pcm, &mut ws_8t).expect("8T embed");
+            let frames = emb.len() / model.cact().header.d_model;
+            let cross = whistle_engine::encoder::prepare_cross_attention(
+                model.cact(),
+                &emb,
+                frames,
+                &mut ws_8t.encoder,
+            );
+            (emb, cross)
+        });
+
+        assert_eq!(emb_1t.len(), emb_8t.len());
+        for (i, (&a, &b)) in emb_1t.iter().zip(emb_8t.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{wav_name}: encoder embedding bit mismatch at {i}: 1T={a}, 8T={b}"
+            );
+        }
+
+        assert_eq!(cross_1t.frames, cross_8t.frames);
+        for l in 0..cross_1t.k.len() {
+            for (i, (&a, &b)) in cross_1t.k[l].iter().zip(cross_8t.k[l].iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{wav_name}: cross K bit mismatch layer={l} idx={i}: 1T={a}, 8T={b}"
+                );
+            }
+            for (i, (&a, &b)) in cross_1t.v[l].iter().zip(cross_8t.v[l].iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{wav_name}: cross V bit mismatch layer={l} idx={i}: 1T={a}, 8T={b}"
+                );
+            }
+        }
+    }
+}
