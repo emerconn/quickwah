@@ -59,7 +59,7 @@ End-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
 | `jfk_short.wav` (3.75 s, live stream) | — | **715 ms** tail (1st chunk `+2.25 s`) |
 | `jfk.wav` (11.0 s, live stream) | — | **2,453 ms** tail (1st chunk `+2.25 s`) |
 
-### Desktop — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
+### Desktop — AMD Ryzen 9 5950X (16-core x86-64, AVX2+FMA)
 
 | Metric | Rust `emerconn/wyoming-whistle:v0.2.1` |
 | --- | ---: |
