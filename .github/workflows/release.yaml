@@ -74,19 +74,19 @@ jobs:
           RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin wyoming-whistle --target "${{ matrix.target }}"
+          cargo build --release --locked --bin quickwah --target "${{ matrix.target }}"
           mkdir -p dist release-assets
-          cp "target/${{ matrix.target }}/release/wyoming-whistle" dist/wyoming-whistle
-          chmod 0755 dist/wyoming-whistle
-          file dist/wyoming-whistle
-          file dist/wyoming-whistle | grep -qiE "statically linked|static-pie linked"
-          tar -C dist -czf "release-assets/wyoming-whistle-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" wyoming-whistle
+          cp "target/${{ matrix.target }}/release/quickwah" dist/quickwah
+          chmod 0755 dist/quickwah
+          file dist/quickwah
+          file dist/quickwah | grep -qiE "statically linked|static-pie linked"
+          tar -C dist -czf "release-assets/quickwah-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" quickwah
 
       - name: Upload release tarball artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-tarball-${{ matrix.arch }}
-          path: release-assets/wyoming-whistle-*-linux-${{ matrix.arch }}.tar.gz
+          path: release-assets/quickwah-*-linux-${{ matrix.arch }}.tar.gz
           retention-days: 1
 
       - name: Build and smoke test local image
@@ -95,7 +95,7 @@ jobs:
           arch: ${{ matrix.arch }}
           platform: ${{ matrix.platform }}
           target: ci
-          prebuilt-bin: dist/wyoming-whistle
+          prebuilt-bin: dist/quickwah
           cache-scope: ${{ matrix.arch }}
 
       - name: Log in to GHCR
@@ -113,7 +113,7 @@ jobs:
           target: ci
           platforms: ${{ matrix.platform }}
           build-args: |
-            PREBUILT_BIN=dist/wyoming-whistle
+            PREBUILT_BIN=dist/quickwah
           outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
@@ -207,12 +207,12 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          sha256sum wyoming-whistle-*.tar.gz > SHA256SUMS
+          sha256sum quickwah-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            release-assets/wyoming-whistle-*.tar.gz
+            release-assets/quickwah-*.tar.gz
             release-assets/SHA256SUMS

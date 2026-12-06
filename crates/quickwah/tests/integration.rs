@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use futures_util::{SinkExt, StreamExt};
+use quickwah::ha_keywords::{HaSyncConfig, KeywordCompiler, sync_once};
+use quickwah::wyoming::{
+    ServerState, ServerStreamConfig, StreamingSession, Transcriber, WhistleTranscriber,
+    WyomingEvent, read_event, run_server, write_event,
+};
 use serde_json::{Map, Value, json};
 use tokio::io::{BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
@@ -16,11 +21,6 @@ use tokio_tungstenite::tungstenite::Message;
 use whistle_engine::{
     KeywordAutomaton, Language, StreamConfig, StreamDelta, TranscribeOptions, Transcript,
     WhistleError, WhistleModel,
-};
-use wyoming_whistle::ha_keywords::{HaSyncConfig, KeywordCompiler, sync_once};
-use wyoming_whistle::wyoming::{
-    ServerState, ServerStreamConfig, StreamingSession, Transcriber, WhistleTranscriber,
-    WyomingEvent, read_event, run_server, write_event,
 };
 
 #[derive(Debug, Default)]

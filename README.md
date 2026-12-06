@@ -1,4 +1,4 @@
-# wyoming-whistle
+# quickwah
 
 Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server for Home Assistant using [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
 
@@ -15,18 +15,18 @@ Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server 
 
 ```yaml
 services:
-  whistle:
-    image: ghcr.io/emerconn/wyoming-whistle:latest
+  quickwah:
+    image: ghcr.io/emerconn/quickwah:latest
     restart: unless-stopped
     read_only: true
     ports:
       - "127.0.0.1:10300:10300"
     environment:
-      WHISTLE_LANGUAGE: en
+      QUICKWAH_LANGUAGE: en
       HA_URL: http://homeassistant.local:8123
       HA_TOKEN: ${HA_TOKEN}
-      # WHISTLE_LAYERS: "8"
-      # WHISTLE_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
+      # QUICKWAH_LAYERS: "8"
+      # QUICKWAH_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
 ```
 
 ## Configuration
@@ -34,23 +34,23 @@ services:
 | Flag | Env | Default | Description |
 | --- | --- | --- | --- |
 | `--uri` | `WYOMING_URI` | `tcp://0.0.0.0:10300` | Bind URI |
-| `--model` | `WHISTLE_MODEL_PATH` | `/models/whistle.cact` | Path to `whistle.cact` |
-| `--language` | `WHISTLE_LANGUAGE` | *(auto)* | Force language (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) |
-| `--layers` | `WHISTLE_LAYERS` | `8` | Decoder layers (`2..=8`) |
-| `--threads` | `WHISTLE_THREADS` | *(auto)* | Inference thread count |
+| `--model` | `QUICKWAH_MODEL_PATH` | `/models/whistle.cact` | Path to `whistle.cact` |
+| `--language` | `QUICKWAH_LANGUAGE` | *(auto)* | Force language (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) |
+| `--layers` | `QUICKWAH_LAYERS` | `8` | Decoder layers (`2..=8`) |
+| `--threads` | `QUICKWAH_THREADS` | *(auto)* | Inference thread count |
 | `--ha-url` | `HA_URL` | *(none)* | Home Assistant URL (`http`/`https`/`ws`/`wss`) |
 | `--ha-token` | `HA_TOKEN` | *(none)* | Home Assistant long-lived token |
-| `--ha-refresh-secs` | `WHISTLE_REFRESH_SECS` | `3600` | Entity keyword refresh interval (s) |
-| `--extra-keywords` | `WHISTLE_EXTRA_KEYWORDS` | *(none)* | Comma-separated extra bias keywords |
-| `--max-concurrent` | `WHISTLE_MAX_CONCURRENT` | `1` | Max concurrent requests |
-| `--stream-interval-ms` | `WHISTLE_STREAM_INTERVAL_MS` | `1000` | Interim decode interval in ms (`>= 250`) |
-| `--no-streaming` | `WHISTLE_STREAMING` | `true` | Disable live-streaming (`false`) |
+| `--ha-refresh-secs` | `QUICKWAH_REFRESH_SECS` | `3600` | Entity keyword refresh interval (s) |
+| `--extra-keywords` | `QUICKWAH_EXTRA_KEYWORDS` | *(none)* | Comma-separated extra bias keywords |
+| `--max-concurrent` | `QUICKWAH_MAX_CONCURRENT` | `1` | Max concurrent requests |
+| `--stream-interval-ms` | `QUICKWAH_STREAM_INTERVAL_MS` | `1000` | Interim decode interval in ms (`>= 250`) |
+| `--no-streaming` | `QUICKWAH_STREAMING` | `true` | Disable live-streaming (`false`) |
 | — | `RUST_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
 
 ## Benchmarks
 
 > [!NOTE]
-> Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Python `arpena/whistle-wyoming:0.3.0` vs Rust `emerconn/wyoming-whistle:v0.3.0`.
+> Measured end-to-end over Wyoming TCP (`QUICKWAH_LANGUAGE=en`, `L=8`) comparing Python `arpena/whistle-wyoming:0.3.0` vs Rust `emerconn/quickwah:v0.3.0`.
 > - **Image size**: **19.8 MB** vs 184.1 MB (**9.3× smaller**, weights baked in)
 > - **Accuracy**: ✅ **0 dropped words** across all runs (`L=8`, `L=6`, `L=4`, burst, and live-stream)
 
@@ -78,7 +78,7 @@ services:
 | `jfk.wav` (11s, burst) | 592 ms (18.6× RT) | **572 ms** (19.2× RT) |
 | Live-stream tail (3.75s / 11s) | *not supported* | **170 ms / 526 ms** (`+2.10–2.20s` 1st chunk) |
 
-### Decoder Layer Scaling (`WHISTLE_LAYERS`)
+### Decoder Layer Scaling (`QUICKWAH_LAYERS`)
 
 Rust `v0.3.0` latency and CPU time across decoder layer depths (0 dropped words at all depths; startup time and memory are unchanged across layers; Python does not support layer tuning):
 
@@ -93,11 +93,11 @@ Rust `v0.3.0` latency and CPU time across decoder layer depths (0 dropped words 
 
 ### Comparison to Other Wyoming STT Servers
 
-Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s voice command (`wyoming-whistle` and `arpena/whistle-wyoming` directly measured on Celeron J4125; other servers are typical CPU-only ranges):
+Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s voice command (`quickwah` and `arpena/whistle-wyoming` directly measured on Celeron J4125; other servers are typical CPU-only ranges):
 
 | Wyoming STT Server | Latency | CPU Time / Command | Image Size | Memory | Live-Streaming | HA Keyword Biasing |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`wyoming-whistle` (`v0.3.0`)** | **0.56–0.71s** | **0.59–0.76 CPU-s** | **19.8 MB** | **29–46 MiB** | ✅ | ✅ |
+| **`quickwah` (`v0.3.0`)** | **0.56–0.71s** | **0.59–0.76 CPU-s** | **19.8 MB** | **29–46 MiB** | ✅ | ✅ |
 | `arpena/whistle-wyoming` (`0.3.0`) | 2.15s | 6.43 CPU-s | 184 MB | 48–64 MiB | ❌ | ✅ |
 | `faster-whisper` (`small-int8`) | ~3–8s | ~10–25 CPU-s | ~800 MB–1.5 GB | ~500–800 MiB | ❌ | ❌ |
 | `faster-whisper` (`base-int8`) | ~1.5–3s | ~4–10 CPU-s | ~800 MB–1.5 GB | ~300–500 MiB | ❌ | ❌ |

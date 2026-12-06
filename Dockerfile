@@ -45,9 +45,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     RUSTFLAGS="-C target-feature=+crt-static -D warnings" \
-    cargo build --release --locked --bin wyoming-whistle --target "${RUST_TARGET}"; \
+    cargo build --release --locked --bin quickwah --target "${RUST_TARGET}"; \
     mkdir -p /out; \
-    cp "target/${RUST_TARGET}/release/wyoming-whistle" /out/wyoming-whistle
+    cp "target/${RUST_TARGET}/release/quickwah" /out/quickwah
 
 # =============================================================================
 # Stage 3: Minimal scratch runtime base
@@ -56,7 +56,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # =============================================================================
 FROM scratch AS runtime-base
 
-LABEL org.opencontainers.image.source="https://github.com/emerconn/wyoming-whistle" \
+LABEL org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
       org.opencontainers.image.description="Lean & fast Wyoming STT for Home Assistant using Cactus Whistle" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
@@ -68,21 +68,21 @@ COPY --from=model /models/whistle.cact /models/whistle.cact
 USER 10001:10001
 EXPOSE 10300
 
-ENTRYPOINT ["/wyoming-whistle"]
+ENTRYPOINT ["/quickwah"]
 
 # =============================================================================
 # Stage 4a: Fast CI target (zero QEMU)
 # Packages a natively compiled static musl binary from the build context:
-#   docker buildx build --target ci --build-arg PREBUILT_BIN=dist/wyoming-whistle .
+#   docker buildx build --target ci --build-arg PREBUILT_BIN=dist/quickwah .
 # =============================================================================
 FROM runtime-base AS ci
 
-ARG PREBUILT_BIN=wyoming-whistle
-COPY --chmod=0755 ${PREBUILT_BIN} /wyoming-whistle
+ARG PREBUILT_BIN=quickwah
+COPY --chmod=0755 ${PREBUILT_BIN} /quickwah
 
 # =============================================================================
 # Stage 4b: Default target (source build inside Docker)
 # =============================================================================
 FROM runtime-base AS runtime
 
-COPY --from=builder --chmod=0755 /out/wyoming-whistle /wyoming-whistle
+COPY --from=builder --chmod=0755 /out/quickwah /quickwah
