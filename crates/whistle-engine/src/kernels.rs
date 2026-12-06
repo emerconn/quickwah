@@ -1778,12 +1778,9 @@ mod simd_aarch64 {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn dot_i8x16_neon(acc: int32x4_t, w: int8x16_t, q: int8x16_t) -> int32x4_t {
-        // SAFETY: Caller guarantees NEON support.
-        unsafe {
-            let p_lo = vmull_s8(vget_low_s8(w), vget_low_s8(q));
-            let p_hi = vmull_high_s8(w, q);
-            vpadalq_s16(vpadalq_s16(acc, p_lo), p_hi)
-        }
+        let p_lo = vmull_s8(vget_low_s8(w), vget_low_s8(q));
+        let p_hi = vmull_high_s8(w, q);
+        vpadalq_s16(vpadalq_s16(acc, p_lo), p_hi)
     }
 
     #[target_feature(enable = "neon")]
@@ -2124,15 +2121,12 @@ mod simd_aarch64 {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn fwht4_neon(v: float32x4_t, sign_odd: float32x4_t) -> float32x4_t {
-        // SAFETY: Caller guarantees NEON support.
-        unsafe {
-            let evens = vtrn1q_f32(v, v);
-            let odds = vtrn2q_f32(v, v);
-            let s1 = vaddq_f32(evens, vmulq_f32(odds, sign_odd));
-            let lo = vget_low_f32(s1);
-            let hi = vget_high_f32(s1);
-            vcombine_f32(vadd_f32(lo, hi), vsub_f32(lo, hi))
-        }
+        let evens = vtrn1q_f32(v, v);
+        let odds = vtrn2q_f32(v, v);
+        let s1 = vaddq_f32(evens, vmulq_f32(odds, sign_odd));
+        let lo = vget_low_f32(s1);
+        let hi = vget_high_f32(s1);
+        vcombine_f32(vadd_f32(lo, hi), vsub_f32(lo, hi))
     }
 
     #[target_feature(enable = "neon")]
