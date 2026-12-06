@@ -83,6 +83,7 @@ jobs:
       - name: Run Opengrep scan
         run: |
           "${RUNNER_TEMP}/opengrep" scan \
+            --force-color \
             --config "${RUNNER_TEMP}/opengrep-rules/rust" \
             --config "${RUNNER_TEMP}/opengrep-rules/dockerfile" \
             --sarif-output "${RUNNER_TEMP}/opengrep.sarif" \

@@ -15,6 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CLICOLOR_FORCE: "1"
   RUSTFLAGS: "-D warnings"
 
 jobs:

@@ -54,6 +54,7 @@ jobs:
           RENOVATE_PLATFORM: github
           RENOVATE_REPOSITORIES: ${{ github.repository }}
           LOG_LEVEL: ${{ inputs.log_level || 'info' }}
+          FORCE_COLOR: "1"
         run: |
           docker run --rm \
             -e RENOVATE_TOKEN \
@@ -61,4 +62,5 @@ jobs:
             -e RENOVATE_PLATFORM \
             -e RENOVATE_REPOSITORIES \
             -e LOG_LEVEL \
+            -e FORCE_COLOR \
             ghcr.io/renovatebot/renovate:latest
