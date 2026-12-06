@@ -70,15 +70,18 @@ jobs:
           # Baseline x86-64 on amd64 (no -C target-cpu=native or global AVX flags)
           # so the binary runs on Celeron J4125 while using runtime SIMD dispatch.
           RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
+          RUST_TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin quickwah --target "${{ matrix.target }}"
+          cargo build --release --locked --bin quickwah --target "${RUST_TARGET}"
           mkdir -p dist release-assets
-          cp "target/${{ matrix.target }}/release/quickwah" dist/quickwah
+          cp "target/${RUST_TARGET}/release/quickwah" dist/quickwah
           chmod 0755 dist/quickwah
           file dist/quickwah
           file dist/quickwah | grep -qiE "statically linked|static-pie linked"
-          tar -C dist -czf "release-assets/quickwah-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" quickwah
+          tar -C dist -czf "release-assets/quickwah-${VERSION}-linux-${ARCH}.tar.gz" quickwah
 
       - name: Upload release tarball artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -88,7 +91,7 @@ jobs:
           retention-days: 1
 
       - name: Build and smoke test local image
-        uses: ./.github/actions/image
+        uses: $/.github/actions/image
         with:
           arch: ${{ matrix.arch }}
           platform: ${{ matrix.platform }}
@@ -119,11 +122,12 @@ jobs:
 
       - name: Export image digest
         shell: bash
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/digests
-          digest="${{ steps.push.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
 
       - name: Upload digest artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
