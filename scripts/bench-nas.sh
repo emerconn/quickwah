@@ -80,7 +80,7 @@ docker build -q -t "$IMAGE" "$STAGE" >&2
 echo ">> loading image + fixtures onto NAS" >&2
 docker save "$IMAGE" | ssh "${SSH_OPTS[@]}" "$NAS_SSH" "$NAS_DOCKER load" >&2
 tar -cf - tests/fixtures/silence.wav tests/fixtures/jfk_short.wav tests/fixtures/jfk.wav \
-    scripts/bench-client.py | ssh "${SSH_OPTS[@]}" "$NAS_SSH" \
+    scripts/bench_client.py | ssh "${SSH_OPTS[@]}" "$NAS_SSH" \
     'rm -rf ~/quickwah-bench && mkdir -p ~/quickwah-bench && tar -xf - -C ~/quickwah-bench'
 
 # Runs on the NAS. Production is ALWAYS restored by the EXIT/INT/TERM trap.
@@ -123,12 +123,12 @@ for L in $LAYERS; do
         -e QUICKWAH_LANGUAGE=en \
         -e QUICKWAH_LAYERS="\$L" \
         "\$IMAGE" --uri "tcp://127.0.0.1:\$PORT" >/dev/null
-    python3 scripts/bench-client.py --wait-ready "\$PORT" --timeout 30
+    python3 scripts/bench_client.py --wait-ready "\$PORT" --timeout 30
 
     for clip in silence jfk_short jfk; do
         wav="tests/fixtures/\$clip.wav"
-        burst_out=\$(python3 scripts/bench-client.py "\$PORT" "\$wav" $BURST_RUNS burst --warmup 1 --chunk-ms $CHUNK_MS)
-        live_out=\$(python3 scripts/bench-client.py "\$PORT" "\$wav" $LIVE_RUNS live --warmup 0 --chunk-ms $CHUNK_MS)
+        burst_out=\$(python3 scripts/bench_client.py "\$PORT" "\$wav" $BURST_RUNS burst --warmup 1 --chunk-ms $CHUNK_MS)
+        live_out=\$(python3 scripts/bench_client.py "\$PORT" "\$wav" $LIVE_RUNS live --warmup 0 --chunk-ms $CHUNK_MS)
         burst_med=\$(printf '%s' "\$burst_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')
         live_med=\$(printf '%s' "\$live_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')
         echo "   L=\$L \$clip burst: \$burst_out" >&2

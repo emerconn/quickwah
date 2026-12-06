@@ -2,8 +2,8 @@
 """Dev-only Wyoming benchmark client (never used at runtime).
 
 Usage:
-  bench-client.py --wait-ready <port> [--timeout 30]
-  bench-client.py <port> <wav> <runs> [live|burst] [--warmup N] [--chunk-ms MS]
+  bench_client.py --wait-ready <port> [--timeout 30]
+  bench_client.py <port> <wav> <runs> [live|burst] [--warmup N] [--chunk-ms MS]
 
 Measures `audio-stop` -> final `transcript` latency (median of <runs>).
 `live` paces realistic chunks (default 64 ms, matching Wyoming/Home Assistant)
