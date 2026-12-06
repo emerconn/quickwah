@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.2](https://github.com/emerconn/quickwah/compare/v0.4.1...v0.4.2) (2026-12-06)
+
+
+### Performance
+
+* **whistle-engine:** optimize AVX2+FMA kernels and parallelize encoder ([#44](https://github.com/emerconn/quickwah/issues/44)) ([#60](https://github.com/emerconn/quickwah/issues/60)) ([4bf4699](https://github.com/emerconn/quickwah/commit/4bf46997399da999a3cf7ddfae5235c56b0deba2))
+
+
+### Documentation
+
+* add NAS benchmarking rules to AGENTS.md ([#62](https://github.com/emerconn/quickwah/issues/62)) ([1e1fd94](https://github.com/emerconn/quickwah/commit/1e1fd94e0e8dc021a1d1835a9a9c1ae7ee4964b6))
+* format name origin line as blockquote in README ([#61](https://github.com/emerconn/quickwah/issues/61)) ([2d882c1](https://github.com/emerconn/quickwah/commit/2d882c18b38506a5edfe62b3e42cb4e8f597c67f))
+* update README benchmarks for v0.4.1 ([#58](https://github.com/emerconn/quickwah/issues/58)) ([e3d7a38](https://github.com/emerconn/quickwah/commit/e3d7a38e191ba7193ec8345aa2fffdfc9e90c536))
+* update README benchmarks for v0.4.2 ([#63](https://github.com/emerconn/quickwah/issues/63)) ([97e91e0](https://github.com/emerconn/quickwah/commit/97e91e0e250cb7f1058242ccdb9a5722f1534628))
+
 ## [0.4.1](https://github.com/emerconn/quickwah/compare/v0.4.0...v0.4.1) (2026-12-06)
 
 
