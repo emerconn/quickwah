@@ -5,8 +5,8 @@ use crate::encoder::CrossAttentionCache;
 use crate::kernels::{
     HadaMlpScratch, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32, engram_hash_row,
     fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, mul_sigmoid_slice,
-    qmat_row_float, qmat_vec, qmat_vec_slice, qmat_vec_slice_serial, rope_inplace_with_trig,
-    sigmoid, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
+    qmat_row_float, qmat_vec, qmat_vec_slice, rope_inplace_with_trig, sigmoid, softmax_inplace,
+    zc_rms_norm, zc_rms_norm_inplace,
 };
 use crate::{MAX_DECODER_LAYERS, MIN_DECODER_LAYERS};
 
@@ -295,6 +295,20 @@ const fn engram_ring_len(model: &CactModel) -> usize {
     }
 }
 
+/// Internal output target for [`decoder_step_inner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepOutput {
+    /// Skip stack exit and output head projection.
+    None,
+    /// Run stack exit (`mean -> ZCRMSNorm -> quant.set`), leaving `ws.quant` ready for a
+    /// batched `lm_head` call across multiple live beams.
+    PrepareQuant,
+    /// Compute only the language-tag logits (`8192..vocab`).
+    LanguageOnly,
+    /// Compute only the text-vocabulary logits (`0..8192`).
+    TextOnly,
+}
+
 /// Executes a single autoregressive decoder step for `token` at position `pos`.
 ///
 /// Updates `cache` in-place (KV cache, causal conv ring buffers, engram value ring buffers,
@@ -313,32 +327,27 @@ pub fn decoder_step(
     logit_mode: LogitMode,
     ws: &mut DecoderScratch,
 ) {
-    decoder_step_inner(
-        model,
-        active_layers,
-        cross,
-        cache,
-        token,
-        pos,
-        logit_mode,
-        ws,
-        true,
-    );
+    let output = match logit_mode {
+        LogitMode::None => StepOutput::None,
+        LogitMode::LanguageOnly => StepOutput::LanguageOnly,
+        LogitMode::TextOnly => StepOutput::TextOnly,
+    };
+    decoder_step_inner(model, active_layers, cross, cache, token, pos, output, ws);
 }
 
-/// Single-threaded variant of [`decoder_step`] that executes the `lm_head` projection serially.
+/// Runs the decoder body and stack exit (`mean -> ZCRMSNorm -> quant.set`) without executing
+/// the tied `lm_head` projection.
 ///
-/// Used when multiple beams are evaluated in parallel across Rayon worker threads so each
-/// beam avoids nested Rayon work-stealing overhead.
+/// Used by multi-beam search so all live beams run their per-beam decoder bodies first and
+/// then share a single batched, row-sharded `qmat_mat_slice` `lm_head` projection.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decoder_step_serial(
+pub(crate) fn decoder_step_prepare_logits(
     model: &CactModel,
     active_layers: &[usize],
     cross: &CrossAttentionCache,
     cache: &mut BeamCache,
     token: u32,
     pos: usize,
-    logit_mode: LogitMode,
     ws: &mut DecoderScratch,
 ) {
     decoder_step_inner(
@@ -348,9 +357,8 @@ pub(crate) fn decoder_step_serial(
         cache,
         token,
         pos,
-        logit_mode,
+        StepOutput::PrepareQuant,
         ws,
-        false,
     );
 }
 
@@ -362,9 +370,8 @@ fn decoder_step_inner(
     cache: &mut BeamCache,
     token: u32,
     pos: usize,
-    logit_mode: LogitMode,
+    output: StepOutput,
     ws: &mut DecoderScratch,
-    parallel_lm_head: bool,
 ) {
     let mmap = model.raw_bytes();
     let h = &model.header;
@@ -672,7 +679,7 @@ fn decoder_step_inner(
         mhc_finish(&mut ws.stream, &ws.x, &ws.u, &mhc_step, d_model);
     }
 
-    if logit_mode == LogitMode::None {
+    if output == StepOutput::None {
         return;
     }
 
@@ -688,50 +695,28 @@ fn decoder_step_inner(
     zc_rms_norm_inplace(&mut ws.x, &model.decoder_final_norm);
     ws.quant.set(&ws.x, model.embedding.group_size);
 
-    match logit_mode {
-        LogitMode::None => {}
-        LogitMode::LanguageOnly => {
+    match output {
+        StepOutput::None | StepOutput::PrepareQuant => {}
+        StepOutput::LanguageOnly => {
             let lang_count = h.vocab - TEXT_VOCAB_SIZE;
-            if parallel_lm_head {
-                qmat_vec_slice(
-                    mmap,
-                    &model.embedding,
-                    TEXT_VOCAB_SIZE,
-                    lang_count,
-                    &ws.quant,
-                    &mut ws.logits[..lang_count],
-                );
-            } else {
-                qmat_vec_slice_serial(
-                    mmap,
-                    &model.embedding,
-                    TEXT_VOCAB_SIZE,
-                    lang_count,
-                    &ws.quant,
-                    &mut ws.logits[..lang_count],
-                );
-            }
+            qmat_vec_slice(
+                mmap,
+                &model.embedding,
+                TEXT_VOCAB_SIZE,
+                lang_count,
+                &ws.quant,
+                &mut ws.logits[..lang_count],
+            );
         }
-        LogitMode::TextOnly => {
-            if parallel_lm_head {
-                qmat_vec_slice(
-                    mmap,
-                    &model.embedding,
-                    0,
-                    TEXT_VOCAB_SIZE,
-                    &ws.quant,
-                    &mut ws.logits[..TEXT_VOCAB_SIZE],
-                );
-            } else {
-                qmat_vec_slice_serial(
-                    mmap,
-                    &model.embedding,
-                    0,
-                    TEXT_VOCAB_SIZE,
-                    &ws.quant,
-                    &mut ws.logits[..TEXT_VOCAB_SIZE],
-                );
-            }
+        StepOutput::TextOnly => {
+            qmat_vec_slice(
+                mmap,
+                &model.embedding,
+                0,
+                TEXT_VOCAB_SIZE,
+                &ws.quant,
+                &mut ws.logits[..TEXT_VOCAB_SIZE],
+            );
         }
     }
 }

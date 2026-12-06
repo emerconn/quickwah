@@ -9,13 +9,16 @@ use crate::cact::{CactModel, QMat};
 use crate::kernels::{
     HadaMlpScratch, MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32,
     fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, mul_sigmoid_slice,
-    qmat_vec_serial, rope_inplace_with_trig, sigmoid, silu_slice, softmax_inplace, zc_rms_norm,
+    qmat_mat_serial, rope_inplace_with_trig, sigmoid, silu_slice, softmax_inplace, zc_rms_norm,
     zc_rms_norm_inplace,
 };
 use crate::{Result, WhistleError};
 
 /// Minimum number of frames to enable Rayon frame-level parallelism in the encoder.
 const ENCODER_PARALLEL_MIN_FRAMES: usize = 4;
+
+/// Number of frames (or stem frequency bins) batched per `qmat_mat_serial` call.
+const ENCODER_MAT_BATCH: usize = 4;
 
 /// Standard 8-layer index array to avoid heap allocation in `prepare_cross_attention*`.
 const ALL_LAYERS_8: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -63,14 +66,14 @@ pub struct EncoderThreadScratch {
     pub scores: Vec<f32>,
     /// Self-attention output buffer (`[d_model]`).
     pub attn_out: Vec<f32>,
-    /// Output projection / pw2 buffer (`[d_model]`).
+    /// Batched output projection / `pw2` buffer (`[ENCODER_MAT_BATCH * d_model]`).
     pub proj_out: Vec<f32>,
-    /// Convolution pw1 output buffer (`[2 * d_model]`).
+    /// Batched convolution `pw1` output buffer (`[ENCODER_MAT_BATCH * 2 * d_model]`).
     pub pw1_out: Vec<f32>,
     /// Depthwise conv9 output buffer (`[d_model]`).
     pub cv_buf: Vec<f32>,
-    /// Quantized activation scratch.
-    pub quant: QuantizedActivation,
+    /// Batched quantized activation scratch (`[ENCODER_MAT_BATCH]`).
+    pub quants: [QuantizedActivation; ENCODER_MAT_BATCH],
     /// Monarch Hadamard MLP scratch.
     pub hada_scratch: HadaMlpScratch,
 }
@@ -101,11 +104,11 @@ impl EncoderThreadScratch {
         if self.attn_out.len() != d_model {
             self.attn_out.resize(d_model, 0.0);
         }
-        if self.proj_out.len() != d_model {
-            self.proj_out.resize(d_model, 0.0);
+        if self.proj_out.len() != ENCODER_MAT_BATCH * d_model {
+            self.proj_out.resize(ENCODER_MAT_BATCH * d_model, 0.0);
         }
-        if self.pw1_out.len() != 2 * d_model {
-            self.pw1_out.resize(2 * d_model, 0.0);
+        if self.pw1_out.len() != ENCODER_MAT_BATCH * 2 * d_model {
+            self.pw1_out.resize(ENCODER_MAT_BATCH * 2 * d_model, 0.0);
         }
         if self.cv_buf.len() != d_model {
             self.cv_buf.resize(d_model, 0.0);
@@ -534,11 +537,11 @@ pub(crate) fn extend_cross_attention_for_layers(
         ws.cross_layer_v_tmp.resize_with(num_layers, Vec::new);
     }
     for &l in additional_layers {
-        if ws.cross_layer_k_tmp[l].len() != k_stride {
-            ws.cross_layer_k_tmp[l].resize(k_stride, 0.0);
+        if ws.cross_layer_k_tmp[l].len() != ENCODER_MAT_BATCH * k_stride {
+            ws.cross_layer_k_tmp[l].resize(ENCODER_MAT_BATCH * k_stride, 0.0);
         }
-        if ws.cross_layer_v_tmp[l].len() != v_stride {
-            ws.cross_layer_v_tmp[l].resize(v_stride, 0.0);
+        if ws.cross_layer_v_tmp[l].len() != ENCODER_MAT_BATCH * v_stride {
+            ws.cross_layer_v_tmp[l].resize(ENCODER_MAT_BATCH * v_stride, 0.0);
         }
     }
 
@@ -550,24 +553,33 @@ pub(crate) fn extend_cross_attention_for_layers(
                          v_tmp: &mut [f32]|
      -> Result<()> {
         let ca = &model.cross_attn_blocks[l];
-        for (t, q_t) in quants.iter().enumerate() {
-            if t % 32 == 0 {
+        for (batch_idx, q_batch) in quants.chunks(ENCODER_MAT_BATCH).enumerate() {
+            let t_base = batch_idx * ENCODER_MAT_BATCH;
+            if t_base % 32 == 0 {
                 check_cancelled(cancel)?;
             }
-            qmat_vec_serial(mmap, &ca.k_proj, q_t, k_tmp);
-            qmat_vec_serial(mmap, &ca.v_proj, q_t, v_tmp);
+            let m = q_batch.len();
+            let k_batch = &mut k_tmp[..m * k_stride];
+            let v_batch = &mut v_tmp[..m * v_stride];
+            qmat_mat_serial(mmap, &ca.k_proj, q_batch, k_batch);
+            qmat_mat_serial(mmap, &ca.v_proj, q_batch, v_batch);
 
-            for h in 0..num_heads {
-                let kh = &mut k_tmp[h * qk_dim..(h + 1) * qk_dim];
-                zc_rms_norm_inplace(kh, &ca.cross_k_norm);
-                fake_quant8(kh);
-                let k_off = (h * t_enc + t) * qk_dim;
-                k_layer[k_off..k_off + qk_dim].copy_from_slice(kh);
+            for b in 0..m {
+                let t = t_base + b;
+                let k_t = &mut k_batch[b * k_stride..(b + 1) * k_stride];
+                let v_t = &mut v_batch[b * v_stride..(b + 1) * v_stride];
+                for h in 0..num_heads {
+                    let kh = &mut k_t[h * qk_dim..(h + 1) * qk_dim];
+                    zc_rms_norm_inplace(kh, &ca.cross_k_norm);
+                    fake_quant8(kh);
+                    let k_off = (h * t_enc + t) * qk_dim;
+                    k_layer[k_off..k_off + qk_dim].copy_from_slice(kh);
 
-                let vh = &mut v_tmp[h * v_dim..(h + 1) * v_dim];
-                fake_quant8(vh);
-                let v_off = (h * t_enc + t) * v_dim;
-                v_layer[v_off..v_off + v_dim].copy_from_slice(vh);
+                    let vh = &mut v_t[h * v_dim..(h + 1) * v_dim];
+                    fake_quant8(vh);
+                    let v_off = (h * t_enc + t) * v_dim;
+                    v_layer[v_off..v_off + v_dim].copy_from_slice(vh);
+                }
             }
         }
         Ok(())
@@ -740,31 +752,36 @@ fn run_stem_dw_pw(
             if ot % 16 == 0 {
                 check_cancelled(cancel)?;
             }
-            for of in 0..out_f {
-                dw_buf.fill(0.0);
-                for kt in 0..3usize {
-                    let time_p1 = 2 * ot + kt;
-                    if time_p1 == 0 || time_p1 > in_t {
-                        continue;
-                    }
-                    let src_t = time_p1 - 1;
-                    for kf in 0..3usize {
-                        let freq_p1 = 2 * of + kf;
-                        if freq_p1 == 0 || freq_p1 > in_f {
+            for of_base in (0..out_f).step_by(ENCODER_MAT_BATCH) {
+                let m = (out_f - of_base).min(ENCODER_MAT_BATCH);
+                for (b, q_slot) in scratch.quants[..m].iter_mut().enumerate() {
+                    let of = of_base + b;
+                    dw_buf.fill(0.0);
+                    for kt in 0..3usize {
+                        let time_p1 = 2 * ot + kt;
+                        if time_p1 == 0 || time_p1 > in_t {
                             continue;
                         }
-                        let src_f = freq_p1 - 1;
-                        let src = &input[(src_t * in_f + src_f) * channels
-                            ..(src_t * in_f + src_f + 1) * channels];
-                        let k_row = &dw[(3 * kt + kf) * channels..(3 * kt + kf + 1) * channels];
-                        fma_slice_f32(dw_buf, src, k_row);
+                        let src_t = time_p1 - 1;
+                        for kf in 0..3usize {
+                            let freq_p1 = 2 * of + kf;
+                            if freq_p1 == 0 || freq_p1 > in_f {
+                                continue;
+                            }
+                            let src_f = freq_p1 - 1;
+                            let src = &input[(src_t * in_f + src_f) * channels
+                                ..(src_t * in_f + src_f + 1) * channels];
+                            let k_row = &dw[(3 * kt + kf) * channels..(3 * kt + kf + 1) * channels];
+                            fma_slice_f32(dw_buf, src, k_row);
+                        }
                     }
+
+                    q_slot.set(dw_buf, pw.group_size);
                 }
 
-                scratch.quant.set(dw_buf, pw.group_size);
-                let out_slice = &mut out_frame[of * channels..(of + 1) * channels];
-                qmat_vec_serial(mmap, pw, &scratch.quant, out_slice);
-                silu_slice(out_slice);
+                let out_batch = &mut out_frame[of_base * channels..(of_base + m) * channels];
+                qmat_mat_serial(mmap, pw, &scratch.quants[..m], out_batch);
+                silu_slice(out_batch);
             }
         }
         Ok(())
@@ -786,118 +803,153 @@ fn run_stem_dw_pw(
     Ok(())
 }
 
-/// Fused frame-local stem output projection (`stem.out`) + replicate into all `lanes` of `stream_t`.
+/// Fused batched stem output projection (`stem.out`) + replicate into all `lanes` of `stream_batch`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn run_stem_out_frame(
+fn run_stem_out_batch(
     model: &CactModel,
     stem_a: &[f32],
-    t: usize,
+    t_base: usize,
+    m: usize,
     f3: usize,
     sw: usize,
-    u_t: &mut [f32],
-    stream_t: &mut [f32],
+    u_batch: &mut [f32],
+    stream_batch: &mut [f32],
     scratch: &mut EncoderThreadScratch,
 ) {
     let d_model = model.header.d_model;
     let lanes = model.manifest.enc_lanes;
-    let frame_base = t * f3 * sw;
-    for f in 0..f3 {
-        let src = &stem_a[frame_base + f * sw..frame_base + (f + 1) * sw];
-        for (c, &v) in src.iter().enumerate() {
-            scratch.stem_flat[c * f3 + f] = v;
+    let stream_stride = lanes * d_model;
+    for b in 0..m {
+        let frame_base = (t_base + b) * f3 * sw;
+        for f in 0..f3 {
+            let src = &stem_a[frame_base + f * sw..frame_base + (f + 1) * sw];
+            for (c, &v) in src.iter().enumerate() {
+                scratch.stem_flat[c * f3 + f] = v;
+            }
         }
+        scratch.quants[b].set(&scratch.stem_flat, model.stem.out.group_size);
     }
-    scratch
-        .quant
-        .set(&scratch.stem_flat, model.stem.out.group_size);
-    qmat_vec_serial(model.raw_bytes(), &model.stem.out, &scratch.quant, u_t);
-    for lane in 0..lanes {
-        stream_t[lane * d_model..(lane + 1) * d_model].copy_from_slice(u_t);
+    qmat_mat_serial(
+        model.raw_bytes(),
+        &model.stem.out,
+        &scratch.quants[..m],
+        u_batch,
+    );
+    for b in 0..m {
+        let u_t = &u_batch[b * d_model..(b + 1) * d_model];
+        let stream_t = &mut stream_batch[b * stream_stride..(b + 1) * stream_stride];
+        for lane in 0..lanes {
+            stream_t[lane * d_model..(lane + 1) * d_model].copy_from_slice(u_t);
+        }
     }
 }
 
-/// Fused frame-local block entry: `mhc_begin(l) -> hada_0 -> qkv/gate + RoPE + fake_quant8`.
+/// Fused batched block entry: `mhc_begin(l) -> hada_0 -> qkv/gate + RoPE + fake_quant8`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn run_block_entry_frame(
+fn run_block_entry_batch(
     model: &CactModel,
     l: usize,
-    stream_t: &[f32],
-    cos_t: &[f64],
-    sin_t: &[f64],
-    u_t: &mut [f32],
-    h_t: &mut [f32],
-    step_t: &mut MhcStep,
-    q_t: &mut [f32],
-    k_t: &mut [f32],
-    v_t: &mut [f32],
-    g_t: &mut [f32],
+    t_base: usize,
+    m: usize,
+    stream_batch: &[f32],
+    rope_cos: &[f64],
+    rope_sin: &[f64],
+    u_batch: &mut [f32],
+    h_batch: &mut [f32],
+    steps_batch: &mut [MhcStep],
+    q_batch: &mut [f32],
+    k_batch: &mut [f32],
+    v_batch: &mut [f32],
+    g_batch: &mut [f32],
     scratch: &mut EncoderThreadScratch,
 ) {
     let mmap = model.raw_bytes();
     let d_model = model.header.d_model;
+    let lanes = model.manifest.enc_lanes;
+    let stream_stride = lanes * d_model;
     let num_heads = model.header.num_heads;
     let num_kv_heads = model.header.num_kv_heads;
     let qk_dim = model.header.qk_head_dim;
     let v_dim = model.header.v_head_dim;
+    let half_qk = qk_dim / 2;
+    let q_stride = num_heads * qk_dim;
+    let k_stride = num_kv_heads * qk_dim;
+    let v_stride = num_kv_heads * v_dim;
     let blk = &model.encoder_blocks[l];
 
-    *step_t = mhc_begin(
-        mmap,
-        &model.encoder_mhc,
-        l,
-        stream_t,
-        d_model,
-        &mut scratch.nx,
-        &mut scratch.quant,
-        u_t,
-    );
-    h_t.copy_from_slice(u_t);
+    for b in 0..m {
+        let stream_t = &stream_batch[b * stream_stride..(b + 1) * stream_stride];
+        let u_t = &mut u_batch[b * d_model..(b + 1) * d_model];
+        let h_t = &mut h_batch[b * d_model..(b + 1) * d_model];
+        steps_batch[b] = mhc_begin(
+            mmap,
+            &model.encoder_mhc,
+            l,
+            stream_t,
+            d_model,
+            &mut scratch.nx,
+            &mut scratch.quants[b],
+            u_t,
+        );
+        h_t.copy_from_slice(u_t);
 
-    zc_rms_norm(h_t, &blk.pre_hada_norm_0, &mut scratch.norm_buf);
-    hada_mlp(
-        &scratch.norm_buf,
-        &blk.hada_0,
-        &model.hada_p1,
-        &model.hada_p2,
-        &mut scratch.hada_scratch,
-        &mut scratch.mlp_out,
-    );
-    axpy_f32(h_t, &scratch.mlp_out, 0.5);
+        zc_rms_norm(h_t, &blk.pre_hada_norm_0, &mut scratch.norm_buf);
+        hada_mlp(
+            &scratch.norm_buf,
+            &blk.hada_0,
+            &model.hada_p1,
+            &model.hada_p2,
+            &mut scratch.hada_scratch,
+            &mut scratch.mlp_out,
+        );
+        axpy_f32(h_t, &scratch.mlp_out, 0.5);
 
-    zc_rms_norm(h_t, &blk.norm_0, &mut scratch.norm_buf);
-    scratch.quant.set(&scratch.norm_buf, blk.q_proj.group_size);
-
-    qmat_vec_serial(mmap, &blk.q_proj, &scratch.quant, q_t);
-    qmat_vec_serial(mmap, &blk.k_proj, &scratch.quant, k_t);
-    qmat_vec_serial(mmap, &blk.v_proj, &scratch.quant, v_t);
-    qmat_vec_serial(mmap, &blk.gate_proj, &scratch.quant, g_t);
-
-    for qh in 0..num_heads {
-        let slice = &mut q_t[qh * qk_dim..(qh + 1) * qk_dim];
-        zc_rms_norm_inplace(slice, &blk.q_norm);
-        rope_inplace_with_trig(slice, cos_t, sin_t);
-        fake_quant8(slice);
+        zc_rms_norm(h_t, &blk.norm_0, &mut scratch.norm_buf);
+        scratch.quants[b].set(&scratch.norm_buf, blk.q_proj.group_size);
     }
-    for kh in 0..num_kv_heads {
-        let k_slice = &mut k_t[kh * qk_dim..(kh + 1) * qk_dim];
-        zc_rms_norm_inplace(k_slice, &blk.k_norm);
-        rope_inplace_with_trig(k_slice, cos_t, sin_t);
-        fake_quant8(k_slice);
 
-        let v_slice = &mut v_t[kh * v_dim..(kh + 1) * v_dim];
-        fake_quant8(v_slice);
+    let quants = &scratch.quants[..m];
+    qmat_mat_serial(mmap, &blk.q_proj, quants, q_batch);
+    qmat_mat_serial(mmap, &blk.k_proj, quants, k_batch);
+    qmat_mat_serial(mmap, &blk.v_proj, quants, v_batch);
+    qmat_mat_serial(mmap, &blk.gate_proj, quants, g_batch);
+
+    for b in 0..m {
+        let t = t_base + b;
+        let cos_t = &rope_cos[t * half_qk..(t + 1) * half_qk];
+        let sin_t = &rope_sin[t * half_qk..(t + 1) * half_qk];
+        let q_t = &mut q_batch[b * q_stride..(b + 1) * q_stride];
+        let k_t = &mut k_batch[b * k_stride..(b + 1) * k_stride];
+        let v_t = &mut v_batch[b * v_stride..(b + 1) * v_stride];
+
+        for qh in 0..num_heads {
+            let slice = &mut q_t[qh * qk_dim..(qh + 1) * qk_dim];
+            zc_rms_norm_inplace(slice, &blk.q_norm);
+            rope_inplace_with_trig(slice, cos_t, sin_t);
+            fake_quant8(slice);
+        }
+        for kh in 0..num_kv_heads {
+            let k_slice = &mut k_t[kh * qk_dim..(kh + 1) * qk_dim];
+            zc_rms_norm_inplace(k_slice, &blk.k_norm);
+            rope_inplace_with_trig(k_slice, cos_t, sin_t);
+            fake_quant8(k_slice);
+
+            let v_slice = &mut v_t[kh * v_dim..(kh + 1) * v_dim];
+            fake_quant8(v_slice);
+        }
     }
 }
 
-/// Fused bidirectional GQA self-attention + `out_proj` + `post_attn_norm` + `pw1/glu`.
+/// Fused batched bidirectional GQA self-attention + `out_proj` + `post_attn_norm` + `pw1/glu`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn run_block_attn_and_pw1_frame(
+fn run_block_attn_and_pw1_batch(
     model: &CactModel,
     l: usize,
-    t: usize,
+    t_base: usize,
+    m: usize,
     t_enc: usize,
     attn_scale: f32,
     attn_gate: f32,
@@ -905,8 +957,8 @@ fn run_block_attn_and_pw1_frame(
     k_all: &[f32],
     v_all: &[f32],
     gate_all: &[f32],
-    h_t: &mut [f32],
-    glu_t: &mut [f32],
+    h_batch: &mut [f32],
+    glu_batch: &mut [f32],
     scratch: &mut EncoderThreadScratch,
 ) {
     let mmap = model.raw_bytes();
@@ -922,95 +974,124 @@ fn run_block_attn_and_pw1_frame(
     let blk = &model.encoder_blocks[l];
 
     let scores = &mut scratch.scores[..t_enc];
-    scratch.attn_out.fill(0.0);
-    for qh in 0..num_heads {
-        let kh = qh / group_rep;
-        let q_vec = &q_all[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
-        for (s, score) in scores.iter_mut().enumerate() {
-            let k_vec = &k_all[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
-            *score = dot_f32(q_vec, k_vec) * attn_scale;
-        }
-        softmax_inplace(scores);
+    for b in 0..m {
+        let t = t_base + b;
+        scratch.attn_out.fill(0.0);
+        for qh in 0..num_heads {
+            let kh = qh / group_rep;
+            let q_vec = &q_all[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
+            for (s, score) in scores.iter_mut().enumerate() {
+                let k_vec = &k_all[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
+                *score = dot_f32(q_vec, k_vec) * attn_scale;
+            }
+            softmax_inplace(scores);
 
-        let out_head = &mut scratch.attn_out[qh * v_dim..(qh + 1) * v_dim];
-        for (s, &w) in scores.iter().enumerate() {
-            let v_vec = &v_all[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
-            axpy_f32(out_head, v_vec, w);
+            let out_head = &mut scratch.attn_out[qh * v_dim..(qh + 1) * v_dim];
+            for (s, &w) in scores.iter().enumerate() {
+                let v_vec = &v_all[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
+                axpy_f32(out_head, v_vec, w);
+            }
         }
+
+        let g_t = &gate_all[t * d_model..(t + 1) * d_model];
+        mul_sigmoid_slice(&mut scratch.attn_out, g_t);
+        scratch.quants[b].set(&scratch.attn_out, blk.out_proj.group_size);
     }
 
-    let g_t = &gate_all[t * d_model..(t + 1) * d_model];
-    mul_sigmoid_slice(&mut scratch.attn_out, g_t);
+    let proj_batch = &mut scratch.proj_out[..m * d_model];
+    qmat_mat_serial(mmap, &blk.out_proj, &scratch.quants[..m], proj_batch);
 
-    scratch
-        .quant
-        .set(&scratch.attn_out, blk.out_proj.group_size);
-    qmat_vec_serial(mmap, &blk.out_proj, &scratch.quant, &mut scratch.proj_out);
-    zc_rms_norm_inplace(&mut scratch.proj_out, &blk.post_attn_norm);
-    axpy_f32(h_t, &scratch.proj_out, attn_gate);
+    for b in 0..m {
+        let proj_t = &mut proj_batch[b * d_model..(b + 1) * d_model];
+        let h_t = &mut h_batch[b * d_model..(b + 1) * d_model];
+        zc_rms_norm_inplace(proj_t, &blk.post_attn_norm);
+        axpy_f32(h_t, proj_t, attn_gate);
 
-    // Fused Convolution Module pw1 + GLU (frame-local on h_t)
-    zc_rms_norm(h_t, &blk.conv_norm, &mut scratch.norm_buf);
-    scratch.quant.set(&scratch.norm_buf, blk.pw1.group_size);
-    qmat_vec_serial(mmap, &blk.pw1, &scratch.quant, &mut scratch.pw1_out);
+        // Fused Convolution Module pw1 + GLU (frame-local on h_t)
+        zc_rms_norm(h_t, &blk.conv_norm, &mut scratch.norm_buf);
+        scratch.quants[b].set(&scratch.norm_buf, blk.pw1.group_size);
+    }
 
-    glu_t.copy_from_slice(&scratch.pw1_out[..d_model]);
-    mul_sigmoid_slice(glu_t, &scratch.pw1_out[d_model..]);
+    let pw1_stride = 2 * d_model;
+    let pw1_batch = &mut scratch.pw1_out[..m * pw1_stride];
+    qmat_mat_serial(mmap, &blk.pw1, &scratch.quants[..m], pw1_batch);
+
+    for b in 0..m {
+        let pw1_t = &pw1_batch[b * pw1_stride..(b + 1) * pw1_stride];
+        let glu_t = &mut glu_batch[b * d_model..(b + 1) * d_model];
+        glu_t.copy_from_slice(&pw1_t[..d_model]);
+        mul_sigmoid_slice(glu_t, &pw1_t[d_model..]);
+    }
 }
 
-/// Fused depthwise conv9 + `pw2` + second half-step Hadamard MLP + `mhc_finish(l)`.
+/// Fused batched depthwise conv9 + `pw2` + second half-step Hadamard MLP + `mhc_finish(l)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn run_block_conv_and_finish_frame(
+fn run_block_conv_and_finish_batch(
     model: &CactModel,
     l: usize,
-    t: usize,
+    t_base: usize,
+    m: usize,
     t_enc: usize,
     glu_all: &[f32],
-    h_t: &mut [f32],
-    u_t: &[f32],
-    step_t: &MhcStep,
-    stream_t: &mut [f32],
+    h_batch: &mut [f32],
+    u_batch: &[f32],
+    steps_batch: &[MhcStep],
+    stream_batch: &mut [f32],
     scratch: &mut EncoderThreadScratch,
 ) {
     let mmap = model.raw_bytes();
     let d_model = model.header.d_model;
+    let lanes = model.manifest.enc_lanes;
+    let stream_stride = lanes * d_model;
     let conv_k = model.manifest.conv_kernel; // 9
     let conv_pad = conv_k / 2; // 4
     let blk = &model.encoder_blocks[l];
 
-    scratch.cv_buf.fill(0.0);
-    for kx in 0..conv_k {
-        let idx_pad = t + kx;
-        if idx_pad < conv_pad || idx_pad - conv_pad >= t_enc {
-            continue;
+    for b in 0..m {
+        let t = t_base + b;
+        scratch.cv_buf.fill(0.0);
+        for kx in 0..conv_k {
+            let idx_pad = t + kx;
+            if idx_pad < conv_pad || idx_pad - conv_pad >= t_enc {
+                continue;
+            }
+            let src_t = idx_pad - conv_pad;
+            let src = &glu_all[src_t * d_model..(src_t + 1) * d_model];
+            let dw_row = &blk.dw[kx * d_model..(kx + 1) * d_model];
+            fma_slice_f32(&mut scratch.cv_buf, src, dw_row);
         }
-        let src_t = idx_pad - conv_pad;
-        let src = &glu_all[src_t * d_model..(src_t + 1) * d_model];
-        let dw_row = &blk.dw[kx * d_model..(kx + 1) * d_model];
-        fma_slice_f32(&mut scratch.cv_buf, src, dw_row);
-    }
-    zc_rms_norm_inplace(&mut scratch.cv_buf, &blk.conv_out_norm);
-    silu_slice(&mut scratch.cv_buf);
-    scratch.quant.set(&scratch.cv_buf, blk.pw2.group_size);
-    qmat_vec_serial(mmap, &blk.pw2, &scratch.quant, &mut scratch.proj_out);
-
-    for (hv, &yv) in h_t.iter_mut().zip(scratch.proj_out.iter()) {
-        *hv += yv;
+        zc_rms_norm_inplace(&mut scratch.cv_buf, &blk.conv_out_norm);
+        silu_slice(&mut scratch.cv_buf);
+        scratch.quants[b].set(&scratch.cv_buf, blk.pw2.group_size);
     }
 
-    zc_rms_norm(h_t, &blk.pre_hada_norm, &mut scratch.norm_buf);
-    hada_mlp(
-        &scratch.norm_buf,
-        &blk.hada,
-        &model.hada_p1,
-        &model.hada_p2,
-        &mut scratch.hada_scratch,
-        &mut scratch.mlp_out,
-    );
-    axpy_f32(h_t, &scratch.mlp_out, 0.5);
+    let proj_batch = &mut scratch.proj_out[..m * d_model];
+    qmat_mat_serial(mmap, &blk.pw2, &scratch.quants[..m], proj_batch);
 
-    mhc_finish(stream_t, h_t, u_t, step_t, d_model);
+    for b in 0..m {
+        let proj_t = &proj_batch[b * d_model..(b + 1) * d_model];
+        let h_t = &mut h_batch[b * d_model..(b + 1) * d_model];
+        let u_t = &u_batch[b * d_model..(b + 1) * d_model];
+        let stream_t = &mut stream_batch[b * stream_stride..(b + 1) * stream_stride];
+
+        for (hv, &yv) in h_t.iter_mut().zip(proj_t.iter()) {
+            *hv += yv;
+        }
+
+        zc_rms_norm(h_t, &blk.pre_hada_norm, &mut scratch.norm_buf);
+        hada_mlp(
+            &scratch.norm_buf,
+            &blk.hada,
+            &model.hada_p1,
+            &model.hada_p2,
+            &mut scratch.hada_scratch,
+            &mut scratch.mlp_out,
+        );
+        axpy_f32(h_t, &scratch.mlp_out, 0.5);
+
+        mhc_finish(stream_t, h_t, u_t, &steps_batch[b], d_model);
+    }
 }
 
 /// Fused stack exit: mean across `lanes` of `stream_t` -> `ZCRMSNorm(..., encoder.final_norm)`.
@@ -1051,7 +1132,6 @@ fn run_stem_out_and_encoder_blocks(
     let q_stride = num_heads * qk_dim;
     let k_stride = num_kv_heads * qk_dim;
     let v_stride = num_kv_heads * v_dim;
-    let half_qk = qk_dim / 2;
     let attn_scale = 1.0 / (qk_dim as f32).sqrt();
     let num_blocks = model.encoder_blocks.len();
 
@@ -1081,23 +1161,29 @@ fn run_stem_out_and_encoder_blocks(
 
     // Degenerate 0-block guard.
     if num_blocks == 0 {
-        for t in 0..t_enc {
-            if t % 16 == 0 {
+        for t_base in (0..t_enc).step_by(ENCODER_MAT_BATCH) {
+            if t_base % 16 == 0 {
                 check_cancelled(cancel)?;
             }
-            let u_t = &mut ws.u[t * d_model..(t + 1) * d_model];
-            let stream_t = &mut ws.stream[t * stream_stride..(t + 1) * stream_stride];
-            run_stem_out_frame(
+            let m = (t_enc - t_base).min(ENCODER_MAT_BATCH);
+            let u_batch = &mut ws.u[t_base * d_model..(t_base + m) * d_model];
+            let stream_batch = &mut ws.stream[t_base * stream_stride..(t_base + m) * stream_stride];
+            run_stem_out_batch(
                 model,
                 &ws.stem_a,
-                t,
+                t_base,
+                m,
                 f3,
                 sw,
-                u_t,
-                stream_t,
+                u_batch,
+                stream_batch,
                 &mut ws.thread_scratches[0],
             );
-            run_stack_exit_frame(model, stream_t, &mut out[t * d_model..(t + 1) * d_model]);
+            for b in 0..m {
+                let stream_t = &stream_batch[b * stream_stride..(b + 1) * stream_stride];
+                let out_t = &mut out[(t_base + b) * d_model..(t_base + b + 1) * d_model];
+                run_stack_exit_frame(model, stream_t, out_t);
+            }
         }
         return Ok(out);
     }
@@ -1121,26 +1207,50 @@ fn run_stem_out_and_encoder_blocks(
                                   scratch: &mut EncoderThreadScratch|
          -> Result<()> {
             let t_start = chunk_idx * chunk_frames;
-            for local_t in 0..steps_chunk.len() {
-                let t = t_start + local_t;
-                if t % 8 == 0 {
+            let n = steps_chunk.len();
+            for local_t in (0..n).step_by(ENCODER_MAT_BATCH) {
+                if local_t % 8 == 0 {
                     check_cancelled(cancel)?;
                 }
-                let stream_t =
-                    &mut stream_chunk[local_t * stream_stride..(local_t + 1) * stream_stride];
-                let u_t = &mut u_chunk[local_t * d_model..(local_t + 1) * d_model];
-                let h_t = &mut h_chunk[local_t * d_model..(local_t + 1) * d_model];
-                let step_t = &mut steps_chunk[local_t];
-                let q_t = &mut q_chunk[local_t * q_stride..(local_t + 1) * q_stride];
-                let k_t = &mut k_chunk[local_t * k_stride..(local_t + 1) * k_stride];
-                let v_t = &mut v_chunk[local_t * v_stride..(local_t + 1) * v_stride];
-                let g_t = &mut g_chunk[local_t * d_model..(local_t + 1) * d_model];
+                let m = (n - local_t).min(ENCODER_MAT_BATCH);
+                let t_base = t_start + local_t;
+                let stream_batch =
+                    &mut stream_chunk[local_t * stream_stride..(local_t + m) * stream_stride];
+                let u_batch = &mut u_chunk[local_t * d_model..(local_t + m) * d_model];
+                let h_batch = &mut h_chunk[local_t * d_model..(local_t + m) * d_model];
+                let steps_batch = &mut steps_chunk[local_t..local_t + m];
+                let q_batch = &mut q_chunk[local_t * q_stride..(local_t + m) * q_stride];
+                let k_batch = &mut k_chunk[local_t * k_stride..(local_t + m) * k_stride];
+                let v_batch = &mut v_chunk[local_t * v_stride..(local_t + m) * v_stride];
+                let g_batch = &mut g_chunk[local_t * d_model..(local_t + m) * d_model];
 
-                run_stem_out_frame(model, stem_a, t, f3, sw, u_t, stream_t, scratch);
-                let cos_t = &rope_cos[t * half_qk..(t + 1) * half_qk];
-                let sin_t = &rope_sin[t * half_qk..(t + 1) * half_qk];
-                run_block_entry_frame(
-                    model, 0, stream_t, cos_t, sin_t, u_t, h_t, step_t, q_t, k_t, v_t, g_t, scratch,
+                run_stem_out_batch(
+                    model,
+                    stem_a,
+                    t_base,
+                    m,
+                    f3,
+                    sw,
+                    u_batch,
+                    stream_batch,
+                    scratch,
+                );
+                run_block_entry_batch(
+                    model,
+                    0,
+                    t_base,
+                    m,
+                    stream_batch,
+                    rope_cos,
+                    rope_sin,
+                    u_batch,
+                    h_batch,
+                    steps_batch,
+                    q_batch,
+                    k_batch,
+                    v_batch,
+                    g_batch,
+                    scratch,
                 );
             }
             Ok(())
@@ -1201,16 +1311,17 @@ fn run_stem_out_and_encoder_blocks(
              -> Result<()> {
                 let t_start = chunk_idx * chunk_frames;
                 let n = h_chunk.len() / d_model;
-                for local_t in 0..n {
-                    let t = t_start + local_t;
-                    if t % 8 == 0 {
+                for local_t in (0..n).step_by(ENCODER_MAT_BATCH) {
+                    if local_t % 8 == 0 {
                         check_cancelled(cancel)?;
                     }
-                    let h_t = &mut h_chunk[local_t * d_model..(local_t + 1) * d_model];
-                    let glu_t = &mut glu_chunk[local_t * d_model..(local_t + 1) * d_model];
-                    run_block_attn_and_pw1_frame(
-                        model, l, t, t_enc, attn_scale, attn_gate, q_all, k_all, v_all, gate_all,
-                        h_t, glu_t, scratch,
+                    let m = (n - local_t).min(ENCODER_MAT_BATCH);
+                    let t_base = t_start + local_t;
+                    let h_batch = &mut h_chunk[local_t * d_model..(local_t + m) * d_model];
+                    let glu_batch = &mut glu_chunk[local_t * d_model..(local_t + m) * d_model];
+                    run_block_attn_and_pw1_batch(
+                        model, l, t_base, m, t_enc, attn_scale, attn_gate, q_all, k_all, v_all,
+                        gate_all, h_batch, glu_batch, scratch,
                     );
                 }
                 Ok(())
@@ -1255,29 +1366,52 @@ fn run_stem_out_and_encoder_blocks(
                                            scratch: &mut EncoderThreadScratch|
              -> Result<()> {
                 let t_start = chunk_idx * chunk_frames;
-                for local_t in 0..steps_chunk.len() {
-                    let t = t_start + local_t;
-                    if t % 8 == 0 {
+                let n = steps_chunk.len();
+                for local_t in (0..n).step_by(ENCODER_MAT_BATCH) {
+                    if local_t % 8 == 0 {
                         check_cancelled(cancel)?;
                     }
-                    let stream_t =
-                        &mut stream_chunk[local_t * stream_stride..(local_t + 1) * stream_stride];
-                    let u_t = &mut u_chunk[local_t * d_model..(local_t + 1) * d_model];
-                    let h_t = &mut h_chunk[local_t * d_model..(local_t + 1) * d_model];
-                    let step_t = &mut steps_chunk[local_t];
-                    let q_t = &mut q_chunk[local_t * q_stride..(local_t + 1) * q_stride];
-                    let k_t = &mut k_chunk[local_t * k_stride..(local_t + 1) * k_stride];
-                    let v_t = &mut v_chunk[local_t * v_stride..(local_t + 1) * v_stride];
-                    let g_t = &mut g_chunk[local_t * d_model..(local_t + 1) * d_model];
+                    let m = (n - local_t).min(ENCODER_MAT_BATCH);
+                    let t_base = t_start + local_t;
+                    let stream_batch =
+                        &mut stream_chunk[local_t * stream_stride..(local_t + m) * stream_stride];
+                    let u_batch = &mut u_chunk[local_t * d_model..(local_t + m) * d_model];
+                    let h_batch = &mut h_chunk[local_t * d_model..(local_t + m) * d_model];
+                    let steps_batch = &mut steps_chunk[local_t..local_t + m];
+                    let q_batch = &mut q_chunk[local_t * q_stride..(local_t + m) * q_stride];
+                    let k_batch = &mut k_chunk[local_t * k_stride..(local_t + m) * k_stride];
+                    let v_batch = &mut v_chunk[local_t * v_stride..(local_t + m) * v_stride];
+                    let g_batch = &mut g_chunk[local_t * d_model..(local_t + m) * d_model];
 
-                    run_block_conv_and_finish_frame(
-                        model, l, t, t_enc, glu_all, h_t, u_t, step_t, stream_t, scratch,
+                    run_block_conv_and_finish_batch(
+                        model,
+                        l,
+                        t_base,
+                        m,
+                        t_enc,
+                        glu_all,
+                        h_batch,
+                        u_batch,
+                        steps_batch,
+                        stream_batch,
+                        scratch,
                     );
-                    let cos_t = &rope_cos[t * half_qk..(t + 1) * half_qk];
-                    let sin_t = &rope_sin[t * half_qk..(t + 1) * half_qk];
-                    run_block_entry_frame(
-                        model, next_l, stream_t, cos_t, sin_t, u_t, h_t, step_t, q_t, k_t, v_t,
-                        g_t, scratch,
+                    run_block_entry_batch(
+                        model,
+                        next_l,
+                        t_base,
+                        m,
+                        stream_batch,
+                        rope_cos,
+                        rope_sin,
+                        u_batch,
+                        h_batch,
+                        steps_batch,
+                        q_batch,
+                        k_batch,
+                        v_batch,
+                        g_batch,
+                        scratch,
                     );
                 }
                 Ok(())
@@ -1331,30 +1465,36 @@ fn run_stem_out_and_encoder_blocks(
              -> Result<()> {
                 let t_start = chunk_idx * chunk_frames;
                 let n = h_chunk.len() / d_model;
-                for local_t in 0..n {
-                    let t = t_start + local_t;
-                    if t % 8 == 0 {
+                for local_t in (0..n).step_by(ENCODER_MAT_BATCH) {
+                    if local_t % 8 == 0 {
                         check_cancelled(cancel)?;
                     }
-                    let stream_t =
-                        &mut stream_chunk[local_t * stream_stride..(local_t + 1) * stream_stride];
-                    let h_t = &mut h_chunk[local_t * d_model..(local_t + 1) * d_model];
-                    let out_t = &mut out_chunk[local_t * d_model..(local_t + 1) * d_model];
-                    let u_t = &u_all[t * d_model..(t + 1) * d_model];
+                    let m = (n - local_t).min(ENCODER_MAT_BATCH);
+                    let t_base = t_start + local_t;
+                    let stream_batch =
+                        &mut stream_chunk[local_t * stream_stride..(local_t + m) * stream_stride];
+                    let h_batch = &mut h_chunk[local_t * d_model..(local_t + m) * d_model];
+                    let out_batch = &mut out_chunk[local_t * d_model..(local_t + m) * d_model];
+                    let u_batch = &u_all[t_base * d_model..(t_base + m) * d_model];
 
-                    run_block_conv_and_finish_frame(
+                    run_block_conv_and_finish_batch(
                         model,
                         l,
-                        t,
+                        t_base,
+                        m,
                         t_enc,
                         glu_all,
-                        h_t,
-                        u_t,
-                        &steps_all[t],
-                        stream_t,
+                        h_batch,
+                        u_batch,
+                        &steps_all[t_base..t_base + m],
+                        stream_batch,
                         scratch,
                     );
-                    run_stack_exit_frame(model, stream_t, out_t);
+                    for b in 0..m {
+                        let stream_t = &stream_batch[b * stream_stride..(b + 1) * stream_stride];
+                        let out_t = &mut out_batch[b * d_model..(b + 1) * d_model];
+                        run_stack_exit_frame(model, stream_t, out_t);
+                    }
                 }
                 Ok(())
             };
@@ -1506,7 +1646,10 @@ mod tests {
         let nx_ptr = scratch.nx.as_ptr();
         let norm_ptr = scratch.norm_buf.as_ptr();
         let scores_ptr = scratch.scores.as_ptr();
+        let proj_ptr = scratch.proj_out.as_ptr();
         let pw1_ptr = scratch.pw1_out.as_ptr();
+        assert_eq!(scratch.proj_out.len(), ENCODER_MAT_BATCH * 512);
+        assert_eq!(scratch.pw1_out.len(), ENCODER_MAT_BATCH * 1024);
 
         // Shorter clip and equal-length clip must reuse existing backing allocations.
         scratch.ensure_stem_dw(128);
@@ -1518,6 +1661,7 @@ mod tests {
         assert_eq!(scratch.nx.as_ptr(), nx_ptr);
         assert_eq!(scratch.norm_buf.as_ptr(), norm_ptr);
         assert_eq!(scratch.scores.as_ptr(), scores_ptr);
+        assert_eq!(scratch.proj_out.as_ptr(), proj_ptr);
         assert_eq!(scratch.pw1_out.as_ptr(), pw1_ptr);
     }
 }
