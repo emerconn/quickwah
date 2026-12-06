@@ -50,7 +50,8 @@ services:
 ## Benchmarks
 
 > [!NOTE]
-> Measured end-to-end over Wyoming TCP (`QUICKWAH_LANGUAGE=en`, `L=8`) comparing Python `arpena/whistle-wyoming:0.3.0` vs Rust `emerconn/quickwah:v0.4.2`.
+> Measured end-to-end over Wyoming TCP (`QUICKWAH_LANGUAGE=en`, `L=8`) comparing `arpena/whistle-wyoming:0.3.0` (Python wrapper around Cactus Compute's native C++ `libcactus` engine) vs pure-Rust `emerconn/quickwah:v0.4.2`.
+> - **Faster than native C++ `libcactus`**: **2.9–7.7× faster** on AVX2+FMA desktop and **7.9–8.2× faster** on non-AVX Celeron J4125 with zero C/C++ FFI
 > - **Image size**: **19.9 MB** vs 184.1 MB (**9.2× smaller**, weights baked in)
 > - **Accuracy**: ✅ **0 dropped words** across all runs (`L=8`, `L=6`, `L=4`, burst, and live-stream)
 
