@@ -1273,7 +1273,7 @@ mod simd_x86 {
         _mm256_fmadd_ps, _mm256_hadd_epi32, _mm256_insertf128_ps, _mm256_loadu_ps,
         _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_ps, _mm256_min_ps,
         _mm256_movehdup_ps, _mm256_moveldup_ps, _mm256_movemask_epi8, _mm256_mul_pd, _mm256_mul_ps,
-        _mm256_or_ps, _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permute_ps,
+        _mm256_or_ps, _mm256_or_si256, _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permute_ps,
         _mm256_permutevar8x32_epi32, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
         _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi32, _mm256_setr_pd, _mm256_setr_ps,
         _mm256_setzero_pd, _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_epi8,
@@ -1618,7 +1618,7 @@ mod simd_x86 {
         }
     }
 
-    /// Returns `true` if any element in `q` (length a multiple of 32) equals `i8::MIN` (-128).
+    /// Returns `true` if any element in `q` equals `i8::MIN` (-128).
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn has_i8_min_avx2(q: &[i8]) -> bool {
@@ -1631,15 +1631,11 @@ mod simd_x86 {
             let mut i = 0usize;
             while i + 32 <= len {
                 let v = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
-                acc = _mm256_add_epi32(acc, _mm256_cmpeq_epi8(v, min_v));
+                acc = _mm256_or_si256(acc, _mm256_cmpeq_epi8(v, min_v));
                 i += 32;
             }
             if _mm256_movemask_epi8(acc) != 0 {
                 return true;
-            }
-            // Fallback exact check in case cmpeq_epi8 counts wrapped (requires >= 256 hits in one lane)
-            if len >= 256 * 32 {
-                return q.contains(&i8::MIN);
             }
             while i < len {
                 if *ptr.add(i) == i8::MIN {
@@ -1794,6 +1790,16 @@ mod simd_x86 {
         let n_g = mat.n_groups;
         let in_pad = n_g * 128;
         let row_bytes = mat.row_bytes;
+        let row_end = row_start
+            .checked_add(row_count)
+            .expect("qmat_vec_slice row range overflow");
+        assert!(row_end <= mat.rows);
+        assert!(row_bytes >= n_g * ((128 * usize::from(mat.bits)) / 8));
+        assert!(indices.len() >= row_end * row_bytes);
+        assert!(mat.nf.len() >= row_end * n_g);
+        assert!(act.q.len() >= in_pad);
+        assert!(act.scales.len() >= n_g);
+        assert!(out.len() >= row_count);
 
         let mut stack_buf = [0i8; 2048];
         let mut heap_buf: Vec<i8>;
@@ -3724,6 +3730,74 @@ mod tests {
                     g.to_bits(),
                     e.to_bits(),
                     "qmat_vec bit mismatch bits={bits} rows={rows} cols={cols} g={group_size} min={with_min_weight} row={r}: got={g}, expected={e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qmat_vec_avx2_act_i8_min_fallback_exact() {
+        let mut rng = XorShift64::new(0x1818_1280_CAFE);
+        // 33 groups × 128 = 4224 bytes (132 chunks of 32 bytes): exercises the 128-full + 1-partial
+        // chunk pattern where naive i32 addition of cmpeq_epi8 masks would cancel out.
+        let group_size = 128usize;
+        let n_groups = 33usize;
+        let cols = n_groups * group_size;
+        let rows = 5usize;
+
+        let mut table = [0i8; 16];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = if i % 2 == 0 { -63 } else { 71 };
+        }
+
+        let mut q = vec![17i8; cols];
+        // 128 chunks with all 4 bytes of dword 0 == i8::MIN, plus 1 chunk with byte 0 == i8::MIN.
+        for chunk in 0..128usize {
+            let base = chunk * 32;
+            q[base] = i8::MIN;
+            q[base + 1] = i8::MIN;
+            q[base + 2] = i8::MIN;
+            q[base + 3] = i8::MIN;
+        }
+        q[128 * 32] = i8::MIN;
+
+        let scales: Vec<f32> = (0..n_groups).map(|_| rng.next_f32() * 0.1 + 0.5).collect();
+        let act = QuantizedActivation {
+            q,
+            scales,
+            group_size,
+            tmp: Vec::new(),
+        };
+
+        for bits in [2u8, 4u8] {
+            let row_bytes = (n_groups * group_size * usize::from(bits)) / 8;
+            let mmap: Vec<u8> = (0..rows * row_bytes).map(|_| rng.next_u8()).collect();
+            let nf: Vec<f32> = (0..rows * n_groups)
+                .map(|_| rng.next_f32() * 0.25)
+                .collect();
+            let mat = QMat {
+                rows,
+                cols,
+                bits,
+                group_size,
+                n_groups,
+                row_bytes,
+                data_offset: 0,
+                nf,
+                table,
+            };
+
+            let mut expected = vec![0.0f32; rows];
+            qmat_vec_slice_scalar(&mmap, &mat, 0, rows, &act, &mut expected);
+
+            let mut actual = vec![0.0f32; rows];
+            qmat_vec_slice_serial(&mmap, &mat, 0, rows, &act, &mut actual);
+
+            for (r, (&g, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "act.q i8::MIN fallback mismatch bits={bits} row={r}: got={g}, expected={e}"
                 );
             }
         }
