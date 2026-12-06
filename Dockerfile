@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# check=error=true
 
 # =============================================================================
 # Stage 1: Download & verify Cactus Whistle model weights + CA certificates
@@ -43,7 +44,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    RUSTFLAGS="-C target-feature=+crt-static" \
+    RUSTFLAGS="-C target-feature=+crt-static -D warnings" \
     cargo build --release --locked --bin wyoming-whistle --target "${RUST_TARGET}"; \
     mkdir -p /out; \
     cp "target/${RUST_TARGET}/release/wyoming-whistle" /out/wyoming-whistle
