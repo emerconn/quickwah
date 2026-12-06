@@ -1,0 +1,22 @@
+[book]
+title = "quickwah"
+description = "The fastest & lightest Wyoming STT, powered by Cactus Whistle"
+authors = ["Emerson Connelly"]
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/emerconn/quickwah"
+git-repository-icon = "fa-github"
+edit-url-template = "https://github.com/emerconn/quickwah/edit/main/docs/{path}"
+site-url = "/quickwah/"
+default-theme = "ayu"
+preferred-dark-theme = "ayu"
+no-section-label = true
+
+[output.html.fold]
+enable = false
+level = 1
+
+[output.html.search]
+limit-results = 15
