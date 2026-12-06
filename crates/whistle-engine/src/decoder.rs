@@ -4,9 +4,9 @@ use crate::cact::{CactModel, TEXT_VOCAB_SIZE};
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::{
     HadaMlpScratch, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32, engram_hash_row,
-    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, qmat_row_float,
-    qmat_vec, qmat_vec_slice, qmat_vec_slice_serial, rope_inplace_with_trig, sigmoid,
-    softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
+    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, mul_sigmoid_slice,
+    qmat_row_float, qmat_vec, qmat_vec_slice, qmat_vec_slice_serial, rope_inplace_with_trig,
+    sigmoid, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
 };
 use crate::{MAX_DECODER_LAYERS, MIN_DECODER_LAYERS};
 
@@ -603,9 +603,7 @@ fn decoder_step_inner(
             }
         }
 
-        for (av, &gv) in ws.attn_out.iter_mut().zip(ws.gate.iter()) {
-            *av *= sigmoid(gv);
-        }
+        mul_sigmoid_slice(&mut ws.attn_out, &ws.gate);
         ws.quant.set(&ws.attn_out, blk.out_proj.group_size);
         qmat_vec(mmap, &blk.out_proj, &ws.quant, &mut ws.proj_out);
         zc_rms_norm_inplace(&mut ws.proj_out, &blk.post_norm);
@@ -647,9 +645,7 @@ fn decoder_step_inner(
             }
         }
 
-        for (av, &gv) in ws.attn_out.iter_mut().zip(ws.gate.iter()) {
-            *av *= sigmoid(gv);
-        }
+        mul_sigmoid_slice(&mut ws.attn_out, &ws.gate);
         ws.quant.set(&ws.attn_out, ca.out_proj.group_size);
         qmat_vec(mmap, &ca.out_proj, &ws.quant, &mut ws.proj_out);
         zc_rms_norm_inplace(&mut ws.proj_out, &ca.post_cross_norm);
