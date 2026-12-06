@@ -85,3 +85,18 @@ Rust `v0.3.0` latency and CPU time across decoder layer depths (0 dropped words 
 | Desktop — `jfk_short.wav` (3.75s, burst / live-stream) | 170 / 170 ms | 182 / 141 ms | **166 / 127 ms** |
 | Desktop — `jfk.wav` (11s, burst / live-stream) | 572 / 526 ms | 522 / 473 ms | **458 / 472 ms** |
 | Desktop — CPU time (3.75s / 11s) | 0.35 / 1.12 CPU-s | 0.30 / 1.07 CPU-s | **0.28 / 0.97 CPU-s** |
+
+### Comparison to Other Wyoming STT Servers
+
+Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s voice command (`wyoming-whistle` and `arpena/whistle-wyoming` directly measured on Celeron J4125; other servers are typical CPU-only ranges):
+
+| Wyoming STT Server | Latency | CPU Time / Command | Image Size | Memory | Live-Streaming | HA Keyword Biasing |
+| --- | ---: | ---: | ---: | ---: | :---: | :---: |
+| **`wyoming-whistle` (`v0.3.0`)** | **0.56–0.71s** | **0.59–0.76 CPU-s** | **19.8 MB** | **29–46 MiB** | Yes | Yes |
+| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s | 6.43 CPU-s | 184 MB | 48–64 MiB | No | Yes |
+| `faster-whisper` (`small-int8`) | ~3–8s | ~10–25 CPU-s | ~800 MB–1.5 GB | ~500–800 MiB | No | No |
+| `faster-whisper` (`base-int8`) | ~1.5–3s | ~4–10 CPU-s | ~800 MB–1.5 GB | ~300–500 MiB | No | No |
+| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s | ~2–5 CPU-s | ~800 MB–1.5 GB | ~200–350 MiB | No | No |
+| `whisper.cpp` (`base` / `small`) | ~1.5–5s | ~4–18 CPU-s | ~100–250 MB | ~150–400 MiB | Usually no | No |
+| `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s | ~1–3 CPU-s | ~200–400 MB | ~150–400 MiB | Model-dependent | No |
+| `wyoming-vosk` | ~0.2–0.5s | ~0.3–0.8 CPU-s | ~150–300 MB | ~100–200 MiB | Yes | Limited |
