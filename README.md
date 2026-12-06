@@ -55,6 +55,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 | --- | ---: | ---: |
 | Startup (`docker run` → `describe`) | 1,572 ms | **515 ms** (3.1× faster) |
 | Memory (idle / post-request) | 48.0 / 64.1 MiB | **29.2 / 45.9 MiB** |
+| CPU time (3.75s / 11s) | 6.43 / 20.00 CPU-s | **0.76 / 2.53 CPU-s** (7.9–8.5× less) |
 | `silence.wav` (1s) | 6.94 ms | **3.09 ms** (2.2× faster) |
 | `jfk_short.wav` (3.75s, burst) | 2,148 ms (1.7× RT) | **714 ms** (5.3× RT, 3.0× faster) |
 | `jfk.wav` (11s, burst) | 7,137 ms (1.5× RT) | **2,421 ms** (4.5× RT, 2.9× faster) |
@@ -66,6 +67,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 | --- | ---: | ---: |
 | Startup (`docker run` → `describe`) | 601 ms | **196 ms** (3.1× faster) |
 | Memory (idle / post-request) | 51.1 / 67.6 MiB | **33.6 / 51.8 MiB** |
+| CPU time (3.75s / 11s) | 0.34 / 3.93 CPU-s | **0.35 / 1.12 CPU-s** (3.5× less on 11s) |
 | `silence.wav` (1s) | 2.18 ms | **1.14 ms** (1.9× faster) |
 | `jfk_short.wav` (3.75s, burst) | **75 ms** (49.8× RT) | 170 ms (22.0× RT) |
 | `jfk.wav` (11s, burst) | 592 ms (18.6× RT) | **572 ms** (19.2× RT) |
