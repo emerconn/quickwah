@@ -2,14 +2,12 @@
 
 The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text (STT) server, powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) in 100% pure Rust.
 
-> *Named after a Western quickdraw + the classic desert "wah-wah-wah" whistle by Ennio Morricone from **The Good, the Bad and the Ugly**.*
-
 ## Why quickwah?
 
-Compared to `faster-whisper` on low-power CPUs (such as an Intel Celeron J4125 NAS or Raspberry Pi-class hardware), `quickwah` delivers ([full benchmarks](https://emerconn.github.io/quickwah/benchmarks.html)):
+Compared to `faster-whisper` (OpenAI's Whisper), `quickwah` runs much faster using far fewer resources—easily hostable on low-end hardware like 4-core Intel Celeron CPUs and Raspberry Pis ([full benchmarks](https://emerconn.github.io/quickwah/benchmarks.html)):
 
 - **7–70× faster** transcription (`0.08–0.11s` for a typical 3.75s voice command)
-- **~6–15× less memory** (`32–53 MiB` RSS)
+- **~6–15× less memory** (`32–53 MiB` RAM)
 - **~40× smaller container image** (`19.9 MB` `FROM scratch` with `whistle.cact` baked in)
 - **6–75× less CPU per command** (`0.24–0.33 CPU-s`)
 
