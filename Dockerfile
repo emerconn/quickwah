@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
+# check=error=true
 
 # =============================================================================
 # Stage 1: Download & verify Cactus Whistle model weights + CA certificates
 # Architecture-independent: runs on $BUILDPLATFORM to avoid QEMU emulation.
 # =============================================================================
-FROM --platform=$BUILDPLATFORM alpine:3.21 AS model
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS model
 
 ARG WHISTLE_MODEL_URL="https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact"
 ARG WHISTLE_MODEL_SHA256="b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb"
@@ -43,7 +44,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    RUSTFLAGS="-C target-feature=+crt-static" \
+    RUSTFLAGS="-C target-feature=+crt-static -D warnings" \
     cargo build --release --locked --bin wyoming-whistle --target "${RUST_TARGET}"; \
     mkdir -p /out; \
     cp "target/${RUST_TARGET}/release/wyoming-whistle" /out/wyoming-whistle
