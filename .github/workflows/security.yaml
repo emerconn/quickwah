@@ -85,7 +85,9 @@ jobs:
           "${RUNNER_TEMP}/opengrep" scan \
             --force-color \
             --config "${RUNNER_TEMP}/opengrep-rules/rust" \
-            --config "${RUNNER_TEMP}/opengrep-rules/dockerfile" \
+            --config "${RUNNER_TEMP}/opengrep-rules/dockerfile/security" \
+            --config "${RUNNER_TEMP}/opengrep-rules/dockerfile/audit" \
+            --config "${RUNNER_TEMP}/opengrep-rules/dockerfile/correctness" \
             --sarif-output "${RUNNER_TEMP}/opengrep.sarif" \
             crates Dockerfile
 
