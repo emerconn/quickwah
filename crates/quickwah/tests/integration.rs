@@ -1488,3 +1488,121 @@ async fn wyoming_tcp_streaming_adaptive_cadence_stretches_and_resets() {
     let _ = shutdown_tx.send(true);
     server_handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn wyoming_tcp_streaming_reuse_encoder_on_silence_real_model_if_present() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model_path = repo_root.join("models/whistle.cact");
+    let wav_path = repo_root.join("tests/fixtures/jfk_short.wav");
+    if !model_path.exists() || !wav_path.exists() {
+        return;
+    }
+
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    assert!(wav_bytes.len() > 44 && &wav_bytes[0..4] == b"RIFF");
+    let speech_pcm = wav_bytes[44..].to_vec();
+    let silence_0_5s_pcm = vec![0u8; 8_000 * 2]; // 0.5 s at 16 kHz s16le
+
+    let model = Arc::new(WhistleModel::from_file(&model_path).unwrap());
+    let mut ws = model.new_workspace();
+    let speech_f32: Vec<f32> = speech_pcm
+        .chunks_exact(2)
+        .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0)
+        .collect();
+    let expected = model
+        .transcribe(
+            &speech_f32,
+            &TranscribeOptions {
+                language: Some(Language::En),
+                layers: 8,
+                keywords: None,
+            },
+            &mut ws,
+        )
+        .unwrap();
+
+    let transcriber = Arc::new(WhistleTranscriber::new(Arc::clone(&model), 1));
+    let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+    let state = Arc::new(
+        ServerState::new(transcriber, Some(Language::En), 8, keywords, 1).with_streaming(
+            ServerStreamConfig {
+                enabled: true,
+                engine: StreamConfig {
+                    min_audio_ms: 250,
+                    step_interval_ms: 250,
+                    reuse_encoder_on_silence: true,
+                    ..StreamConfig::default()
+                },
+            },
+        ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(run_server(listener, state, shutdown_rx));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    let start_data = audio_start_map();
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Stream speech in two halves so 2-pass local agreement emits a `transcript-chunk` once
+    // pass 2 (covering all of `speech_pcm`) has completed and cached encoder state.
+    let split_bytes = (speech_pcm.len() / 2) & !1;
+    for (delay_ms, payload) in [
+        (260, speech_pcm[..split_bytes].to_vec()),
+        (1_100, speech_pcm[split_bytes..].to_vec()),
+    ] {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        write_event(
+            &mut writer,
+            &WyomingEvent::with_data_and_payload("audio-chunk", start_data.clone(), payload),
+        )
+        .await
+        .unwrap();
+    }
+
+    while read_event(&mut reader).await.unwrap().unwrap().event_type != "transcript-chunk" {}
+
+    // Append 0.5 s of trailing silence and send audio-stop -> must reuse cached encoder state.
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data_and_payload("audio-chunk", start_data, silence_0_5s_pcm),
+    )
+    .await
+    .unwrap();
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+
+    let mut final_text = None;
+    loop {
+        let ev = read_event(&mut reader).await.unwrap().unwrap();
+        if ev.event_type == "transcript" {
+            final_text = ev
+                .data
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if ev.event_type == "transcript-stop" {
+            break;
+        }
+    }
+
+    assert_eq!(final_text.as_deref(), Some(expected.text.as_str()));
+
+    drop(reader);
+    drop(writer);
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
+}

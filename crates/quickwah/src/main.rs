@@ -124,6 +124,10 @@ struct Args {
         hide = true
     )]
     streaming: bool,
+
+    /// Reuse cached encoder state on `audio-stop` when trailing audio is pure silence.
+    #[arg(long, env = "QUICKWAH_REUSE_ENCODER_ON_SILENCE")]
+    reuse_encoder_on_silence: bool,
 }
 
 impl Args {
@@ -136,6 +140,7 @@ impl Args {
             enabled: self.streaming_enabled(),
             engine: StreamConfig {
                 step_interval_ms: self.stream_interval_ms,
+                reuse_encoder_on_silence: self.reuse_encoder_on_silence,
                 ..StreamConfig::default()
             },
         }
@@ -187,6 +192,7 @@ async fn main() -> Result<()> {
         max_concurrent = args.max_concurrent,
         streaming = stream_config.enabled,
         stream_interval_ms = stream_config.engine.step_interval_ms,
+        reuse_encoder_on_silence = stream_config.engine.reuse_encoder_on_silence,
         extra_keywords = extra_keywords.len(),
         ha_sync_enabled = ha_config.is_some(),
         ha_refresh_secs = args.ha_refresh_secs,
@@ -288,6 +294,21 @@ mod tests {
         let cfg = defaults.server_stream_config();
         assert!(cfg.enabled);
         assert_eq!(cfg.engine.step_interval_ms, 1000);
+        assert!(!cfg.engine.reuse_encoder_on_silence);
+
+        let reuse = Args::try_parse_from(["quickwah", "--reuse-encoder-on-silence"]).unwrap();
+        assert!(reuse.reuse_encoder_on_silence);
+        assert!(reuse.server_stream_config().engine.reuse_encoder_on_silence);
+
+        let cmd = <Args as clap::CommandFactory>::command();
+        let reuse_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "reuse_encoder_on_silence")
+            .expect("reuse_encoder_on_silence arg must exist");
+        assert_eq!(
+            reuse_arg.get_env().and_then(|s| s.to_str()),
+            Some("QUICKWAH_REUSE_ENCODER_ON_SILENCE")
+        );
 
         let disabled = Args::try_parse_from(["quickwah", "--no-streaming"]).unwrap();
         assert!(!disabled.streaming_enabled());

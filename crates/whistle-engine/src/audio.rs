@@ -23,6 +23,15 @@ pub const HOP_SAMPLES: usize = 160;
 pub const MEL_BINS: usize = 80;
 /// Maximum single-pass audio length in samples (30 s at 16 kHz).
 pub const MAX_AUDIO_SAMPLES: usize = 30 * SAMPLE_RATE;
+/// Maximum 20 ms block RMS (`-60 dBFS`) below which trailing audio is unconditionally
+/// treated as digital silence without running STFT/mel analysis.
+pub const TRAILING_SILENCE_FLOOR_RMS: f32 = 1e-3;
+/// Maximum 20 ms block RMS (`~-36.5 dBFS`) above which trailing audio is never treated
+/// as silence, even if its internal 250–3500 Hz dynamic range is flat.
+pub const TRAILING_SILENCE_CEILING_RMS: f32 = 0.015;
+/// Minimum number of 10 ms frames required to evaluate the 250–3500 Hz `p99 - p10`
+/// silence gate on non-zero trailing audio.
+const MIN_TRAILING_SILENCE_GATE_FRAMES: usize = 4;
 
 /// Extracted log-mel features and silence-gate result for a single clip.
 #[derive(Debug, Clone)]
@@ -231,6 +240,45 @@ impl AudioFrontend {
             is_silence,
             band_db_range,
         })
+    }
+
+    /// Returns `true` when `pcm` is pure trailing silence suitable for skipping
+    /// re-encoding on `audio-stop`.
+    ///
+    /// Uses a conservative three-tier check:
+    /// 1. Empty audio or peak 20 ms block RMS below [`TRAILING_SILENCE_FLOOR_RMS`]
+    ///    (`-60 dBFS`) is immediately treated as silence without running FFTs.
+    /// 2. Peak 20 ms block RMS at or above [`TRAILING_SILENCE_CEILING_RMS`] (`~-36.5 dBFS`)
+    ///    is never treated as silence, preventing false positives on sustained vowels or
+    ///    short speech tails.
+    /// 3. In between (low-level room noise vs. soft speech), evaluates the 250–3500 Hz
+    ///    band `p99 - p10` dynamic range gate (`< 5.0 dB`), requiring at least
+    ///    [`MIN_TRAILING_SILENCE_GATE_FRAMES`] frames.
+    #[must_use]
+    pub fn is_trailing_silence(&self, pcm: &[f32]) -> bool {
+        if pcm.is_empty() {
+            return true;
+        }
+        let peak_rms = max_block_rms(pcm);
+        if peak_rms < TRAILING_SILENCE_FLOOR_RMS {
+            return true;
+        }
+        if peak_rms >= TRAILING_SILENCE_CEILING_RMS {
+            return false;
+        }
+
+        let frames = pcm.len() / HOP_SAMPLES;
+        if frames < MIN_TRAILING_SILENCE_GATE_FRAMES {
+            return false;
+        }
+
+        let gain = compute_level_gain(pcm, pcm.len());
+        let mut mel = vec![0.0f32; frames * MEL_BINS];
+        let mut db = vec![0.0f32; frames];
+        self.process_frame_chunk(pcm, gain, 0, &mut mel, &mut db);
+
+        let (hi, lo) = quantile_p99_p10(&mut db);
+        (hi - lo) < 5.0
     }
 
     /// Processes a contiguous slice of frames using 2-frame packed real FFTs and sparse mel
@@ -496,6 +544,29 @@ fn compute_level_gain(pcm: &[f32], padded_len: usize) -> f32 {
     let idx = ((((k - 1) as f32) * 0.99).floor() as usize).min(k - 1);
     let q = *rms.select_nth_unstable_by(idx, f32::total_cmp).1;
     if q > 1e-6 { 0.1 / q } else { 1.0 }
+}
+
+/// Computes the maximum RMS across non-overlapping 20 ms (`2 * HOP_SAMPLES` = 320 sample)
+/// blocks of `pcm`, including any trailing partial block (or the whole slice if shorter
+/// than one block).
+fn max_block_rms(pcm: &[f32]) -> f32 {
+    const BLOCK: usize = 2 * HOP_SAMPLES;
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let mut max_rms = 0.0f32;
+    for chunk in pcm.chunks(BLOCK) {
+        let mut sum_sq = 0.0f64;
+        for &raw in chunk {
+            let s = f64::from(sanitize_sample(raw));
+            sum_sq += s * s;
+        }
+        let rms = (sum_sq / (chunk.len() as f64)).sqrt() as f32;
+        if rms > max_rms {
+            max_rms = rms;
+        }
+    }
+    max_rms
 }
 
 #[cfg(test)]
@@ -899,5 +970,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn is_trailing_silence_classifies_silence_noise_and_speech_tails() {
+        let fb = synthetic_sparse_mel_filterbank();
+        let fe = AudioFrontend::new(&fb);
+
+        // 1. Empty slice and pure digital zeros (short & 1.0s) are silence.
+        assert!(fe.is_trailing_silence(&[]));
+        assert!(fe.is_trailing_silence(&[0.0; 160]));
+        assert!(fe.is_trailing_silence(&vec![0.0; SAMPLE_RATE]));
+
+        // 2. Non-finite / out-of-range samples sanitize to 0.0 -> silence.
+        assert!(fe.is_trailing_silence(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 70_000.0]));
+
+        // 3. Sub-floor quiet noise (< 1e-3 RMS, -60 dBFS) is silence.
+        let sub_floor: Vec<f32> = (0..8_000)
+            .map(|i| ((i as f32) * 0.27).sin() * 5e-4)
+            .collect();
+        assert!(fe.is_trailing_silence(&sub_floor));
+
+        // 4. Stationary low-level room noise (~0.004 RMS, between floor & ceiling, >= 40ms)
+        // has flat 250-3500 Hz dynamic range (< 5 dB) -> silence.
+        let steady_room_noise: Vec<f32> = (0..8_000)
+            .map(|i| {
+                let t = i as f32 / (SAMPLE_RATE as f32);
+                0.005 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin()
+            })
+            .collect();
+        assert!(fe.is_trailing_silence(&steady_room_noise));
+
+        // 5. Sustained loud tone / steady vowel (>= 0.015 RMS) must NOT be treated as silence
+        // even though its internal dynamic range is flat.
+        let steady_vowel: Vec<f32> = (0..8_000)
+            .map(|i| {
+                let t = i as f32 / (SAMPLE_RATE as f32);
+                0.05 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin()
+            })
+            .collect();
+        assert!(!fe.is_trailing_silence(&steady_vowel));
+
+        // 6. Soft modulated speech-band signal (RMS between floor & ceiling, >= 5 dB range
+        // in 250-3500 Hz) must NOT be treated as silence.
+        let mut soft_modulated = vec![0.0f32; 8_000];
+        for (i, slot) in soft_modulated
+            .iter_mut()
+            .enumerate()
+            .skip(2_000)
+            .take(4_000)
+        {
+            let t = i as f32 / (SAMPLE_RATE as f32);
+            *slot = 0.008 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+        }
+        assert!(!fe.is_trailing_silence(&soft_modulated));
+
+        // 7. Brief 30 ms speech burst buried in 1.0 s of silence must NOT be treated as silence.
+        let mut buried_word = vec![0.0f32; SAMPLE_RATE];
+        for (i, slot) in buried_word.iter_mut().enumerate().skip(12_000).take(480) {
+            let t = i as f32 / (SAMPLE_RATE as f32);
+            *slot = 0.08 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+        }
+        assert!(!fe.is_trailing_silence(&buried_word));
+
+        // 8. Very short (< 40 ms) non-zero slice above floor RMS must conservatively return false.
+        let short_tail: Vec<f32> = (0..320)
+            .map(|i| {
+                let t = i as f32 / (SAMPLE_RATE as f32);
+                0.005 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin()
+            })
+            .collect();
+        assert!(!fe.is_trailing_silence(&short_tail));
     }
 }
