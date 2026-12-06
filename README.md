@@ -49,7 +49,7 @@ services:
 
 End-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
 
-| Metric | Python `arpena/whistle-wyoming:0.3.0` | `wyoming-whistle` |
+| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `emerconn/wyoming-whistle:v0.2.1` |
 | --- | ---: | ---: |
 | Image size | 184 MB | **20.2 MB** (9.1× smaller) |
 | Startup (`docker run` → `describe`) | 1,444 ms | **355 ms** (4.1× faster) |
