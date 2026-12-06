@@ -40,6 +40,19 @@ services:
       # QUICKWAH_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
 ```
 
+## Benchmarks
+
+Typical CPU-only performance on low-power hardware (Intel Celeron J4125 / Raspberry Pi-class) for a ~3.75s voice command:
+
+| Wyoming STT Server | Latency | CPU / Command | Image Size | Memory | Live-Streaming | HA Biasing |
+| --- | ---: | ---: | ---: | ---: | :---: | :---: |
+| **`quickwah` (`v0.5.0`)** | **0.08–0.11s** | **0.24–0.33 CPU-s** | **19.9 MB** | **32–53 MiB** | ✅ | ✅ |
+| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s (19× slower) | 6.43 CPU-s | 184 MB | 48–64 MiB | ❌ | ✅ |
+| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s (7–13× slower) | ~2–5 CPU-s | ~800 MB–1.5 GB | ~200–350 MiB | ❌ | ❌ |
+| `faster-whisper` (`small-int8`) | ~3–8s (27–71× slower) | ~10–25 CPU-s | ~800 MB–1.5 GB | ~500–800 MiB | ❌ | ❌ |
+
+See [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) for full NAS & desktop results, decoder layer scaling (`L=8`/`L=6`/`L=4`), and comparisons with `whisper.cpp`, `sherpa-onnx`, and `wyoming-vosk`.
+
 ## Documentation
 
 Full documentation is published at **[emerconn.github.io/quickwah](https://emerconn.github.io/quickwah/)**:
