@@ -826,15 +826,21 @@ impl StreamSession {
 
             if is_full {
                 let final_layers = decoder::active_layers_for_depth(self.opts.layers);
-                let cross = encoder::prepare_cross_attention_for_layers(
+                let mut cross = std::mem::take(&mut self.ws.encoder.cross_cache);
+                let prep_res = encoder::prepare_cross_attention_for_layers_into(
                     cact,
                     &enc_out,
                     t_enc,
                     &final_layers,
+                    &mut cross,
                     &mut self.ws.encoder,
                     cancel,
-                )?;
-                let t = beam::beam_search_with_config(
+                );
+                if let Err(err) = prep_res {
+                    self.ws.encoder.cross_cache = cross;
+                    return Err(err);
+                }
+                let res = beam::beam_search_with_config(
                     cact,
                     &cross,
                     self.opts.language,
@@ -843,7 +849,9 @@ impl StreamSession {
                     self.opts.keywords.as_deref(),
                     &mut self.ws.decoder,
                     cancel,
-                )?;
+                );
+                self.ws.encoder.cross_cache = cross;
+                let t = res?;
                 self.cached_encoder = None;
                 t
             } else {

@@ -378,6 +378,42 @@ pub fn build_transcript_stop_event() -> WyomingEvent {
 /// Uses a single-pass fast path with no intermediate buffers when the input is
 /// already 16 kHz, 16-bit (`width == 2`), mono (`channels == 1`).
 pub fn normalize_pcm(raw: &[u8], rate: u32, width: u16, channels: u16) -> Result<Vec<f32>> {
+    let mut out = Vec::new();
+    normalize_pcm_into(raw, rate, width, channels, &mut out)?;
+    Ok(out)
+}
+
+/// Normalizes raw little-endian PCM bytes (`i16` or `i32`, mono or multi-channel,
+/// any sample rate) into 16 kHz mono `f32` samples in `[-1.0, 1.0]` and appends
+/// them directly into `dst`, returning the number of samples appended.
+///
+/// Uses a single-pass fast path with no intermediate buffers when the input is
+/// already 16 kHz, 16-bit (`width == 2`), mono (`channels == 1`).
+pub fn normalize_pcm_into(
+    raw: &[u8],
+    rate: u32,
+    width: u16,
+    channels: u16,
+    dst: &mut Vec<f32>,
+) -> Result<usize> {
+    let (written, _truncated) =
+        normalize_pcm_into_capped(raw, rate, width, channels, dst, usize::MAX)?;
+    Ok(written)
+}
+
+/// Normalizes raw PCM bytes and appends up to `max_samples` normalized 16 kHz
+/// mono `f32` samples directly into `dst`.
+///
+/// Returns `(written, truncated)` where `truncated` is `true` if the decoded
+/// chunk contained more than `max_samples` output samples.
+fn normalize_pcm_into_capped(
+    raw: &[u8],
+    rate: u32,
+    width: u16,
+    channels: u16,
+    dst: &mut Vec<f32>,
+    max_samples: usize,
+) -> Result<(usize, bool)> {
     if rate == 0 {
         bail!("audio sample rate must be greater than 0");
     }
@@ -391,24 +427,53 @@ pub fn normalize_pcm(raw: &[u8], rate: u32, width: u16, channels: u16) -> Result
     let frame_bytes = usize::from(width) * usize::from(channels);
     let num_frames = raw.len() / frame_bytes;
     if num_frames == 0 {
-        return Ok(Vec::new());
+        return Ok((0, false));
     }
 
-    // Fast path: 16 kHz, 16-bit signed LE, mono -> single allocation, single pass.
+    // Fast path: 16 kHz, 16-bit signed LE, mono -> direct append, zero intermediate allocation.
     if rate == TARGET_SAMPLE_RATE && width == 2 && channels == 1 {
-        let mut out = Vec::with_capacity(num_frames);
-        for chunk in raw[..num_frames * 2].chunks_exact(2) {
+        let take = num_frames.min(max_samples);
+        let truncated = take < num_frames;
+        dst.reserve(take);
+        for chunk in raw[..take * 2].chunks_exact(2) {
             let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
-            out.push(f32::from(sample) / 32_768.0);
+            dst.push(f32::from(sample) / 32_768.0);
         }
-        return Ok(out);
+        return Ok((take, truncated));
     }
 
-    // General path: decode & downmix to mono f32 in [-1.0, 1.0].
-    let mut mono = Vec::with_capacity(num_frames);
-    let inv_channels = 1.0_f32 / f32::from(channels);
-    let usable = &raw[..num_frames * frame_bytes];
+    // General path at 16 kHz: decode & downmix directly into `dst` without intermediate Vec.
+    if rate == TARGET_SAMPLE_RATE {
+        let take = num_frames.min(max_samples);
+        let truncated = take < num_frames;
+        let usable = &raw[..take * frame_bytes];
+        dst.reserve(take);
+        decode_to_mono_into(usable, width, channels, frame_bytes, dst);
+        return Ok((take, truncated));
+    }
 
+    // Resampling path: decode & downmix to temporary mono buffer, then resample directly into `dst`.
+    let mut mono = Vec::with_capacity(num_frames);
+    let usable = &raw[..num_frames * frame_bytes];
+    decode_to_mono_into(usable, width, channels, frame_bytes, &mut mono);
+
+    Ok(resample_linear_into(
+        &mono,
+        rate,
+        TARGET_SAMPLE_RATE,
+        dst,
+        max_samples,
+    ))
+}
+
+fn decode_to_mono_into(
+    usable: &[u8],
+    width: u16,
+    channels: u16,
+    frame_bytes: usize,
+    dst: &mut Vec<f32>,
+) {
+    let inv_channels = 1.0_f32 / f32::from(channels);
     match width {
         2 => {
             for frame in usable.chunks_exact(frame_bytes) {
@@ -417,7 +482,7 @@ pub fn normalize_pcm(raw: &[u8], rate: u32, width: u16, channels: u16) -> Result
                     let s = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
                     sum += f32::from(s) / 32_768.0;
                 }
-                mono.push(sum * inv_channels);
+                dst.push(sum * inv_channels);
             }
         }
         4 => {
@@ -432,43 +497,50 @@ pub fn normalize_pcm(raw: &[u8], rate: u32, width: u16, channels: u16) -> Result
                     ]);
                     sum += f64::from(s) / 2_147_483_648.0;
                 }
-                mono.push((sum * f64::from(inv_channels)) as f32);
+                dst.push((sum * f64::from(inv_channels)) as f32);
             }
         }
         _ => unreachable!("width already validated to be 2 or 4"),
     }
-
-    if rate == TARGET_SAMPLE_RATE {
-        return Ok(mono);
-    }
-
-    Ok(resample_linear(&mono, rate, TARGET_SAMPLE_RATE))
 }
 
-fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if input.is_empty() || src_rate == dst_rate {
-        return input.to_vec();
+fn resample_linear_into(
+    input: &[f32],
+    src_rate: u32,
+    dst_rate: u32,
+    dst: &mut Vec<f32>,
+    max_samples: usize,
+) -> (usize, bool) {
+    if input.is_empty() {
+        return (0, false);
+    }
+    if src_rate == dst_rate {
+        let take = input.len().min(max_samples);
+        dst.extend_from_slice(&input[..take]);
+        return (take, take < input.len());
     }
 
     let out_len = ((input.len() as u128 * u128::from(dst_rate)) / u128::from(src_rate)) as usize;
     if out_len == 0 {
-        return Vec::new();
+        return (0, false);
     }
 
+    let take = out_len.min(max_samples);
+    let truncated = take < out_len;
     let ratio = f64::from(src_rate) / f64::from(dst_rate);
     let last_idx = input.len() - 1;
-    let mut out = Vec::with_capacity(out_len);
+    dst.reserve(take);
 
-    for i in 0..out_len {
+    for i in 0..take {
         let src_pos = (i as f64) * ratio;
         let idx0 = (src_pos.floor() as usize).min(last_idx);
         let idx1 = (idx0 + 1).min(last_idx);
         let frac = (src_pos - (idx0 as f64)) as f32;
         let sample = input[idx0] + (input[idx1] - input[idx0]) * frac;
-        out.push(sample);
+        dst.push(sample);
     }
 
-    out
+    (take, truncated)
 }
 
 /// Active streaming transcription session for a single utterance.
@@ -993,33 +1065,6 @@ impl ActiveStream {
             return;
         }
 
-        let frame_bytes = usize::from(fmt.width) * usize::from(fmt.channels);
-        let normalized = if self.remainder_bytes.is_empty() && payload.len() % frame_bytes == 0 {
-            normalize_pcm(payload, fmt.rate, fmt.width, fmt.channels)
-        } else {
-            self.remainder_bytes.extend_from_slice(payload);
-            let usable_len = (self.remainder_bytes.len() / frame_bytes) * frame_bytes;
-            if usable_len == 0 {
-                return;
-            }
-            let res = normalize_pcm(
-                &self.remainder_bytes[..usable_len],
-                fmt.rate,
-                fmt.width,
-                fmt.channels,
-            );
-            self.remainder_bytes.drain(..usable_len);
-            res
-        };
-
-        let samples = match normalized {
-            Ok(samples) => samples,
-            Err(err) => {
-                warn!(error = %err, "failed to normalize streaming PCM chunk");
-                return;
-            }
-        };
-
         let remaining = MAX_STREAM_PENDING_SAMPLES.saturating_sub(self.pending_pcm.len());
         if remaining == 0 {
             if !self.truncated_warned {
@@ -1032,10 +1077,44 @@ impl ActiveStream {
             return;
         }
 
-        let take = samples.len().min(remaining);
-        self.pending_pcm.extend_from_slice(&samples[..take]);
-        self.total_samples = self.total_samples.saturating_add(take);
-        if take < samples.len() && !self.truncated_warned {
+        let frame_bytes = usize::from(fmt.width) * usize::from(fmt.channels);
+        let normalized = if self.remainder_bytes.is_empty() && payload.len() % frame_bytes == 0 {
+            normalize_pcm_into_capped(
+                payload,
+                fmt.rate,
+                fmt.width,
+                fmt.channels,
+                &mut self.pending_pcm,
+                remaining,
+            )
+        } else {
+            self.remainder_bytes.extend_from_slice(payload);
+            let usable_len = (self.remainder_bytes.len() / frame_bytes) * frame_bytes;
+            if usable_len == 0 {
+                return;
+            }
+            let res = normalize_pcm_into_capped(
+                &self.remainder_bytes[..usable_len],
+                fmt.rate,
+                fmt.width,
+                fmt.channels,
+                &mut self.pending_pcm,
+                remaining,
+            );
+            self.remainder_bytes.drain(..usable_len);
+            res
+        };
+
+        let (written, truncated) = match normalized {
+            Ok(res) => res,
+            Err(err) => {
+                warn!(error = %err, "failed to normalize streaming PCM chunk");
+                return;
+            }
+        };
+
+        self.total_samples = self.total_samples.saturating_add(written);
+        if truncated && !self.truncated_warned {
             warn!(
                 max_samples = MAX_STREAM_PENDING_SAMPLES,
                 "streaming pending buffer reached cap; truncating chunk"
@@ -1775,6 +1854,44 @@ mod tests {
         let resampled_up = normalize_pcm(&low_rate_pcm, 8_000, 2, 1).unwrap();
         assert_eq!(resampled_up.len(), 160);
         assert!(resampled_up[1] > resampled_up[0]);
+    }
+
+    #[test]
+    fn pcm_normalize_into_appends_and_caps_exact() {
+        let samples: [i16; 6] = [0, 8_192, -8_192, 16_384, -16_384, i16::MIN];
+        let mut raw = Vec::new();
+        for s in samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // Appending into a non-empty buffer preserves existing samples and matches `normalize_pcm`.
+        let mut dst = vec![0.125_f32, -0.25_f32];
+        let written = normalize_pcm_into(&raw, 16_000, 2, 1, &mut dst).unwrap();
+        assert_eq!(written, 6);
+        let expected = normalize_pcm(&raw, 16_000, 2, 1).unwrap();
+        assert_eq!(&dst[..2], &[0.125_f32, -0.25_f32]);
+        assert_eq!(&dst[2..], expected.as_slice());
+
+        // Capped fast path truncates cleanly.
+        let mut capped = Vec::new();
+        let (written, truncated) =
+            normalize_pcm_into_capped(&raw, 16_000, 2, 1, &mut capped, 4).unwrap();
+        assert_eq!(written, 4);
+        assert!(truncated);
+        assert_eq!(capped, expected[..4]);
+
+        // Capped resampling path truncates cleanly and matches full resampled prefix.
+        let mut raw_48k = Vec::with_capacity(48 * 2);
+        for i in 0..48_i16 {
+            raw_48k.extend_from_slice(&(i * 250).to_le_bytes());
+        }
+        let full_48k = normalize_pcm(&raw_48k, 48_000, 2, 1).unwrap();
+        let mut capped_48k = Vec::new();
+        let (written_48k, truncated_48k) =
+            normalize_pcm_into_capped(&raw_48k, 48_000, 2, 1, &mut capped_48k, 10).unwrap();
+        assert_eq!(written_48k, 10);
+        assert!(truncated_48k);
+        assert_eq!(capped_48k, full_48k[..10]);
     }
 
     #[test]

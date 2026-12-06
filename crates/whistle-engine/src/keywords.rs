@@ -106,6 +106,33 @@ impl KeywordAutomaton {
         self.bonus
     }
 
+    /// Returns an exact upper bound on the `delta_log_prob` that [`Self::step`] can
+    /// return from `state` for any token ID.
+    ///
+    /// Used by beam search to prune tokens whose maximum achievable score cannot
+    /// beat the current `PER_BEAM`-th candidate without calling [`Self::step`].
+    #[must_use]
+    #[inline]
+    pub fn max_step_delta(&self, state: KeywordState) -> f32 {
+        if self.is_empty() {
+            return 0.0;
+        }
+        if !self.bonus.is_finite()
+            || self.bonus < 0.0
+            || !state.accumulated_bonus.is_finite()
+            || state.accumulated_bonus < 0.0
+        {
+            return f32::INFINITY;
+        }
+        // In `step()`, any non-root transition yields
+        //   `delta = (kept_unbanked + bonus) - acc` with `kept_unbanked <= acc`,
+        // and any root fallback yields `delta = -acc <= 0 <= bonus`.
+        // Taking `((acc + bonus) - acc).max(bonus)` accounts for IEEE 754 `f32`
+        // rounding when `bonus` is not an exact power of two while remaining
+        // exact (`== bonus`) for `DEFAULT_BONUS` (`2.0`).
+        ((state.accumulated_bonus + self.bonus) - state.accumulated_bonus).max(self.bonus)
+    }
+
     /// Compiles token sequences into an Aho-Corasick automaton using [`DEFAULT_BONUS`].
     ///
     /// Empty sequences and any sequence containing a special token (`>= 8192`)
@@ -503,5 +530,49 @@ mod tests {
         let empty_ac = KeywordAutomaton::from_token_sequences(&[vec![], vec![8192], vec![5, 8195]]);
         assert!(empty_ac.is_empty());
         assert_eq!(empty_ac.len(), 0);
+    }
+
+    #[test]
+    fn max_step_delta_is_exact_upper_bound_for_all_states_and_bonuses() {
+        let empty = KeywordAutomaton::empty();
+        assert_eq!(empty.max_step_delta(empty.initial_state()), 0.0);
+
+        let patterns = vec![
+            vec![1, 2, 3, 4],
+            vec![2, 3, 5],
+            vec![1, 2],
+            vec![7, 7, 8],
+            vec![42],
+        ];
+        let probe_tokens = [0u32, 1, 2, 3, 4, 5, 7, 8, 42, 99, 8191];
+
+        for bonus in [DEFAULT_BONUS, 0.3, 1.5, 0.0] {
+            let ac = KeywordAutomaton::from_token_sequences_with_bonus(&patterns, bonus);
+            let mut visited = Vec::new();
+            let mut queue = VecDeque::new();
+            queue.push_back(ac.initial_state());
+
+            while let Some(state) = queue.pop_front() {
+                if visited.contains(&state) {
+                    continue;
+                }
+                visited.push(state);
+                let bound = ac.max_step_delta(state);
+                if (bonus - DEFAULT_BONUS).abs() == 0.0 {
+                    assert_eq!(bound, DEFAULT_BONUS);
+                }
+                for &tok in &probe_tokens {
+                    let (next, delta) = ac.step(state, tok);
+                    assert!(
+                        delta <= bound,
+                        "bonus={bonus} state={state:?} tok={tok}: delta={delta} > bound={bound}"
+                    );
+                    if !visited.contains(&next) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+            assert!(visited.len() > 1);
+        }
     }
 }
