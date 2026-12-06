@@ -21,7 +21,7 @@ Compared to `faster-whisper` (OpenAI's Whisper), `quickwah` runs much faster usi
 
 ## Benchmarks
 
-Typical CPU-only performance on low-power hardware (Intel Celeron J4125 / Raspberry Pi-class) for a ~3.75s voice command:
+Typical CPU-only performance on low-power hardware for a ~3.75s voice command:
 
 | Server | Latency | CPU-s | Image | Memory | Stream | HA Bias |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
