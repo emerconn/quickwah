@@ -9,7 +9,7 @@ Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server 
 - **Live-streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, and `--no-streaming` batch mode.
 - **Keyword biasing**: Optional Home Assistant WebSocket entity sync + custom keywords.
 
-*Named after a Western quickdraw + the classic desert "wah-wah-wah" whistle by Ennio Morricone from **The Good, the Bad and the Ugly**.*
+> *Named after a Western quickdraw + the classic desert "wah-wah-wah" whistle by Ennio Morricone from **The Good, the Bad and the Ugly**.*
 
 ## Quick Start
 
