@@ -44,12 +44,12 @@ services:
 
 Typical CPU-only performance on low-power hardware (Intel Celeron J4125 / Raspberry Pi-class) for a ~3.75s voice command:
 
-| Wyoming STT Server | Latency | CPU / Command | Image Size | Memory | Live-Streaming | HA Biasing |
+| Server | Latency | CPU-s | Image | Memory | Stream | HA Bias |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`quickwah` (`v0.5.0`)** | **0.08–0.11s** | **0.24–0.33 CPU-s** | **19.9 MB** | **32–53 MiB** | ✅ | ✅ |
-| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s (19× slower) | 6.43 CPU-s | 184 MB | 48–64 MiB | ❌ | ✅ |
-| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s (7–13× slower) | ~2–5 CPU-s | ~800 MB–1.5 GB | ~200–350 MiB | ❌ | ❌ |
-| `faster-whisper` (`small-int8`) | ~3–8s (27–71× slower) | ~10–25 CPU-s | ~800 MB–1.5 GB | ~500–800 MiB | ❌ | ❌ |
+| **`quickwah`**<br>`v0.5.0` | **0.08–0.11s** | **0.24–0.33** | **19.9&nbsp;MB** | **32–53&nbsp;MiB** | ✅ | ✅ |
+| `arpena/whistle-wyoming`<br>`0.3.0` | 2.15s<br>(19× slower) | 6.43 | 184&nbsp;MB | 48–64&nbsp;MiB | ❌ | ✅ |
+| `faster-whisper`<br>`tiny-int8` | ~0.8–1.5s<br>(7–13× slower) | ~2–5 | ~0.8–1.5&nbsp;GB | ~200–350&nbsp;MiB | ❌ | ❌ |
+| `faster-whisper`<br>`small-int8` | ~3–8s<br>(27–71× slower) | ~10–25 | ~0.8–1.5&nbsp;GB | ~500–800&nbsp;MiB | ❌ | ❌ |
 
 See [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) for full NAS & desktop results, decoder layer scaling (`L=8`/`L=6`/`L=4`), and comparisons with `whisper.cpp`, `sherpa-onnx`, and `wyoming-vosk`.
 
