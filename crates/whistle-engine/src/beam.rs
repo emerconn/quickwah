@@ -6,11 +6,11 @@ use rayon::prelude::*;
 
 use crate::cact::{CactModel, LANG_TOKEN_BASE, TEXT_VOCAB_SIZE};
 use crate::decoder::{
-    BeamCache, DecoderWorkspace, LogitMode, active_layers_for_depth, decoder_step,
-    decoder_step_serial,
+    BeamCache, DecoderScratch, DecoderWorkspace, LogitMode, active_layers_for_depth, decoder_step,
+    decoder_step_prepare_logits,
 };
 use crate::encoder::CrossAttentionCache;
-use crate::kernels::log_sum_exp;
+use crate::kernels::{QuantizedActivation, log_sum_exp, qmat_mat_slice, qmat_mat_slice_serial};
 use crate::keywords::{KeywordAutomaton, KeywordState};
 use crate::{Language, Result, Transcript, WhistleError};
 
@@ -234,6 +234,67 @@ fn insert_top_k_raw(top: &mut [(f32, u32); PER_BEAM], cand: (f32, u32)) {
     }
 }
 
+/// Executes the tied `lm_head` projection (`0..TEXT_VOCAB_SIZE`) for all active beam slots
+/// in a single batched `qmat_mat_slice` call, reading and unpacking the `8192x512` CQ4
+/// embedding weights once across all live beams.
+fn run_batched_lm_head(
+    model: &CactModel,
+    slot_to_beam: &[Option<usize>],
+    scratches: &mut [DecoderScratch],
+    parallel: bool,
+) {
+    const MAX_STACK_BEAMS: usize = 8;
+    let width = slot_to_beam.len();
+    let mmap = model.raw_bytes();
+
+    if width <= MAX_STACK_BEAMS {
+        let dummy = QuantizedActivation::default();
+        let mut acts = [&dummy; MAX_STACK_BEAMS];
+        let mut outs: [&mut [f32]; MAX_STACK_BEAMS] = Default::default();
+        let mut count = 0usize;
+        for (&maybe_beam_idx, scratch) in slot_to_beam.iter().zip(scratches.iter_mut()) {
+            if maybe_beam_idx.is_some() {
+                acts[count] = &scratch.quant;
+                outs[count] = &mut scratch.logits[..TEXT_VOCAB_SIZE];
+                count += 1;
+            }
+        }
+        if parallel {
+            qmat_mat_slice(
+                mmap,
+                &model.embedding,
+                0,
+                TEXT_VOCAB_SIZE,
+                &acts[..count],
+                &mut outs[..count],
+            );
+        } else {
+            qmat_mat_slice_serial(
+                mmap,
+                &model.embedding,
+                0,
+                TEXT_VOCAB_SIZE,
+                &acts[..count],
+                &mut outs[..count],
+            );
+        }
+    } else {
+        let mut acts = Vec::with_capacity(width);
+        let mut outs = Vec::with_capacity(width);
+        for (&maybe_beam_idx, scratch) in slot_to_beam.iter().zip(scratches.iter_mut()) {
+            if maybe_beam_idx.is_some() {
+                acts.push(&scratch.quant);
+                outs.push(&mut scratch.logits[..TEXT_VOCAB_SIZE]);
+            }
+        }
+        if parallel {
+            qmat_mat_slice(mmap, &model.embedding, 0, TEXT_VOCAB_SIZE, &acts, &mut outs);
+        } else {
+            qmat_mat_slice_serial(mmap, &model.embedding, 0, TEXT_VOCAB_SIZE, &acts, &mut outs);
+        }
+    }
+}
+
 /// Runs Whistle's 5-beam autoregressive search over pre-projected cross-attention memory.
 #[must_use]
 pub fn beam_search(
@@ -385,33 +446,73 @@ pub(crate) fn beam_search_with_signals(
 
         // 1. Advance each live beam by one step and collect text-token proposals.
         let n = beams.len();
-        if n > 1 && rayon::current_num_threads() > 1 {
+        if n > 1 {
+            let use_parallel = rayon::current_num_threads() > 1;
             slot_to_beam.fill(None);
             for (beam_idx, beam) in beams.iter().enumerate() {
                 slot_to_beam[beam.cache_slot] = Some(beam_idx);
             }
-            slot_to_beam[..width]
-                .par_iter()
-                .zip(caches[..width].par_iter_mut())
-                .zip(ws.scratches[..width].par_iter_mut())
-                .zip(slot_tops[..width].par_iter_mut())
-                .try_for_each(
-                    |(((&maybe_beam_idx, cache), scratch), top_out)| -> Result<()> {
+
+            // 1a. Per-beam decoder stack + final norm + activation quantization.
+            if use_parallel {
+                slot_to_beam[..width]
+                    .par_iter()
+                    .zip(caches[..width].par_iter_mut())
+                    .zip(ws.scratches[..width].par_iter_mut())
+                    .try_for_each(|((&maybe_beam_idx, cache), scratch)| -> Result<()> {
                         let Some(beam_idx) = maybe_beam_idx else {
                             return Ok(());
                         };
                         let beam = &beams[beam_idx];
                         check_stop(cancel, early_stop)?;
-                        decoder_step_serial(
+                        decoder_step_prepare_logits(
                             model,
                             &active_layers,
                             cross,
                             cache,
                             beam.next_input,
                             pos,
-                            LogitMode::TextOnly,
                             scratch,
                         );
+                        Ok(())
+                    })?;
+            } else {
+                for beam in &beams {
+                    check_stop(cancel, early_stop)?;
+                    decoder_step_prepare_logits(
+                        model,
+                        &active_layers,
+                        cross,
+                        &mut caches[beam.cache_slot],
+                        beam.next_input,
+                        pos,
+                        &mut ws.scratches[beam.cache_slot],
+                    );
+                }
+            }
+
+            check_stop(cancel, early_stop)?;
+
+            // 1b. Batched tied `lm_head` across all live beams (row-sharded across all Rayon
+            //     threads when parallel, reading and unpacking the 8192x512 CQ4 weights once).
+            run_batched_lm_head(
+                model,
+                &slot_to_beam[..width],
+                &mut ws.scratches[..width],
+                use_parallel,
+            );
+
+            // 1c. Per-beam log-sum-exp and top-K text-token selection.
+            if use_parallel {
+                slot_to_beam[..width]
+                    .par_iter()
+                    .zip(ws.scratches[..width].par_iter())
+                    .zip(slot_tops[..width].par_iter_mut())
+                    .for_each(|((&maybe_beam_idx, scratch), top_out)| {
+                        let Some(beam_idx) = maybe_beam_idx else {
+                            return;
+                        };
+                        let beam = &beams[beam_idx];
                         let text_logits = &scratch.logits[..TEXT_VOCAB_SIZE];
                         let lse = log_sum_exp(text_logits);
                         *top_out = top_k_candidates_from_logits(
@@ -421,49 +522,24 @@ pub(crate) fn beam_search_with_signals(
                             active_keywords,
                             beam.kw_state,
                         );
-                        Ok(())
-                    },
-                )?;
+                    });
 
-            // Merge in deterministic `0..n` beam order for bit-exact parity with serial.
-            for (beam_idx, beam) in beams.iter().enumerate() {
-                for &(score, token, kw_state) in &slot_tops[beam.cache_slot] {
-                    if score.is_finite() {
-                        proposals.push(Proposal {
-                            beam_idx,
-                            token,
-                            score,
-                            kw_state,
-                        });
+                // Merge in deterministic `0..n` beam order for bit-exact parity with serial.
+                for (beam_idx, beam) in beams.iter().enumerate() {
+                    for &(score, token, kw_state) in &slot_tops[beam.cache_slot] {
+                        if score.is_finite() {
+                            proposals.push(Proposal {
+                                beam_idx,
+                                token,
+                                score,
+                                kw_state,
+                            });
+                        }
                     }
                 }
-            }
-        } else {
-            let scratch = &mut ws.scratches[0];
-            for (beam_idx, beam) in beams.iter().enumerate() {
-                check_stop(cancel, early_stop)?;
-                decoder_step(
-                    model,
-                    &active_layers,
-                    cross,
-                    &mut caches[beam.cache_slot],
-                    beam.next_input,
-                    pos,
-                    LogitMode::TextOnly,
-                    scratch,
-                );
-                let text_logits = &scratch.logits[..TEXT_VOCAB_SIZE];
-
-                if greedy_no_kw {
-                    if let Some((token, _logit)) = argmax_f32(text_logits) {
-                        proposals.push(Proposal {
-                            beam_idx,
-                            token,
-                            score: 0.0,
-                            kw_state: beam.kw_state,
-                        });
-                    }
-                } else {
+            } else {
+                for (beam_idx, beam) in beams.iter().enumerate() {
+                    let text_logits = &ws.scratches[beam.cache_slot].logits[..TEXT_VOCAB_SIZE];
                     let lse = log_sum_exp(text_logits);
                     let top = top_k_candidates_from_logits(
                         text_logits,
@@ -481,6 +557,51 @@ pub(crate) fn beam_search_with_signals(
                                 kw_state,
                             });
                         }
+                    }
+                }
+            }
+        } else {
+            let beam = &beams[0];
+            let scratch = &mut ws.scratches[0];
+            check_stop(cancel, early_stop)?;
+            decoder_step(
+                model,
+                &active_layers,
+                cross,
+                &mut caches[beam.cache_slot],
+                beam.next_input,
+                pos,
+                LogitMode::TextOnly,
+                scratch,
+            );
+            let text_logits = &scratch.logits[..TEXT_VOCAB_SIZE];
+
+            if greedy_no_kw {
+                if let Some((token, _logit)) = argmax_f32(text_logits) {
+                    proposals.push(Proposal {
+                        beam_idx: 0,
+                        token,
+                        score: 0.0,
+                        kw_state: beam.kw_state,
+                    });
+                }
+            } else {
+                let lse = log_sum_exp(text_logits);
+                let top = top_k_candidates_from_logits(
+                    text_logits,
+                    lse,
+                    beam.score,
+                    active_keywords,
+                    beam.kw_state,
+                );
+                for (score, token, kw_state) in top {
+                    if score.is_finite() {
+                        proposals.push(Proposal {
+                            beam_idx: 0,
+                            token,
+                            score,
+                            kw_state,
+                        });
                     }
                 }
             }
