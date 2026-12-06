@@ -2,7 +2,7 @@
 
 Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server for Home Assistant using [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
 
-- **Tiny `FROM scratch` image**: ~20 MB multi-arch (`amd64`/`arm64`) with `whistle.cact` baked in.
+- **Tiny `FROM scratch` image**: ~20 MB multi-arch with `whistle.cact` baked in.
 - **Runtime SIMD**: AVX2+FMA, SSSE3/SSE4.1 (non-AVX CPUs like Celeron J4125), and ARM64 NEON/dotprod.
 - **Live streaming**: Flicker-free 2-pass word commitment, >30 s sliding window, and `--no-streaming` batch mode.
 - **Keyword biasing**: Optional Home Assistant WebSocket entity sync + custom keywords.
