@@ -2,6 +2,8 @@
 
 Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server for Home Assistant using [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
 
+> **Compared to `faster-whisper`**: **2–10× faster** on low-power CPUs, **~10× less memory**, **~40× smaller image**, and **5–40× less CPU per command**—with live-streaming and Home Assistant keyword biasing built in. ([Benchmarks](#benchmarks))
+
 - **Tiny image**: `FROM scratch` ~20 MB multi-arch with `whistle.cact` baked in.
 - **Runtime SIMD**: AVX2+FMA, SSSE3/SSE4.1 (non-AVX CPUs like Celeron J4125), and ARM64 NEON/dotprod.
 - **Live-streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, and `--no-streaming` batch mode.
@@ -45,9 +47,10 @@ services:
 
 ## Benchmarks
 
-Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Python `arpena/whistle-wyoming:0.3.0` vs Rust `emerconn/wyoming-whistle:v0.3.0`. All runs matched reference transcripts with **0 dropped words**.
-
-- **Image size**: **19.8 MB** vs 184.1 MB (**9.3× smaller**, weights baked in)
+> [!NOTE]
+> Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Python `arpena/whistle-wyoming:0.3.0` vs Rust `emerconn/wyoming-whistle:v0.3.0`.
+> - **Image size**: **19.8 MB** vs 184.1 MB (**9.3× smaller**, weights baked in)
+> - **Accuracy**: ✅ **0 dropped words** across all runs (`L=8`, `L=6`, `L=4`, burst, and live-stream)
 
 ### NAS — Intel Celeron J4125 (4-core x86-64, SSE4.1 / no AVX)
 
@@ -59,7 +62,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 | `silence.wav` (1s) | 6.94 ms | **3.09 ms** (2.2× faster) |
 | `jfk_short.wav` (3.75s, burst) | 2,148 ms (1.7× RT) | **714 ms** (5.3× RT, 3.0× faster) |
 | `jfk.wav` (11s, burst) | 7,137 ms (1.5× RT) | **2,421 ms** (4.5× RT, 2.9× faster) |
-| Live-stream tail (3.75s / 11s) | *not supported* | **713 ms / 2,450 ms** (`+2.30s` 1st chunk) |
+| Live-stream tail (3.75s / 11s) | ❌ *not supported* | **713 ms / 2,450 ms** (`+2.30s` 1st chunk) |
 
 ### Desktop — AMD Ryzen 9 5950X (16-core x86-64, AVX2+FMA)
 
@@ -71,7 +74,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 | `silence.wav` (1s) | 2.18 ms | **1.14 ms** (1.9× faster) |
 | `jfk_short.wav` (3.75s, burst) | **75 ms** (49.8× RT) | 170 ms (22.0× RT) |
 | `jfk.wav` (11s, burst) | 592 ms (18.6× RT) | **572 ms** (19.2× RT) |
-| Live-stream tail (3.75s / 11s) | *not supported* | **170 ms / 526 ms** (`+2.10–2.20s` 1st chunk) |
+| Live-stream tail (3.75s / 11s) | ❌ *not supported* | **170 ms / 526 ms** (`+2.10–2.20s` 1st chunk) |
 
 ### Decoder Layer Scaling (`WHISTLE_LAYERS`)
 
@@ -92,11 +95,11 @@ Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s
 
 | Wyoming STT Server | Latency | CPU Time / Command | Image Size | Memory | Live-Streaming | HA Keyword Biasing |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`wyoming-whistle` (`v0.3.0`)** | **0.56–0.71s** | **0.59–0.76 CPU-s** | **19.8 MB** | **29–46 MiB** | Yes | Yes |
-| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s | 6.43 CPU-s | 184 MB | 48–64 MiB | No | Yes |
-| `faster-whisper` (`small-int8`) | ~3–8s | ~10–25 CPU-s | ~800 MB–1.5 GB | ~500–800 MiB | No | No |
-| `faster-whisper` (`base-int8`) | ~1.5–3s | ~4–10 CPU-s | ~800 MB–1.5 GB | ~300–500 MiB | No | No |
-| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s | ~2–5 CPU-s | ~800 MB–1.5 GB | ~200–350 MiB | No | No |
-| `whisper.cpp` (`base` / `small`) | ~1.5–5s | ~4–18 CPU-s | ~100–250 MB | ~150–400 MiB | Usually no | No |
-| `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s | ~1–3 CPU-s | ~200–400 MB | ~150–400 MiB | Model-dependent | No |
-| `wyoming-vosk` | ~0.2–0.5s | ~0.3–0.8 CPU-s | ~150–300 MB | ~100–200 MiB | Yes | Limited |
+| **`wyoming-whistle` (`v0.3.0`)** | **0.56–0.71s** | **0.59–0.76 CPU-s** | **19.8 MB** | **29–46 MiB** | ✅ | ✅ |
+| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s | 6.43 CPU-s | 184 MB | 48–64 MiB | ❌ | ✅ |
+| `faster-whisper` (`small-int8`) | ~3–8s | ~10–25 CPU-s | ~800 MB–1.5 GB | ~500–800 MiB | ❌ | ❌ |
+| `faster-whisper` (`base-int8`) | ~1.5–3s | ~4–10 CPU-s | ~800 MB–1.5 GB | ~300–500 MiB | ❌ | ❌ |
+| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s | ~2–5 CPU-s | ~800 MB–1.5 GB | ~200–350 MiB | ❌ | ❌ |
+| `whisper.cpp` (`base` / `small`) | ~1.5–5s | ~4–18 CPU-s | ~100–250 MB | ~150–400 MiB | ⚠️ Usually no | ❌ |
+| `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s | ~1–3 CPU-s | ~200–400 MB | ~150–400 MiB | ⚠️ Model-dependent | ❌ |
+| `wyoming-vosk` | ~0.2–0.5s | ~0.3–0.8 CPU-s | ~150–300 MB | ~100–200 MiB | ✅ | ⚠️ Limited |
