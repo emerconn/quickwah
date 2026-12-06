@@ -210,37 +210,9 @@ jobs:
           sha256sum wyoming-whistle-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Generate release notes
-        shell: bash
-        run: |
-          set -euo pipefail
-          PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
-          if [[ -n "${PREV_TAG}" ]]; then
-            COMMITS="$(git log --no-merges --pretty='tformat:- %s (%h)' "${PREV_TAG}..HEAD")"
-          else
-            COMMITS="$(git log --no-merges --pretty='tformat:- %s (%h)' HEAD)"
-          fi
-
-          {
-            printf '## Changes\n\n'
-            if [[ -n "${COMMITS}" ]]; then
-              printf '%s\n' "${COMMITS}"
-            else
-              printf -- '- No direct commits since %s.\n' "${PREV_TAG:-initial commit}"
-            fi
-            if [[ -n "${PREV_TAG}" ]]; then
-              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
-                "${GITHUB_REPOSITORY}" "${PREV_TAG}" "${GITHUB_REF_NAME}"
-            fi
-          } > release-notes.md
-
-          cat release-notes.md
-
-      - name: Create GitHub Release
+      - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          generate_release_notes: false
-          body_path: release-notes.md
           files: |
             release-assets/wyoming-whistle-*.tar.gz
             release-assets/SHA256SUMS
