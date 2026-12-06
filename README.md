@@ -19,6 +19,19 @@ Compared to `faster-whisper` (OpenAI's Whisper), `quickwah` runs much faster usi
 - **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
 - **7 languages**: English, German, French, Spanish, Italian, Dutch, and Polish.
 
+## Benchmarks
+
+Typical CPU-only performance on low-power hardware (Intel Celeron J4125 / Raspberry Pi-class) for a ~3.75s voice command:
+
+| Server | Latency | CPU-s | Image | Memory | Stream | HA Bias |
+| --- | ---: | ---: | ---: | ---: | :---: | :---: |
+| **`quickwah`**<br>`v0.5.0` | **0.08–0.11s** | **0.24–0.33** | **19.9&nbsp;MB** | **32–53&nbsp;MiB** | ✅ | ✅ |
+| `arpena/whistle-wyoming`<br>`0.3.0` | 2.15s<br>(19× slower) | 6.43 | 184&nbsp;MB | 48–64&nbsp;MiB | ❌ | ✅ |
+| `faster-whisper`<br>`tiny-int8` | ~0.8–1.5s<br>(7–13× slower) | ~2–5 | ~0.8–1.5&nbsp;GB | ~200–350&nbsp;MiB | ❌ | ❌ |
+| `faster-whisper`<br>`small-int8` | ~3–8s<br>(27–71× slower) | ~10–25 | ~0.8–1.5&nbsp;GB | ~500–800&nbsp;MiB | ❌ | ❌ |
+
+See full benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
+
 ## Quick Start
 
 ```yaml
@@ -36,19 +49,6 @@ services:
       # QUICKWAH_LAYERS: "8"
       # QUICKWAH_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
 ```
-
-## Benchmarks
-
-Typical CPU-only performance on low-power hardware (Intel Celeron J4125 / Raspberry Pi-class) for a ~3.75s voice command:
-
-| Server | Latency | CPU-s | Image | Memory | Stream | HA Bias |
-| --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`quickwah`**<br>`v0.5.0` | **0.08–0.11s** | **0.24–0.33** | **19.9&nbsp;MB** | **32–53&nbsp;MiB** | ✅ | ✅ |
-| `arpena/whistle-wyoming`<br>`0.3.0` | 2.15s<br>(19× slower) | 6.43 | 184&nbsp;MB | 48–64&nbsp;MiB | ❌ | ✅ |
-| `faster-whisper`<br>`tiny-int8` | ~0.8–1.5s<br>(7–13× slower) | ~2–5 | ~0.8–1.5&nbsp;GB | ~200–350&nbsp;MiB | ❌ | ❌ |
-| `faster-whisper`<br>`small-int8` | ~3–8s<br>(27–71× slower) | ~10–25 | ~0.8–1.5&nbsp;GB | ~500–800&nbsp;MiB | ❌ | ❌ |
-
-See full benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
 
 ## Documentation
 
