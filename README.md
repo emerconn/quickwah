@@ -55,6 +55,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 | --- | ---: | ---: |
 | Startup (`docker run` → `describe`) | 1,572 ms | **515 ms** (3.1× faster) |
 | Memory (idle / post-request) | 48.0 / 64.1 MiB | **29.2 / 45.9 MiB** |
+| CPU time (3.75s / 11s) | 6.43 / 20.00 CPU-s | **0.76 / 2.53 CPU-s** (7.9–8.5× less) |
 | `silence.wav` (1s) | 6.94 ms | **3.09 ms** (2.2× faster) |
 | `jfk_short.wav` (3.75s, burst) | 2,148 ms (1.7× RT) | **714 ms** (5.3× RT, 3.0× faster) |
 | `jfk.wav` (11s, burst) | 7,137 ms (1.5× RT) | **2,421 ms** (4.5× RT, 2.9× faster) |
@@ -66,6 +67,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 | --- | ---: | ---: |
 | Startup (`docker run` → `describe`) | 601 ms | **196 ms** (3.1× faster) |
 | Memory (idle / post-request) | 51.1 / 67.6 MiB | **33.6 / 51.8 MiB** |
+| CPU time (3.75s / 11s) | 0.34 / 3.93 CPU-s | **0.35 / 1.12 CPU-s** (3.5× less on 11s) |
 | `silence.wav` (1s) | 2.18 ms | **1.14 ms** (1.9× faster) |
 | `jfk_short.wav` (3.75s, burst) | **75 ms** (49.8× RT) | 170 ms (22.0× RT) |
 | `jfk.wav` (11s, burst) | 592 ms (18.6× RT) | **572 ms** (19.2× RT) |
@@ -73,11 +75,13 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 
 ### Decoder Layer Scaling (`WHISTLE_LAYERS`)
 
-Rust `v0.3.0` latency across decoder layer depths (0 dropped words at all depths; Python does not support layer tuning):
+Rust `v0.3.0` latency and CPU time across decoder layer depths (0 dropped words at all depths; startup time and memory are unchanged across layers; Python does not support layer tuning):
 
-| Hardware & Clip | `L=8` | `L=6` | `L=4` |
+| Hardware & Metric | `L=8` | `L=6` | `L=4` |
 | --- | ---: | ---: | ---: |
 | NAS — `jfk_short.wav` (3.75s, burst / live-stream) | 714 / 713 ms | 618 / 615 ms | **557 / 554 ms** |
 | NAS — `jfk.wav` (11s, burst / live-stream) | 2,421 / 2,450 ms | 2,114 / 2,159 ms | **1,852 / 1,941 ms** |
+| NAS — CPU time (3.75s / 11s) | 0.76 / 2.53 CPU-s | 0.66 / 2.24 CPU-s | **0.59 / 2.00 CPU-s** |
 | Desktop — `jfk_short.wav` (3.75s, burst / live-stream) | 170 / 170 ms | 182 / 141 ms | **166 / 127 ms** |
 | Desktop — `jfk.wav` (11s, burst / live-stream) | 572 / 526 ms | 522 / 473 ms | **458 / 472 ms** |
+| Desktop — CPU time (3.75s / 11s) | 0.35 / 1.12 CPU-s | 0.30 / 1.07 CPU-s | **0.28 / 0.97 CPU-s** |
