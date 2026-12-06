@@ -33,7 +33,7 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Test | `cargo test --workspace` |
 | Dependency / license audit | `cargo deny check` |
-| Secret scan | `gitleaks git --redact .` |
+| Secret scan | `gitleaks git --redact -c .github/gitleaks.toml .` |
 | Static musl build (`amd64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin wyoming-whistle --target x86_64-unknown-linux-musl` |
 | Static musl build (`arm64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin wyoming-whistle --target aarch64-unknown-linux-musl` |
 | Release | Push an annotated/lightweight `vX.Y.Z` tag (`.github/workflows/release.yaml` builds musl tarballs + `SHA256SUMS`, pushes multi-arch GHCR images after smoke-testing, and publishes the GitHub Release) |
