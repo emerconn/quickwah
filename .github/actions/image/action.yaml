@@ -35,14 +35,14 @@ runs:
         platforms: ${{ inputs.platform }}
         build-args: ${{ inputs.prebuilt-bin != '' && format('PREBUILT_BIN={0}', inputs.prebuilt-bin) || '' }}
         load: true
-        tags: wyoming-whistle:smoke-${{ inputs.arch }}
+        tags: quickwah:smoke-${{ inputs.arch }}
         cache-from: type=gha,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
         cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
 
     - name: Smoke test container (Wyoming describe -> info)
       shell: bash
       env:
-        IMAGE_TAG: wyoming-whistle:smoke-${{ inputs.arch }}
+        IMAGE_TAG: quickwah:smoke-${{ inputs.arch }}
       run: |
         set -euo pipefail
         cleanup() {
