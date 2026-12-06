@@ -884,6 +884,22 @@ pub fn rms_norm_unscaled(x: &[f32], out: &mut [f32]) {
     rms_norm_unscaled_scalar(x, out);
 }
 
+/// Fast polynomial `exp(x)` constants (Cody-Waite range reduction + Cephes minimax).
+const EXP_LO: f32 = -88.0;
+const EXP_HI: f32 = 88.376_25;
+const EXP_LOG2E: f32 = std::f32::consts::LOG2_E;
+/// Exact high 9-bit part of `ln(2)` (`355 / 512`), so `k * EXP_LN2_HI` is exact for `|k| <= 128`.
+const EXP_LN2_HI: f32 = 355.0 / 512.0;
+/// Low residual of `ln(2)` (`ln(2) - 355 / 512`).
+const EXP_LN2_LO: f32 = -2.121_944_4e-4;
+/// Cephes minimax polynomial coefficients for `exp(r) - 1 - r` on `|r| <= ln(2) / 2`.
+const EXP_C2: f32 = 0.500_000_06;
+const EXP_C3: f32 = 0.166_666_66;
+const EXP_C4: f32 = 4.166_579_6e-2;
+const EXP_C5: f32 = 8.333_452e-3;
+const EXP_C6: f32 = 1.398_2e-3;
+const EXP_C7: f32 = 1.987_569_2e-4;
+
 /// Logistic sigmoid `1 / (1 + exp(-x))`.
 #[inline]
 #[must_use]
@@ -898,9 +914,146 @@ pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-/// Numerically stable in-place softmax.
+/// Scalar reference in-place `exp(x)`.
 #[inline]
-pub fn softmax_inplace(x: &mut [f32]) {
+fn exp_slice_inplace_scalar(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        *v = v.exp();
+    }
+}
+
+/// In-place elementwise `exp(x)` using runtime-dispatched SIMD polynomial approximation.
+#[inline]
+pub(crate) fn exp_slice_inplace(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check confirmed AVX2 and FMA support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::exp_slice_inplace_avx2_fma(x);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::exp_slice_inplace_sse41(x);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::exp_slice_inplace_neon(x);
+            }
+            return;
+        }
+    }
+    exp_slice_inplace_scalar(x);
+}
+
+/// Scalar reference in-place `SiLU` activation.
+#[inline]
+fn silu_slice_scalar(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        *v = silu(*v);
+    }
+}
+
+/// In-place `SiLU` activation `x[i] = x[i] / (1 + exp(-x[i]))`.
+#[inline]
+pub fn silu_slice(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check confirmed AVX2 and FMA support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::silu_slice_avx2_fma(x);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::silu_slice_sse41(x);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::silu_slice_neon(x);
+            }
+            return;
+        }
+    }
+    silu_slice_scalar(x);
+}
+
+/// Scalar reference gated multiply `dst[i] *= sigmoid(gate[i])`.
+#[inline]
+fn mul_sigmoid_slice_scalar(dst: &mut [f32], gate: &[f32]) {
+    debug_assert_eq!(dst.len(), gate.len());
+    for (d, &g) in dst.iter_mut().zip(gate.iter()) {
+        *d *= sigmoid(g);
+    }
+}
+
+/// In-place gated multiply `dst[i] *= sigmoid(gate[i])`.
+#[inline]
+pub fn mul_sigmoid_slice(dst: &mut [f32], gate: &[f32]) {
+    debug_assert_eq!(dst.len(), gate.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check confirmed AVX2 and FMA support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::mul_sigmoid_slice_avx2_fma(dst, gate);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::mul_sigmoid_slice_sse41(dst, gate);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::mul_sigmoid_slice_neon(dst, gate);
+            }
+            return;
+        }
+    }
+    mul_sigmoid_slice_scalar(dst, gate);
+}
+
+/// Scalar reference numerically stable in-place softmax.
+#[inline]
+fn softmax_inplace_scalar(x: &mut [f32]) {
     if x.is_empty() {
         return;
     }
@@ -922,9 +1075,49 @@ pub fn softmax_inplace(x: &mut [f32]) {
     }
 }
 
-/// Numerically stable in-place log-softmax.
+/// Numerically stable in-place softmax.
 #[inline]
-pub fn log_softmax_inplace(x: &mut [f32]) {
+pub fn softmax_inplace(x: &mut [f32]) {
+    if x.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check confirmed AVX2 and FMA support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::softmax_inplace_avx2_fma(x);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::softmax_inplace_sse41(x);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::softmax_inplace_neon(x);
+            }
+            return;
+        }
+    }
+    softmax_inplace_scalar(x);
+}
+
+/// Scalar reference numerically stable in-place log-softmax.
+#[inline]
+fn log_softmax_inplace_scalar(x: &mut [f32]) {
     if x.is_empty() {
         return;
     }
@@ -942,6 +1135,46 @@ pub fn log_softmax_inplace(x: &mut [f32]) {
     for v in x.iter_mut() {
         *v -= lse;
     }
+}
+
+/// Numerically stable in-place log-softmax.
+#[inline]
+pub fn log_softmax_inplace(x: &mut [f32]) {
+    if x.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check confirmed AVX2 and FMA support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::log_softmax_inplace_avx2_fma(x);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::log_softmax_inplace_sse41(x);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::log_softmax_inplace_neon(x);
+            }
+            return;
+        }
+    }
+    log_softmax_inplace_scalar(x);
 }
 
 /// Precomputes `RoPE` inverse frequencies `1.0 / rope_theta^(2*i / dim)` for `i in 0..dim/2`.
@@ -1153,6 +1386,106 @@ pub struct MhcStep {
     pub h_res: [[f32; 4]; 4],
 }
 
+/// 20-round log-domain Sinkhorn-Knopp projection onto doubly-stochastic 4x4 matrices.
+///
+/// Used as an automatic fallback when `max(K) - min(K) > 60.0` (or non-finite) to avoid
+/// `f32` underflow in the multiplicative path.
+fn sinkhorn_4x4_log_domain(mut k: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    for _ in 0..20 {
+        // Row logsumexp
+        for row in &mut k {
+            let m = row[0].max(row[1]).max(row[2]).max(row[3]);
+            let lse = m
+                + ((row[0] - m).exp()
+                    + (row[1] - m).exp()
+                    + (row[2] - m).exp()
+                    + (row[3] - m).exp())
+                .ln();
+            for v in row.iter_mut() {
+                *v -= lse;
+            }
+        }
+        // Column logsumexp
+        for j in 0..4 {
+            let m = k[0][j].max(k[1][j]).max(k[2][j]).max(k[3][j]);
+            let lse = m
+                + ((k[0][j] - m).exp()
+                    + (k[1][j] - m).exp()
+                    + (k[2][j] - m).exp()
+                    + (k[3][j] - m).exp())
+                .ln();
+            for row in &mut k {
+                row[j] -= lse;
+            }
+        }
+    }
+    let mut h_res = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            h_res[i][j] = k[i][j].exp();
+        }
+    }
+    h_res
+}
+
+/// 20-round Sinkhorn-Knopp projection onto doubly-stochastic 4x4 matrices.
+///
+/// Computes `P = exp(K - max(K))` followed by 20 multiplicative row/column normalizations
+/// (16 `expf` instead of 336 `expf` + 160 `lnf`). Automatically falls back to log-domain
+/// Sinkhorn whenever `max(K) - min(K) > 60.0` (or non-finite) to prevent `f32` underflow.
+fn sinkhorn_4x4(k: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut mx = f32::NEG_INFINITY;
+    let mut mn = f32::INFINITY;
+    for row in &k {
+        for &v in row {
+            if v > mx {
+                mx = v;
+            }
+            if v < mn {
+                mn = v;
+            }
+        }
+    }
+    let span = mx - mn;
+    if !span.is_finite() || span > 60.0 {
+        return sinkhorn_4x4_log_domain(k);
+    }
+
+    let mut flat = [0.0f32; 16];
+    for (i, row) in k.iter().enumerate() {
+        for (j, &v) in row.iter().enumerate() {
+            flat[i * 4 + j] = v - mx;
+        }
+    }
+    exp_slice_inplace(&mut flat);
+
+    let mut p = [
+        [flat[0], flat[1], flat[2], flat[3]],
+        [flat[4], flat[5], flat[6], flat[7]],
+        [flat[8], flat[9], flat[10], flat[11]],
+        [flat[12], flat[13], flat[14], flat[15]],
+    ];
+
+    for _ in 0..20 {
+        for row in &mut p {
+            let inv = 1.0 / (row[0] + row[1] + row[2] + row[3]);
+            row[0] *= inv;
+            row[1] *= inv;
+            row[2] *= inv;
+            row[3] *= inv;
+        }
+        for j in 0..4 {
+            let inv = 1.0 / (p[0][j] + p[1][j] + p[2][j] + p[3][j]);
+            p[0][j] *= inv;
+            p[1][j] *= inv;
+            p[2][j] *= inv;
+            p[3][j] *= inv;
+        }
+    }
+
+    p
+}
+
 /// Computes `mhc.begin(layer, stream)` and writes the mixed block input into `u_out` (`[d_model]`).
 #[allow(clippy::too_many_arguments)]
 pub fn mhc_begin(
@@ -1207,7 +1540,7 @@ pub fn mhc_begin(
         axpy_f32(u_out, lane_slice, w);
     }
 
-    // 20 rounds of log-domain Sinkhorn-Knopp for doubly-stochastic H_res.
+    // 20 rounds of Sinkhorn-Knopp for doubly-stochastic H_res.
     let mut k = [[0.0f32; LANES]; LANES];
     let b_res_base = layer * LANES * LANES;
     for (i, row) in k.iter_mut().enumerate() {
@@ -1216,40 +1549,7 @@ pub fn mhc_begin(
             *cell = a_res * res[idx] + mhc.b_res[b_res_base + idx];
         }
     }
-    for _ in 0..20 {
-        // Row logsumexp
-        for row in &mut k {
-            let m = row[0].max(row[1]).max(row[2]).max(row[3]);
-            let lse = m
-                + ((row[0] - m).exp()
-                    + (row[1] - m).exp()
-                    + (row[2] - m).exp()
-                    + (row[3] - m).exp())
-                .ln();
-            for v in row.iter_mut() {
-                *v -= lse;
-            }
-        }
-        // Column logsumexp
-        for j in 0..LANES {
-            let m = k[0][j].max(k[1][j]).max(k[2][j]).max(k[3][j]);
-            let lse = m
-                + ((k[0][j] - m).exp()
-                    + (k[1][j] - m).exp()
-                    + (k[2][j] - m).exp()
-                    + (k[3][j] - m).exp())
-                .ln();
-            for row in &mut k {
-                row[j] -= lse;
-            }
-        }
-    }
-    let mut h_res = [[0.0f32; LANES]; LANES];
-    for i in 0..LANES {
-        for j in 0..LANES {
-            h_res[i][j] = k[i][j].exp();
-        }
-    }
+    let h_res = sinkhorn_4x4(k);
 
     MhcStep {
         h_pre,
@@ -1489,8 +1789,9 @@ pub fn hada_mlp(
     //    z[i] = silu(d2[i] * c[i] * y[p1[i]] + b2[i])
     hada_cond_u(&sm, &w.cond_u, &mut scratch.tmp);
     for i in 0..512 {
-        scratch.z[i] = silu(w.d2[i] * scratch.tmp[i] * scratch.y[p1[i]] + w.b2[i]);
+        scratch.z[i] = w.d2[i] * scratch.tmp[i] * scratch.y[p1[i]] + w.b2[i];
     }
+    silu_slice(&mut scratch.z);
 
     // 4. y = kron(z, w2a, w2b)
     kron_16x32(&scratch.z, &w.w2a, &w.w2b, &mut scratch.tmp, &mut scratch.y);
@@ -1568,40 +1869,43 @@ pub fn conv1d_causal_taps(
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 mod simd_x86 {
     use std::arch::x86_64::{
-        __m128, __m128d, __m128i, __m256i, _mm_abs_epi8, _mm_add_epi32, _mm_add_pd, _mm_add_ps,
-        _mm_add_sd, _mm_add_ss, _mm_and_ps, _mm_and_si128, _mm_castsi128_ps, _mm_cvtepi8_epi16,
-        _mm_cvtepi32_pd, _mm_cvtps_pd, _mm_cvtsd_f64, _mm_cvtsi128_si32, _mm_cvtss_f32,
-        _mm_cvttps_epi32, _mm_floor_ps, _mm_loadu_ps, _mm_loadu_si128, _mm_madd_epi16,
-        _mm_maddubs_epi16, _mm_max_ps, _mm_min_ps, _mm_movehdup_ps, _mm_movehl_ps, _mm_moveldup_ps,
-        _mm_movelh_ps, _mm_mul_pd, _mm_mul_ps, _mm_or_ps, _mm_packs_epi16, _mm_packs_epi32,
+        __m128, __m128d, __m128i, __m256, __m256i, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+        _mm_abs_epi8, _mm_add_epi32, _mm_add_pd, _mm_add_ps, _mm_add_sd, _mm_add_ss, _mm_and_ps,
+        _mm_and_si128, _mm_castsi128_ps, _mm_cvtepi8_epi16, _mm_cvtepi32_pd, _mm_cvtps_epi32,
+        _mm_cvtps_pd, _mm_cvtsd_f64, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_cvttps_epi32,
+        _mm_div_ps, _mm_floor_ps, _mm_loadu_ps, _mm_loadu_si128, _mm_madd_epi16, _mm_maddubs_epi16,
+        _mm_max_ps, _mm_min_ps, _mm_movehdup_ps, _mm_movehl_ps, _mm_moveldup_ps, _mm_movelh_ps,
+        _mm_mul_pd, _mm_mul_ps, _mm_or_ps, _mm_packs_epi16, _mm_packs_epi32, _mm_round_ps,
         _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_pd, _mm_set1_ps, _mm_setr_epi8,
         _mm_setr_pd, _mm_setr_ps, _mm_setzero_pd, _mm_setzero_ps, _mm_setzero_si128,
-        _mm_shuffle_epi8, _mm_shuffle_ps, _mm_sign_epi8, _mm_srli_epi16, _mm_srli_si128,
-        _mm_storeu_pd, _mm_storeu_ps, _mm_storeu_si128, _mm_sub_ps, _mm_unpackhi_epi8,
-        _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpackhi_pd,
-        _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_ps,
-        _mm256_abs_epi8, _mm256_add_epi32, _mm256_add_pd, _mm256_add_ps, _mm256_and_ps,
-        _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castpd256_pd128,
-        _mm256_castps128_ps256, _mm256_castps256_ps128, _mm256_castsi128_si256,
-        _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_cvtepi32_pd,
-        _mm256_cvtps_pd, _mm256_cvttps_epi32, _mm256_extractf128_pd, _mm256_extractf128_ps,
-        _mm256_extracti128_si256, _mm256_floor_ps, _mm256_fmadd_pd, _mm256_fmadd_ps,
-        _mm256_insertf128_ps, _mm256_inserti128_si256, _mm256_loadu_ps, _mm256_loadu_si256,
-        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_ps, _mm256_min_ps, _mm256_movehdup_ps,
-        _mm256_moveldup_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_or_ps, _mm256_packs_epi16,
-        _mm256_packs_epi32, _mm256_permute_ps, _mm256_permute4x64_epi64,
-        _mm256_permutevar8x32_epi32, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
-        _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_pd,
-        _mm256_setr_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_setzero_si256,
-        _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_srli_epi16, _mm256_storeu_pd,
-        _mm256_storeu_ps, _mm256_storeu_si256, _mm256_sub_ps, _mm256_unpackhi_epi8,
-        _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi8,
-        _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_ps,
+        _mm_shuffle_epi8, _mm_shuffle_ps, _mm_sign_epi8, _mm_slli_epi32, _mm_srli_epi16,
+        _mm_srli_si128, _mm_storeu_pd, _mm_storeu_ps, _mm_storeu_si128, _mm_sub_ps,
+        _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
+        _mm_unpackhi_pd, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
+        _mm_unpacklo_epi64, _mm_xor_ps, _mm256_abs_epi8, _mm256_add_epi32, _mm256_add_pd,
+        _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_broadcastsi128_si256,
+        _mm256_castpd256_pd128, _mm256_castps128_ps256, _mm256_castps256_ps128,
+        _mm256_castsi128_si256, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
+        _mm256_cvtepi32_pd, _mm256_cvtps_epi32, _mm256_cvtps_pd, _mm256_cvttps_epi32,
+        _mm256_div_ps, _mm256_extractf128_pd, _mm256_extractf128_ps, _mm256_extracti128_si256,
+        _mm256_floor_ps, _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_insertf128_ps,
+        _mm256_inserti128_si256, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_maddubs_epi16, _mm256_max_ps, _mm256_min_ps, _mm256_movehdup_ps, _mm256_moveldup_ps,
+        _mm256_mul_pd, _mm256_mul_ps, _mm256_or_ps, _mm256_packs_epi16, _mm256_packs_epi32,
+        _mm256_permute_ps, _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32, _mm256_round_ps,
+        _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_pd, _mm256_set1_ps,
+        _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_pd, _mm256_setr_ps, _mm256_setzero_pd,
+        _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8,
+        _mm256_slli_epi32, _mm256_srli_epi16, _mm256_storeu_pd, _mm256_storeu_ps,
+        _mm256_storeu_si256, _mm256_sub_ps, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16,
+        _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+        _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_ps,
     };
 
     use super::{
-        QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar, fwht_scalar,
-        round_away_from_zero,
+        EXP_C2, EXP_C3, EXP_C4, EXP_C5, EXP_C6, EXP_C7, EXP_HI, EXP_LN2_HI, EXP_LN2_LO, EXP_LO,
+        EXP_LOG2E, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar, fwht_scalar,
+        round_away_from_zero, sigmoid, silu,
     };
     use crate::cact::QMat;
 
@@ -4702,6 +5006,444 @@ mod simd_x86 {
             }
         }
     }
+
+    /// 8-wide Cephes/Estrin polynomial `exp(x)` on AVX2+FMA (1-2 ULP accuracy).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn exp_ps_avx2_fma(x: __m256) -> __m256 {
+        let xc = _mm256_min_ps(
+            _mm256_max_ps(x, _mm256_set1_ps(EXP_LO)),
+            _mm256_set1_ps(EXP_HI),
+        );
+        let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+            _mm256_mul_ps(xc, _mm256_set1_ps(EXP_LOG2E)),
+        );
+        let r = _mm256_fmadd_ps(k, _mm256_set1_ps(-EXP_LN2_HI), xc);
+        let r = _mm256_fmadd_ps(k, _mm256_set1_ps(-EXP_LN2_LO), r);
+
+        let r2 = _mm256_mul_ps(r, r);
+        let r4 = _mm256_mul_ps(r2, r2);
+        let p0 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C3), r, _mm256_set1_ps(EXP_C2));
+        let p1 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C5), r, _mm256_set1_ps(EXP_C4));
+        let p2 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C7), r, _mm256_set1_ps(EXP_C6));
+        let q0 = _mm256_fmadd_ps(p1, r2, p0);
+        let q1 = _mm256_fmadd_ps(p2, r4, q0);
+        let poly = _mm256_fmadd_ps(q1, r2, _mm256_add_ps(r, _mm256_set1_ps(1.0)));
+
+        let ki = _mm256_cvtps_epi32(k);
+        let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+            ki,
+            _mm256_set1_epi32(127),
+        )));
+        _mm256_mul_ps(poly, pow2k)
+    }
+
+    /// 4-wide Cephes/Estrin polynomial `exp(x)` on SSE4.1 (1-2 ULP accuracy).
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn exp_ps_sse41(x: __m128) -> __m128 {
+        let xc = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(EXP_LO)), _mm_set1_ps(EXP_HI));
+        let k = _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm_mul_ps(
+            xc,
+            _mm_set1_ps(EXP_LOG2E),
+        ));
+        let r = _mm_sub_ps(xc, _mm_mul_ps(k, _mm_set1_ps(EXP_LN2_HI)));
+        let r = _mm_sub_ps(r, _mm_mul_ps(k, _mm_set1_ps(EXP_LN2_LO)));
+
+        let r2 = _mm_mul_ps(r, r);
+        let r4 = _mm_mul_ps(r2, r2);
+        let p0 = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(EXP_C3), r), _mm_set1_ps(EXP_C2));
+        let p1 = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(EXP_C5), r), _mm_set1_ps(EXP_C4));
+        let p2 = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(EXP_C7), r), _mm_set1_ps(EXP_C6));
+        let q0 = _mm_add_ps(_mm_mul_ps(p1, r2), p0);
+        let q1 = _mm_add_ps(_mm_mul_ps(p2, r4), q0);
+        let poly = _mm_add_ps(_mm_mul_ps(q1, r2), _mm_add_ps(r, _mm_set1_ps(1.0)));
+
+        let ki = _mm_cvtps_epi32(k);
+        let pow2k = _mm_castsi128_ps(_mm_slli_epi32::<23>(_mm_add_epi32(ki, _mm_set1_epi32(127))));
+        _mm_mul_ps(poly, pow2k)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn exp_slice_inplace_avx2_fma(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: AVX2+FMA enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                _mm256_storeu_ps(ptr.add(i), exp_ps_avx2_fma(v));
+                i += 8;
+            }
+            while i < len {
+                let p = ptr.add(i);
+                *p = (*p).exp();
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn exp_slice_inplace_sse41(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: SSE4.1 enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v = _mm_loadu_ps(ptr.add(i));
+                _mm_storeu_ps(ptr.add(i), exp_ps_sse41(v));
+                i += 4;
+            }
+            while i < len {
+                let p = ptr.add(i);
+                *p = (*p).exp();
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn silu_slice_avx2_fma(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: AVX2+FMA enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let neg_zero = _mm256_set1_ps(-0.0);
+            let ones = _mm256_set1_ps(1.0);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let xv = _mm256_loadu_ps(ptr.add(i));
+                let ex = exp_ps_avx2_fma(_mm256_xor_ps(xv, neg_zero));
+                let res = _mm256_div_ps(xv, _mm256_add_ps(ones, ex));
+                _mm256_storeu_ps(ptr.add(i), res);
+                i += 8;
+            }
+            while i < len {
+                let p = ptr.add(i);
+                *p = silu(*p);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn silu_slice_sse41(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: SSE4.1 enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let neg_zero = _mm_set1_ps(-0.0);
+            let ones = _mm_set1_ps(1.0);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let xv = _mm_loadu_ps(ptr.add(i));
+                let ex = exp_ps_sse41(_mm_xor_ps(xv, neg_zero));
+                let res = _mm_div_ps(xv, _mm_add_ps(ones, ex));
+                _mm_storeu_ps(ptr.add(i), res);
+                i += 4;
+            }
+            while i < len {
+                let p = ptr.add(i);
+                *p = silu(*p);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn mul_sigmoid_slice_avx2_fma(dst: &mut [f32], gate: &[f32]) {
+        let len = dst.len();
+        assert_eq!(len, gate.len());
+        let d_ptr = dst.as_mut_ptr();
+        let g_ptr = gate.as_ptr();
+        // SAFETY: AVX2+FMA enabled; `dst` and `gate` have equal length `len`.
+        unsafe {
+            let neg_zero = _mm256_set1_ps(-0.0);
+            let ones = _mm256_set1_ps(1.0);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let dv = _mm256_loadu_ps(d_ptr.add(i));
+                let gv = _mm256_loadu_ps(g_ptr.add(i));
+                let ex = exp_ps_avx2_fma(_mm256_xor_ps(gv, neg_zero));
+                let res = _mm256_div_ps(dv, _mm256_add_ps(ones, ex));
+                _mm256_storeu_ps(d_ptr.add(i), res);
+                i += 8;
+            }
+            while i < len {
+                *d_ptr.add(i) *= sigmoid(*g_ptr.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn mul_sigmoid_slice_sse41(dst: &mut [f32], gate: &[f32]) {
+        let len = dst.len();
+        assert_eq!(len, gate.len());
+        let d_ptr = dst.as_mut_ptr();
+        let g_ptr = gate.as_ptr();
+        // SAFETY: SSE4.1 enabled; `dst` and `gate` have equal length `len`.
+        unsafe {
+            let neg_zero = _mm_set1_ps(-0.0);
+            let ones = _mm_set1_ps(1.0);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let dv = _mm_loadu_ps(d_ptr.add(i));
+                let gv = _mm_loadu_ps(g_ptr.add(i));
+                let ex = exp_ps_sse41(_mm_xor_ps(gv, neg_zero));
+                let res = _mm_div_ps(dv, _mm_add_ps(ones, ex));
+                _mm_storeu_ps(d_ptr.add(i), res);
+                i += 4;
+            }
+            while i < len {
+                *d_ptr.add(i) *= sigmoid(*g_ptr.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hmax_ps_avx2(v: __m256) -> f32 {
+        let hi128 = _mm256_extractf128_ps::<1>(v);
+        let lo128 = _mm256_castps256_ps128(v);
+        let m128 = _mm_max_ps(lo128, hi128);
+        let shuf = _mm_shuffle_ps::<0x4E>(m128, m128);
+        let m2 = _mm_max_ps(m128, shuf);
+        let shuf2 = _mm_shuffle_ps::<0xB1>(m2, m2);
+        _mm_cvtss_f32(_mm_max_ps(m2, shuf2))
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn hmax_ps_sse(v: __m128) -> f32 {
+        let shuf = _mm_shuffle_ps::<0x4E>(v, v);
+        let m2 = _mm_max_ps(v, shuf);
+        let shuf2 = _mm_shuffle_ps::<0xB1>(m2, m2);
+        _mm_cvtss_f32(_mm_max_ps(m2, shuf2))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn softmax_inplace_avx2_fma(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: AVX2+FMA enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(ptr.add(i)));
+                i += 8;
+            }
+            let mut mx = hmax_ps_avx2(vmax);
+            while i < len {
+                let v = *ptr.add(i);
+                if v > mx {
+                    mx = v;
+                }
+                i += 1;
+            }
+
+            let max_vec = _mm256_set1_ps(mx);
+            let mut vsum = _mm256_setzero_pd();
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let ex = exp_ps_avx2_fma(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), max_vec));
+                _mm256_storeu_ps(ptr.add(i), ex);
+                let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(ex));
+                let hi = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(ex));
+                vsum = _mm256_add_pd(vsum, _mm256_add_pd(lo, hi));
+                i += 8;
+            }
+            let hi_d = _mm256_extractf128_pd::<1>(vsum);
+            let lo_d = _mm256_castpd256_pd128(vsum);
+            let sum2 = _mm_add_pd(lo_d, hi_d);
+            let mut sum = _mm_cvtsd_f64(_mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2)));
+            while i < len {
+                let e = (*ptr.add(i) - mx).exp();
+                *ptr.add(i) = e;
+                sum += f64::from(e);
+                i += 1;
+            }
+
+            let inv = (1.0 / sum) as f32;
+            let vinv = _mm256_set1_ps(inv);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                _mm256_storeu_ps(ptr.add(i), _mm256_mul_ps(v, vinv));
+                i += 8;
+            }
+            while i < len {
+                *ptr.add(i) *= inv;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn softmax_inplace_sse41(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: SSE4.1 enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut vmax = _mm_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                vmax = _mm_max_ps(vmax, _mm_loadu_ps(ptr.add(i)));
+                i += 4;
+            }
+            let mut mx = hmax_ps_sse(vmax);
+            while i < len {
+                let v = *ptr.add(i);
+                if v > mx {
+                    mx = v;
+                }
+                i += 1;
+            }
+
+            let max_vec = _mm_set1_ps(mx);
+            let mut vsum = _mm_setzero_pd();
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let ex = exp_ps_sse41(_mm_sub_ps(_mm_loadu_ps(ptr.add(i)), max_vec));
+                _mm_storeu_ps(ptr.add(i), ex);
+                let lo = _mm_cvtps_pd(ex);
+                let hi = _mm_cvtps_pd(_mm_movehl_ps(ex, ex));
+                vsum = _mm_add_pd(vsum, _mm_add_pd(lo, hi));
+                i += 4;
+            }
+            let mut sum = _mm_cvtsd_f64(_mm_add_sd(vsum, _mm_unpackhi_pd(vsum, vsum)));
+            while i < len {
+                let e = (*ptr.add(i) - mx).exp();
+                *ptr.add(i) = e;
+                sum += f64::from(e);
+                i += 1;
+            }
+
+            let inv = (1.0 / sum) as f32;
+            let vinv = _mm_set1_ps(inv);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v = _mm_loadu_ps(ptr.add(i));
+                _mm_storeu_ps(ptr.add(i), _mm_mul_ps(v, vinv));
+                i += 4;
+            }
+            while i < len {
+                *ptr.add(i) *= inv;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn log_softmax_inplace_avx2_fma(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: AVX2+FMA enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(ptr.add(i)));
+                i += 8;
+            }
+            let mut mx = hmax_ps_avx2(vmax);
+            while i < len {
+                let v = *ptr.add(i);
+                if v > mx {
+                    mx = v;
+                }
+                i += 1;
+            }
+
+            let max_vec = _mm256_set1_ps(mx);
+            let mut vsum = _mm256_setzero_pd();
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let ex = exp_ps_avx2_fma(_mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), max_vec));
+                let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(ex));
+                let hi = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(ex));
+                vsum = _mm256_add_pd(vsum, _mm256_add_pd(lo, hi));
+                i += 8;
+            }
+            let hi_d = _mm256_extractf128_pd::<1>(vsum);
+            let lo_d = _mm256_castpd256_pd128(vsum);
+            let sum2 = _mm_add_pd(lo_d, hi_d);
+            let mut sum = _mm_cvtsd_f64(_mm_add_sd(sum2, _mm_unpackhi_pd(sum2, sum2)));
+            while i < len {
+                sum += f64::from((*ptr.add(i) - mx).exp());
+                i += 1;
+            }
+
+            let lse = mx + (sum.ln() as f32);
+            let vlse = _mm256_set1_ps(lse);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                _mm256_storeu_ps(ptr.add(i), _mm256_sub_ps(v, vlse));
+                i += 8;
+            }
+            while i < len {
+                *ptr.add(i) -= lse;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn log_softmax_inplace_sse41(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: SSE4.1 enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut vmax = _mm_set1_ps(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                vmax = _mm_max_ps(vmax, _mm_loadu_ps(ptr.add(i)));
+                i += 4;
+            }
+            let mut mx = hmax_ps_sse(vmax);
+            while i < len {
+                let v = *ptr.add(i);
+                if v > mx {
+                    mx = v;
+                }
+                i += 1;
+            }
+
+            let max_vec = _mm_set1_ps(mx);
+            let mut vsum = _mm_setzero_pd();
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let ex = exp_ps_sse41(_mm_sub_ps(_mm_loadu_ps(ptr.add(i)), max_vec));
+                let lo = _mm_cvtps_pd(ex);
+                let hi = _mm_cvtps_pd(_mm_movehl_ps(ex, ex));
+                vsum = _mm_add_pd(vsum, _mm_add_pd(lo, hi));
+                i += 4;
+            }
+            let mut sum = _mm_cvtsd_f64(_mm_add_sd(vsum, _mm_unpackhi_pd(vsum, vsum)));
+            while i < len {
+                sum += f64::from((*ptr.add(i) - mx).exp());
+                i += 1;
+            }
+
+            let lse = mx + (sum.ln() as f32);
+            let vlse = _mm_set1_ps(lse);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v = _mm_loadu_ps(ptr.add(i));
+                _mm_storeu_ps(ptr.add(i), _mm_sub_ps(v, vlse));
+                i += 4;
+            }
+            while i < len {
+                *ptr.add(i) -= lse;
+                i += 1;
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -4709,21 +5451,23 @@ mod simd_x86 {
 mod simd_aarch64 {
     use std::arch::aarch64::{
         float32x4_t, float64x2_t, int8x16_t, int32x4_t, uint8x16_t, vabsq_f32, vadd_f32, vaddq_f32,
-        vaddq_f64, vaddvq_f32, vaddvq_f64, vaddvq_s32, vandq_u8, vandq_u32, vcombine_f32,
-        vcvt_f64_f32, vcvt_high_f64_f32, vcvtq_f64_s64, vcvtq_s32_f32, vdotq_s32, vdupq_n_f32,
-        vdupq_n_f64, vdupq_n_s32, vdupq_n_u8, vdupq_n_u32, vfmaq_f32, vfmaq_f64, vget_high_f32,
-        vget_low_f32, vget_low_s8, vget_low_s32, vld1q_f32, vld1q_s8, vld1q_u8, vld2q_s8, vld4q_s8,
-        vmaxq_f32, vmaxvq_f32, vminq_f32, vmovl_high_s32, vmovl_s32, vmull_high_s8, vmull_s8,
-        vmulq_f32, vmulq_f64, vorrq_u32, vpadalq_s16, vpaddq_s32, vqmovn_high_s16, vqmovn_high_s32,
-        vqmovn_s16, vqmovn_s32, vqtbl1q_s8, vreinterpretq_f32_u32, vreinterpretq_s8_s16,
-        vreinterpretq_s16_s8, vreinterpretq_u32_f32, vrndmq_f32, vshrq_n_u8, vst1q_f32, vst1q_f64,
-        vst1q_s8, vsub_f32, vsubq_f32, vtrn1q_f32, vtrn2q_f32, vzip1q_s8, vzip1q_s16, vzip2q_s8,
-        vzip2q_s16,
+        vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vaddvq_s32, vandq_u8, vandq_u32,
+        vcombine_f32, vcvt_f64_f32, vcvt_high_f64_f32, vcvtq_f64_s64, vcvtq_s32_f32, vdivq_f32,
+        vdotq_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vdupq_n_u8, vdupq_n_u32, vfmaq_f32,
+        vfmaq_f64, vget_high_f32, vget_low_f32, vget_low_s8, vget_low_s32, vld1q_f32, vld1q_s8,
+        vld1q_u8, vld2q_s8, vld4q_s8, vmaxq_f32, vmaxvq_f32, vminq_f32, vmovl_high_s32, vmovl_s32,
+        vmull_high_s8, vmull_s8, vmulq_f32, vmulq_f64, vnegq_f32, vorrq_u32, vpadalq_s16,
+        vpaddq_s32, vqmovn_high_s16, vqmovn_high_s32, vqmovn_s16, vqmovn_s32, vqtbl1q_s8,
+        vreinterpretq_f32_s32, vreinterpretq_f32_u32, vreinterpretq_s8_s16, vreinterpretq_s16_s8,
+        vreinterpretq_u32_f32, vrndmq_f32, vrndnq_f32, vshlq_n_s32, vshrq_n_u8, vst1q_f32,
+        vst1q_f64, vst1q_s8, vsub_f32, vsubq_f32, vtrn1q_f32, vtrn2q_f32, vzip1q_s8, vzip1q_s16,
+        vzip2q_s8, vzip2q_s16,
     };
 
     use super::{
-        QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar, fwht_scalar,
-        round_away_from_zero,
+        EXP_C2, EXP_C3, EXP_C4, EXP_C5, EXP_C6, EXP_C7, EXP_HI, EXP_LN2_HI, EXP_LN2_LO, EXP_LO,
+        EXP_LOG2E, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar, fwht_scalar,
+        round_away_from_zero, sigmoid, silu,
     };
     use crate::cact::QMat;
 
@@ -6604,6 +7348,204 @@ mod simd_aarch64 {
             }
         }
     }
+
+    /// 4-wide Cephes/Estrin polynomial `exp(x)` on ARM64 NEON (1-2 ULP accuracy).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn exp_f32_neon(x: float32x4_t) -> float32x4_t {
+        let xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(EXP_LO)), vdupq_n_f32(EXP_HI));
+        let k = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(EXP_LOG2E)));
+        let r = vfmaq_f32(xc, k, vdupq_n_f32(-EXP_LN2_HI));
+        let r = vfmaq_f32(r, k, vdupq_n_f32(-EXP_LN2_LO));
+
+        let r2 = vmulq_f32(r, r);
+        let r4 = vmulq_f32(r2, r2);
+        let p0 = vfmaq_f32(vdupq_n_f32(EXP_C2), vdupq_n_f32(EXP_C3), r);
+        let p1 = vfmaq_f32(vdupq_n_f32(EXP_C4), vdupq_n_f32(EXP_C5), r);
+        let p2 = vfmaq_f32(vdupq_n_f32(EXP_C6), vdupq_n_f32(EXP_C7), r);
+        let q0 = vfmaq_f32(p0, p1, r2);
+        let q1 = vfmaq_f32(q0, p2, r4);
+        let poly = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1.0)), q1, r2);
+
+        let ki = vcvtq_s32_f32(k);
+        let pow2k = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ki, vdupq_n_s32(127))));
+        vmulq_f32(poly, pow2k)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn exp_slice_inplace_neon(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: NEON enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v = vld1q_f32(ptr.add(i));
+                vst1q_f32(ptr.add(i), exp_f32_neon(v));
+                i += 4;
+            }
+            while i < len {
+                let p = ptr.add(i);
+                *p = (*p).exp();
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn silu_slice_neon(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: NEON enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let ones = vdupq_n_f32(1.0);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let xv = vld1q_f32(ptr.add(i));
+                let ex = exp_f32_neon(vnegq_f32(xv));
+                let res = vdivq_f32(xv, vaddq_f32(ones, ex));
+                vst1q_f32(ptr.add(i), res);
+                i += 4;
+            }
+            while i < len {
+                let p = ptr.add(i);
+                *p = silu(*p);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn mul_sigmoid_slice_neon(dst: &mut [f32], gate: &[f32]) {
+        let len = dst.len();
+        assert_eq!(len, gate.len());
+        let d_ptr = dst.as_mut_ptr();
+        let g_ptr = gate.as_ptr();
+        // SAFETY: NEON enabled; `dst` and `gate` have equal length `len`.
+        unsafe {
+            let ones = vdupq_n_f32(1.0);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let dv = vld1q_f32(d_ptr.add(i));
+                let gv = vld1q_f32(g_ptr.add(i));
+                let ex = exp_f32_neon(vnegq_f32(gv));
+                let res = vdivq_f32(dv, vaddq_f32(ones, ex));
+                vst1q_f32(d_ptr.add(i), res);
+                i += 4;
+            }
+            while i < len {
+                *d_ptr.add(i) *= sigmoid(*g_ptr.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn softmax_inplace_neon(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: NEON enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                vmax = vmaxq_f32(vmax, vld1q_f32(ptr.add(i)));
+                i += 4;
+            }
+            let mut mx = vmaxvq_f32(vmax);
+            while i < len {
+                let v = *ptr.add(i);
+                if v > mx {
+                    mx = v;
+                }
+                i += 1;
+            }
+
+            let max_vec = vdupq_n_f32(mx);
+            let mut vsum = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let ex = exp_f32_neon(vsubq_f32(vld1q_f32(ptr.add(i)), max_vec));
+                vst1q_f32(ptr.add(i), ex);
+                let lo = vcvt_f64_f32(vget_low_f32(ex));
+                let hi = vcvt_high_f64_f32(ex);
+                vsum = vaddq_f64(vsum, vaddq_f64(lo, hi));
+                i += 4;
+            }
+            let mut sum = vaddvq_f64(vsum);
+            while i < len {
+                let e = (*ptr.add(i) - mx).exp();
+                *ptr.add(i) = e;
+                sum += f64::from(e);
+                i += 1;
+            }
+
+            let inv = (1.0 / sum) as f32;
+            let vinv = vdupq_n_f32(inv);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v = vld1q_f32(ptr.add(i));
+                vst1q_f32(ptr.add(i), vmulq_f32(v, vinv));
+                i += 4;
+            }
+            while i < len {
+                *ptr.add(i) *= inv;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn log_softmax_inplace_neon(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: NEON enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                vmax = vmaxq_f32(vmax, vld1q_f32(ptr.add(i)));
+                i += 4;
+            }
+            let mut mx = vmaxvq_f32(vmax);
+            while i < len {
+                let v = *ptr.add(i);
+                if v > mx {
+                    mx = v;
+                }
+                i += 1;
+            }
+
+            let max_vec = vdupq_n_f32(mx);
+            let mut vsum = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let ex = exp_f32_neon(vsubq_f32(vld1q_f32(ptr.add(i)), max_vec));
+                let lo = vcvt_f64_f32(vget_low_f32(ex));
+                let hi = vcvt_high_f64_f32(ex);
+                vsum = vaddq_f64(vsum, vaddq_f64(lo, hi));
+                i += 4;
+            }
+            let mut sum = vaddvq_f64(vsum);
+            while i < len {
+                sum += f64::from((*ptr.add(i) - mx).exp());
+                i += 1;
+            }
+
+            let lse = mx + (sum.ln() as f32);
+            let vlse = vdupq_n_f32(lse);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                let v = vld1q_f32(ptr.add(i));
+                vst1q_f32(ptr.add(i), vsubq_f32(v, vlse));
+                i += 4;
+            }
+            while i < len {
+                *ptr.add(i) -= lse;
+                i += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7812,6 +8754,406 @@ mod tests {
                     e.to_bits(),
                     "NEON hada_cond_u bit mismatch idx={i}: got={g}, expected={e}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn exp_slice_matches_scalar_within_two_ulps() {
+        // Dense sweep across normal f32 range: verify <= 2 ULP error against libm expf.
+        let mut sweep: Vec<f32> = Vec::with_capacity(4120);
+        for i in 0..4096 {
+            let t = (i as f32) / 4095.0;
+            sweep.push(-87.0 + t * (88.0 - (-87.0)));
+        }
+        let specials = [
+            0.0f32,
+            -0.0,
+            1e-6,
+            -1e-6,
+            std::f32::consts::LN_2 * 0.5,
+            -std::f32::consts::LN_2 * 0.5,
+            std::f32::consts::LN_2,
+            -std::f32::consts::LN_2,
+            10.0,
+            -10.0,
+            50.0,
+            -50.0,
+            -87.336_54,
+            88.0,
+            88.376_25,
+        ];
+        sweep.extend_from_slice(&specials);
+
+        let mut expected = sweep.clone();
+        exp_slice_inplace_scalar(&mut expected);
+
+        let check_ulps = |name: &str, got: &[f32]| {
+            for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!(g.is_finite(), "{name} non-finite at idx={i} x={}", sweep[i]);
+                let ulp = g.to_bits().abs_diff(e.to_bits());
+                assert!(
+                    ulp <= 2,
+                    "{name} exp ULP mismatch idx={i} x={}: got={g} ({:#x}), expected={e} ({:#x}), ulp={ulp}",
+                    sweep[i],
+                    g.to_bits(),
+                    e.to_bits()
+                );
+            }
+        };
+
+        let mut disp = sweep.clone();
+        exp_slice_inplace(&mut disp);
+        check_ulps("dispatch", &disp);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                let mut got = sweep.clone();
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_x86::exp_slice_inplace_sse41(&mut got);
+                }
+                check_ulps("SSE4.1", &got);
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut got = sweep.clone();
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_x86::exp_slice_inplace_avx2_fma(&mut got);
+                }
+                check_ulps("AVX2+FMA", &got);
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            let mut got = sweep.clone();
+            // SAFETY: Feature detected above.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::exp_slice_inplace_neon(&mut got);
+            }
+            check_ulps("NEON", &got);
+        }
+    }
+
+    #[test]
+    fn exp_slice_clamps_extremes_cleanly() {
+        let extremes = [
+            -1000.0f32, -100.0, -88.5, -88.0, 88.376_25, 88.5, 100.0, 1000.0,
+        ];
+        let check_extremes = |name: &str, got: &[f32]| {
+            for (i, &g) in got.iter().enumerate() {
+                assert!(
+                    g.is_finite() && g >= 0.0,
+                    "{name} extreme idx={i} x={}: got={g}",
+                    extremes[i]
+                );
+                if extremes[i] <= -88.0 {
+                    assert!(
+                        g == 0.0,
+                        "{name} expected flush-to-zero for x={}, got={g}",
+                        extremes[i]
+                    );
+                } else {
+                    assert!(
+                        g > 1e38,
+                        "{name} expected saturated large exp for x={}, got={g}",
+                        extremes[i]
+                    );
+                }
+            }
+        };
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                let mut ext = extremes;
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_x86::exp_slice_inplace_sse41(&mut ext);
+                }
+                check_extremes("SSE4.1", &ext);
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut ext = extremes;
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_x86::exp_slice_inplace_avx2_fma(&mut ext);
+                }
+                check_extremes("AVX2+FMA", &ext);
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            let mut ext = extremes;
+            // SAFETY: Feature detected above.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::exp_slice_inplace_neon(&mut ext);
+            }
+            check_extremes("NEON", &ext);
+        }
+    }
+
+    #[test]
+    fn silu_and_mul_sigmoid_match_scalar() {
+        let mut rng = XorShift64::new(0x5110_5163_0001);
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 128, 512] {
+            let mut src: Vec<f32> = (0..len).map(|_| rng.next_f32() * 6.0).collect();
+            let mut gate: Vec<f32> = (0..len).map(|_| rng.next_f32() * 6.0).collect();
+            if len >= 8 {
+                src[0] = -1000.0;
+                src[1] = -88.0;
+                src[2] = 0.0;
+                src[3] = 88.0;
+                src[4] = 1000.0;
+                gate[0] = -1000.0;
+                gate[1] = -88.0;
+                gate[2] = 0.0;
+                gate[3] = 88.0;
+                gate[4] = 1000.0;
+            }
+
+            let mut silu_ref = src.clone();
+            silu_slice_scalar(&mut silu_ref);
+            let mut ms_ref = src.clone();
+            mul_sigmoid_slice_scalar(&mut ms_ref, &gate);
+
+            let check_close = |name: &str, got: &[f32], expected: &[f32]| {
+                for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                    assert!(g.is_finite(), "{name} non-finite len={len} idx={i}");
+                    let tol = 1e-6_f32.max(e.abs() * 2e-6);
+                    assert!(
+                        (g - e).abs() <= tol,
+                        "{name} mismatch len={len} idx={i}: got={g}, expected={e}, diff={}",
+                        (g - e).abs()
+                    );
+                }
+            };
+
+            let mut silu_disp = src.clone();
+            silu_slice(&mut silu_disp);
+            check_close("dispatch silu", &silu_disp, &silu_ref);
+
+            let mut ms_disp = src.clone();
+            mul_sigmoid_slice(&mut ms_disp, &gate);
+            check_close("dispatch mul_sigmoid", &ms_disp, &ms_ref);
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    let mut s_sse = src.clone();
+                    let mut m_sse = src.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::silu_slice_sse41(&mut s_sse);
+                        simd_x86::mul_sigmoid_slice_sse41(&mut m_sse, &gate);
+                    }
+                    check_close("SSE4.1 silu", &s_sse, &silu_ref);
+                    check_close("SSE4.1 mul_sigmoid", &m_sse, &ms_ref);
+                }
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    let mut s_avx = src.clone();
+                    let mut m_avx = src.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::silu_slice_avx2_fma(&mut s_avx);
+                        simd_x86::mul_sigmoid_slice_avx2_fma(&mut m_avx, &gate);
+                    }
+                    check_close("AVX2+FMA silu", &s_avx, &silu_ref);
+                    check_close("AVX2+FMA mul_sigmoid", &m_avx, &ms_ref);
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                let mut s_neon = src.clone();
+                let mut m_neon = src.clone();
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_aarch64::silu_slice_neon(&mut s_neon);
+                    simd_aarch64::mul_sigmoid_slice_neon(&mut m_neon, &gate);
+                }
+                check_close("NEON silu", &s_neon, &silu_ref);
+                check_close("NEON mul_sigmoid", &m_neon, &ms_ref);
+            }
+        }
+    }
+
+    #[test]
+    fn softmax_and_log_softmax_match_scalar() {
+        let mut rng = XorShift64::new(0x50F7_3A10_0001);
+        for len in [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 63, 128, 512, 8192,
+        ] {
+            let mut input: Vec<f32> = (0..len).map(|_| rng.next_f32() * 8.0).collect();
+            if len >= 4 {
+                input[0] = -250.0;
+                input[len - 1] = 250.0;
+            }
+
+            let mut sm_ref = input.clone();
+            softmax_inplace_scalar(&mut sm_ref);
+            let mut lsm_ref = input.clone();
+            log_softmax_inplace_scalar(&mut lsm_ref);
+
+            let verify_softmax = |name: &str, got: &[f32]| {
+                if !got.is_empty() {
+                    let sum: f64 = got.iter().map(|&v| f64::from(v)).sum();
+                    assert!(
+                        (sum - 1.0).abs() <= 1e-5,
+                        "{name} softmax sum={sum} len={len}"
+                    );
+                }
+                for (i, (&g, &e)) in got.iter().zip(sm_ref.iter()).enumerate() {
+                    assert!(
+                        (g - e).abs() <= 1e-6,
+                        "{name} softmax mismatch len={len} idx={i}: got={g}, expected={e}"
+                    );
+                }
+            };
+
+            let verify_log_softmax = |name: &str, got: &[f32]| {
+                for (i, (&g, &e)) in got.iter().zip(lsm_ref.iter()).enumerate() {
+                    assert!(
+                        (g - e).abs() <= 1e-5,
+                        "{name} log_softmax mismatch len={len} idx={i}: got={g}, expected={e}"
+                    );
+                }
+            };
+
+            let mut sm_disp = input.clone();
+            softmax_inplace(&mut sm_disp);
+            verify_softmax("dispatch", &sm_disp);
+
+            let mut lsm_disp = input.clone();
+            log_softmax_inplace(&mut lsm_disp);
+            verify_log_softmax("dispatch", &lsm_disp);
+
+            if len == 0 {
+                continue;
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    let mut sm_sse = input.clone();
+                    let mut lsm_sse = input.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::softmax_inplace_sse41(&mut sm_sse);
+                        simd_x86::log_softmax_inplace_sse41(&mut lsm_sse);
+                    }
+                    verify_softmax("SSE4.1", &sm_sse);
+                    verify_log_softmax("SSE4.1", &lsm_sse);
+                }
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
+                    let mut sm_avx = input.clone();
+                    let mut lsm_avx = input.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::softmax_inplace_avx2_fma(&mut sm_avx);
+                        simd_x86::log_softmax_inplace_avx2_fma(&mut lsm_avx);
+                    }
+                    verify_softmax("AVX2+FMA", &sm_avx);
+                    verify_log_softmax("AVX2+FMA", &lsm_avx);
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                let mut sm_neon = input.clone();
+                let mut lsm_neon = input.clone();
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_aarch64::softmax_inplace_neon(&mut sm_neon);
+                    simd_aarch64::log_softmax_inplace_neon(&mut lsm_neon);
+                }
+                verify_softmax("NEON", &sm_neon);
+                verify_log_softmax("NEON", &lsm_neon);
+            }
+        }
+    }
+
+    #[test]
+    fn sinkhorn_4x4_matches_log_domain_and_falls_back_on_wide_span() {
+        let mut rng = XorShift64::new(0x511C_4081_0001);
+
+        // Normal & moderately wide spans (<= 60.0): multiplicative path matches log-domain.
+        for scale in [0.5f32, 2.0, 5.0, 10.0, 14.5] {
+            for _ in 0..32 {
+                let mut k = [[0.0f32; 4]; 4];
+                for row in &mut k {
+                    for cell in row.iter_mut() {
+                        *cell = rng.next_f32() * scale;
+                    }
+                }
+                let expected = sinkhorn_4x4_log_domain(k);
+                let actual = sinkhorn_4x4(k);
+                for i in 0..4 {
+                    for j in 0..4 {
+                        assert!(actual[i][j].is_finite() && actual[i][j] >= 0.0);
+                        assert!(
+                            (actual[i][j] - expected[i][j]).abs() <= 1e-5,
+                            "sinkhorn mismatch scale={scale} ({i},{j}): got={}, expected={}",
+                            actual[i][j],
+                            expected[i][j]
+                        );
+                    }
+                }
+                // Column normalization runs last in each round, so columns sum to 1.0.
+                for j in 0..4 {
+                    let col_sum: f32 = actual.iter().map(|row| row[j]).sum();
+                    assert!(
+                        (col_sum - 1.0).abs() <= 1e-5,
+                        "col {j} sum={col_sum} scale={scale}"
+                    );
+                }
+            }
+        }
+
+        // Wide spans (> 60.0): automatic fallback to log-domain must be bit-exact and finite.
+        for span in [60.5f32, 100.0, 250.0] {
+            let k = [
+                [span, 0.0, -span, 1.0],
+                [-1.0, span * 0.5, 0.0, -span * 0.5],
+                [0.0, -span, span * 0.25, 2.0],
+                [3.0, 1.0, -2.0, span * 0.75],
+            ];
+            let expected = sinkhorn_4x4_log_domain(k);
+            let actual = sinkhorn_4x4(k);
+            for i in 0..4 {
+                for j in 0..4 {
+                    assert!(actual[i][j].is_finite());
+                    assert_eq!(
+                        actual[i][j].to_bits(),
+                        expected[i][j].to_bits(),
+                        "wide-span fallback mismatch span={span} ({i},{j}): got={}, expected={}",
+                        actual[i][j],
+                        expected[i][j]
+                    );
+                }
             }
         }
     }

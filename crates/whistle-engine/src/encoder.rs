@@ -8,8 +8,9 @@ use crate::audio::MEL_BINS;
 use crate::cact::{CactModel, QMat};
 use crate::kernels::{
     HadaMlpScratch, MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32,
-    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, qmat_vec_serial,
-    rope_inplace_with_trig, sigmoid, silu, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
+    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, mul_sigmoid_slice,
+    qmat_vec_serial, rope_inplace_with_trig, sigmoid, silu_slice, softmax_inplace, zc_rms_norm,
+    zc_rms_norm_inplace,
 };
 use crate::{Result, WhistleError};
 
@@ -389,9 +390,7 @@ fn run_stem(
                     axpy_f32(out_slice, k_row, x);
                 }
             }
-            for v in out_slice.iter_mut() {
-                *v = silu(*v);
-            }
+            silu_slice(out_slice);
         }
     };
     if use_encoder_parallel(t1) {
@@ -539,9 +538,7 @@ fn run_stem_dw_pw(
                 q.set(dw_buf, pw.group_size);
                 let out_slice = &mut out_frame[of * channels..(of + 1) * channels];
                 qmat_vec_serial(mmap, pw, q, out_slice);
-                for v in out_slice.iter_mut() {
-                    *v = silu(*v);
-                }
+                silu_slice(out_slice);
             }
         };
 
@@ -848,9 +845,7 @@ fn run_encoder_blocks(
                         }
 
                         let g_t = &gate_all[t * d_model..(t + 1) * d_model];
-                        for (dst, &gv) in attn_out.iter_mut().zip(g_t.iter()) {
-                            *dst *= sigmoid(gv);
-                        }
+                        mul_sigmoid_slice(attn_out, g_t);
 
                         quant.set(attn_out, blk.out_proj.group_size);
                         qmat_vec_serial(mmap, &blk.out_proj, quant, proj_out);
@@ -886,9 +881,7 @@ fn run_encoder_blocks(
                 }
 
                 let g_t = &ws.gate[t * d_model..(t + 1) * d_model];
-                for (dst, &gv) in ws.attn_out.iter_mut().zip(g_t.iter()) {
-                    *dst *= sigmoid(gv);
-                }
+                mul_sigmoid_slice(&mut ws.attn_out, g_t);
 
                 ws.quant.set(&ws.attn_out, blk.out_proj.group_size);
                 qmat_vec_serial(mmap, &blk.out_proj, &ws.quant, &mut ws.proj_out);
@@ -923,9 +916,8 @@ fn run_encoder_blocks(
                         quant.set(norm_buf, blk.pw1.group_size);
                         qmat_vec_serial(mmap, &blk.pw1, quant, pw1_out);
 
-                        for c in 0..d_model {
-                            glu_t[c] = pw1_out[c] * sigmoid(pw1_out[d_model + c]);
-                        }
+                        glu_t.copy_from_slice(&pw1_out[..d_model]);
+                        mul_sigmoid_slice(glu_t, &pw1_out[d_model..]);
                         Ok(())
                     },
                 )?;
@@ -940,9 +932,8 @@ fn run_encoder_blocks(
                 qmat_vec_serial(mmap, &blk.pw1, &ws.quant, &mut ws.pw1_out);
 
                 let glu_t = &mut ws.glu[t * d_model..(t + 1) * d_model];
-                for c in 0..d_model {
-                    glu_t[c] = ws.pw1_out[c] * sigmoid(ws.pw1_out[d_model + c]);
-                }
+                glu_t.copy_from_slice(&ws.pw1_out[..d_model]);
+                mul_sigmoid_slice(glu_t, &ws.pw1_out[d_model..]);
             }
         }
 
@@ -975,9 +966,7 @@ fn run_encoder_blocks(
                             fma_slice_f32(cv_buf, src, dw_row);
                         }
                         zc_rms_norm_inplace(cv_buf, &blk.conv_out_norm);
-                        for v in cv_buf.iter_mut() {
-                            *v = silu(*v);
-                        }
+                        silu_slice(cv_buf);
                         quant.set(cv_buf, blk.pw2.group_size);
                         qmat_vec_serial(mmap, &blk.pw2, quant, proj_out);
 
@@ -1004,9 +993,7 @@ fn run_encoder_blocks(
                     fma_slice_f32(&mut ws.cv_buf, src, dw_row);
                 }
                 zc_rms_norm_inplace(&mut ws.cv_buf, &blk.conv_out_norm);
-                for v in &mut ws.cv_buf {
-                    *v = silu(*v);
-                }
+                silu_slice(&mut ws.cv_buf);
                 ws.quant.set(&ws.cv_buf, blk.pw2.group_size);
                 qmat_vec_serial(mmap, &blk.pw2, &ws.quant, &mut ws.proj_out);
 
