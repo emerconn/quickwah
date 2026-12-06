@@ -5,6 +5,8 @@
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rayon::prelude::*;
+
 use crate::{Result, WhistleError};
 
 /// Expected input sample rate (Hz).
@@ -35,7 +37,21 @@ pub struct AudioFeatures {
     pub band_db_range: f32,
 }
 
-/// Precomputed constants for the 512-point FFT, symmetric Hann window, and silence-gate band.
+/// Minimum frame count at which STFT + mel extraction parallelizes across Rayon workers.
+const PARALLEL_FRAME_THRESHOLD: usize = 64;
+/// Frames processed per Rayon task (must be even so 2-frame packed FFT pairs stay aligned).
+const PARALLEL_CHUNK_FRAMES: usize = 16;
+
+/// Non-zero FFT bin span and packed weight offset for one mel filterbank channel.
+#[derive(Debug, Clone, Copy)]
+struct MelChannelRange {
+    start: usize,
+    end: usize,
+    weight_offset: usize,
+}
+
+/// Precomputed constants for the 512-point FFT, symmetric Hann window, sparse mel filterbank,
+/// and silence-gate band.
 #[derive(Debug, Clone)]
 pub struct AudioFrontend {
     hann: [f32; WINDOW_SAMPLES],
@@ -44,6 +60,12 @@ pub struct AudioFrontend {
     /// Precomputed twiddle factors `(cos, -sin)` for the 512-point FFT.
     twiddle_re: Vec<f64>,
     twiddle_im: Vec<f64>,
+    /// Precomputed 9-bit reversal permutation table for the 512-point FFT.
+    bit_rev: [u16; N_FFT],
+    /// Non-zero bin ranges `[start, end)` and weight offsets for each of the 80 mel channels.
+    mel_ranges: [MelChannelRange; MEL_BINS],
+    /// Contiguous packed mel filterbank weights indexed by `mel_ranges`.
+    mel_weights: Vec<f32>,
 }
 
 impl AudioFrontend {
@@ -56,24 +78,57 @@ impl AudioFrontend {
             *dst = v as f32;
         }
 
-        // Identify mel channels whose entire non-zero support [lo, hi) lies in [250, 3500] Hz.
+        // Identify mel channels whose entire non-zero support [lo, hi) lies in [250, 3500] Hz,
+        // and precompute sparse non-zero bin ranges + packed weights for each channel.
         let hz_per_bin = (SAMPLE_RATE as f64) / (N_FFT as f64);
         let mut band_channels = Vec::new();
-        for c in 0..MEL_BINS {
-            let mut lo = N_BINS;
-            let mut hi = 0usize;
+        let mut mel_ranges = [MelChannelRange {
+            start: 0,
+            end: 0,
+            weight_offset: 0,
+        }; MEL_BINS];
+        let mut mel_weights = Vec::new();
+
+        for (c, range_slot) in mel_ranges.iter_mut().enumerate() {
+            let mut pos_lo = N_BINS;
+            let mut pos_hi = 0usize;
+            let mut nz_lo = N_BINS;
+            let mut nz_hi = 0usize;
             for b in 0..N_BINS {
-                if mel_filterbank[b * MEL_BINS + c] > 0.0 {
-                    if b < lo {
-                        lo = b;
+                let w = mel_filterbank[b * MEL_BINS + c];
+                if w > 0.0 {
+                    if b < pos_lo {
+                        pos_lo = b;
                     }
-                    if b + 1 > hi {
-                        hi = b + 1;
+                    if b + 1 > pos_hi {
+                        pos_hi = b + 1;
+                    }
+                }
+                if w != 0.0 {
+                    if b < nz_lo {
+                        nz_lo = b;
+                    }
+                    if b + 1 > nz_hi {
+                        nz_hi = b + 1;
                     }
                 }
             }
-            if lo < hi && (lo as f64) * hz_per_bin >= 250.0 && (hi as f64) * hz_per_bin <= 3500.0 {
+            if pos_lo < pos_hi
+                && (pos_lo as f64) * hz_per_bin >= 250.0
+                && (pos_hi as f64) * hz_per_bin <= 3500.0
+            {
                 band_channels.push(c);
+            }
+            if nz_lo < nz_hi {
+                let weight_offset = mel_weights.len();
+                for b in nz_lo..nz_hi {
+                    mel_weights.push(mel_filterbank[b * MEL_BINS + c]);
+                }
+                *range_slot = MelChannelRange {
+                    start: nz_lo,
+                    end: nz_hi,
+                    weight_offset,
+                };
             }
         }
 
@@ -88,11 +143,21 @@ impl AudioFrontend {
             twiddle_im.push(s);
         }
 
+        // Precompute 512-entry 9-bit reversal permutation table.
+        let mut bit_rev = [0u16; N_FFT];
+        let shift = 16 - N_FFT.trailing_zeros();
+        for (i, slot) in bit_rev.iter_mut().enumerate() {
+            *slot = (i as u16).reverse_bits() >> shift;
+        }
+
         Self {
             hann,
             band_channels,
             twiddle_re,
             twiddle_im,
+            bit_rev,
+            mel_ranges,
+            mel_weights,
         }
     }
 
@@ -104,11 +169,11 @@ impl AudioFrontend {
     }
 
     /// Extracts CMVN-normalized 80-bin log-mel features and evaluates the silence gate,
-    /// checking `cancel` every 64 frames and returning [`WhistleError::Cancelled`] if set.
+    /// checking `cancel` periodically and returning [`WhistleError::Cancelled`] if set.
     pub fn extract_cancellable(
         &self,
         pcm: &[f32],
-        mel_filterbank: &[f32],
+        _mel_filterbank: &[f32],
         cancel: Option<&AtomicBool>,
     ) -> Result<AudioFeatures> {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -120,106 +185,43 @@ impl AudioFrontend {
         let frames = n / HOP_SAMPLES;
 
         let mut mel = vec![0.0f32; frames * MEL_BINS];
-        let mut db = Vec::with_capacity(frames);
+        let mut db = vec![0.0f32; frames];
 
-        let mut fft_re = [0.0f64; N_FFT];
-        let mut fft_im = [0.0f64; N_FFT];
-        let mut pow = [0.0f32; N_BINS];
-        let mut e = [0.0f32; MEL_BINS];
-
-        let log_floor = 2.0_f32.powi(-24);
-
-        for t in 0..frames {
-            if t % 64 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(WhistleError::Cancelled);
-            }
-            let center = t * HOP_SAMPLES;
-            let half_win = WINDOW_SAMPLES / 2;
-
-            for i in 0..WINDOW_SAMPLES {
-                let pos = center + i;
-                let sample = if pos >= half_win && pos - half_win < pcm.len() {
-                    sanitize_sample(pcm[pos - half_win])
-                } else {
-                    0.0
-                };
-                fft_re[i] = f64::from(gain * sample * self.hann[i]);
-                fft_im[i] = 0.0;
-            }
-            for i in WINDOW_SAMPLES..N_FFT {
-                fft_re[i] = 0.0;
-                fft_im[i] = 0.0;
-            }
-
-            self.fft_512(&mut fft_re, &mut fft_im);
-
-            for b in 0..N_BINS {
-                let re = fft_re[b];
-                let im = fft_im[b];
-                pow[b] = (re * re + im * im) as f32;
-            }
-
-            e.fill(0.0);
-            for b in 0..N_BINS {
-                let p = pow[b];
-                if p == 0.0 {
-                    continue;
-                }
-                let row = &mel_filterbank[b * MEL_BINS..(b + 1) * MEL_BINS];
-                for (dst, &w) in e.iter_mut().zip(row.iter()) {
-                    *dst += w * p;
-                }
-            }
-
-            let mut band = 0.0f64;
-            for &c in &self.band_channels {
-                band += f64::from(e[c]);
-            }
-            db.push((10.0 * (band + 1e-30).log10()) as f32);
-
-            let mel_row = &mut mel[t * MEL_BINS..(t + 1) * MEL_BINS];
-            for (dst, &ec) in mel_row.iter_mut().zip(e.iter()) {
-                *dst = (ec + log_floor).ln();
-            }
+        if frames >= PARALLEL_FRAME_THRESHOLD {
+            mel.par_chunks_mut(PARALLEL_CHUNK_FRAMES * MEL_BINS)
+                .zip(db.par_chunks_mut(PARALLEL_CHUNK_FRAMES))
+                .enumerate()
+                .try_for_each(|(chunk_idx, (mel_chunk, db_chunk))| {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(WhistleError::Cancelled);
+                    }
+                    self.process_frame_chunk(
+                        pcm,
+                        gain,
+                        chunk_idx * PARALLEL_CHUNK_FRAMES,
+                        mel_chunk,
+                        db_chunk,
+                    );
+                    Ok(())
+                })?;
+        } else if frames > 0 {
+            self.process_frame_chunk(pcm, gain, 0, &mut mel, &mut db);
         }
 
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(WhistleError::Cancelled);
         }
 
-        // Per-channel CMVN (sample std with N - 1 denominator).
+        // Per-channel CMVN (sample std with N - 1 denominator) using row-major accumulators.
         if frames > 0 {
-            let denom_var = (frames.max(2) - 1) as f64;
-            let inv_t = 1.0 / (frames as f64);
-            for c in 0..MEL_BINS {
-                let mut sum = 0.0f64;
-                for t in 0..frames {
-                    sum += f64::from(mel[t * MEL_BINS + c]);
-                }
-                let mean = sum * inv_t;
-
-                let mut sq = 0.0f64;
-                for t in 0..frames {
-                    let d = f64::from(mel[t * MEL_BINS + c]) - mean;
-                    sq += d * d;
-                }
-                let std = (sq / denom_var).sqrt();
-                let inv_std = 1.0 / (std + 1e-5);
-
-                for t in 0..frames {
-                    let idx = t * MEL_BINS + c;
-                    mel[idx] = ((f64::from(mel[idx]) - mean) * inv_std) as f32;
-                }
-            }
+            cmvn_row_major(&mut mel, frames);
         }
 
         let (is_silence, band_db_range) = if frames < 2 {
             (true, 0.0)
         } else {
-            db.sort_by(f32::total_cmp);
-            let idx_hi = (((frames - 1) as f32) * 0.99).floor() as usize;
-            let idx_lo = (((frames - 1) as f32) * 0.10).floor() as usize;
-            let range = db[idx_hi.min(frames - 1)] - db[idx_lo.min(frames - 1)];
+            let (hi, lo) = quantile_p99_p10(&mut db);
+            let range = hi - lo;
             (range < 5.0, range)
         };
 
@@ -231,17 +233,152 @@ impl AudioFrontend {
         })
     }
 
+    /// Processes a contiguous slice of frames using 2-frame packed real FFTs and sparse mel
+    /// filterbank accumulation.
+    fn process_frame_chunk(
+        &self,
+        pcm: &[f32],
+        gain: f32,
+        start_frame: usize,
+        mel_chunk: &mut [f32],
+        db_chunk: &mut [f32],
+    ) {
+        let chunk_frames = db_chunk.len();
+        debug_assert_eq!(mel_chunk.len(), chunk_frames * MEL_BINS);
+
+        let mut fft_re = [0.0f64; N_FFT];
+        let mut fft_im = [0.0f64; N_FFT];
+        let mut pow_x = [0.0f32; N_BINS];
+        let mut pow_y = [0.0f32; N_BINS];
+
+        let pairs = chunk_frames / 2;
+        let half = N_FFT / 2;
+
+        for p in 0..pairs {
+            let local_t0 = 2 * p;
+            let local_t1 = local_t0 + 1;
+            self.fill_windowed_frame(pcm, gain, start_frame + local_t0, &mut fft_re);
+            self.fill_windowed_frame(pcm, gain, start_frame + local_t1, &mut fft_im);
+
+            self.fft_512(&mut fft_re, &mut fft_im);
+
+            // Unpack power spectra for two real signals packed as z = x + i*y:
+            //   X[k] = 0.5 * (Z[k] + Z*[N - k])
+            //   Y[k] = -0.5i * (Z[k] - Z*[N - k])
+            pow_x[0] = (fft_re[0] * fft_re[0]) as f32;
+            pow_y[0] = (fft_im[0] * fft_im[0]) as f32;
+            for k in 1..half {
+                let a = fft_re[k];
+                let b = fft_im[k];
+                let c = fft_re[N_FFT - k];
+                let d = fft_im[N_FFT - k];
+                let xr2 = a + c;
+                let xi2 = b - d;
+                let yr2 = b + d;
+                let yi2 = c - a;
+                pow_x[k] = (0.25 * (xr2 * xr2 + xi2 * xi2)) as f32;
+                pow_y[k] = (0.25 * (yr2 * yr2 + yi2 * yi2)) as f32;
+            }
+            pow_x[half] = (fft_re[half] * fft_re[half]) as f32;
+            pow_y[half] = (fft_im[half] * fft_im[half]) as f32;
+
+            db_chunk[local_t0] = self.mel_from_power(
+                &pow_x,
+                &mut mel_chunk[local_t0 * MEL_BINS..(local_t0 + 1) * MEL_BINS],
+            );
+            db_chunk[local_t1] = self.mel_from_power(
+                &pow_y,
+                &mut mel_chunk[local_t1 * MEL_BINS..(local_t1 + 1) * MEL_BINS],
+            );
+        }
+
+        if chunk_frames % 2 == 1 {
+            let local_t = chunk_frames - 1;
+            self.fill_windowed_frame(pcm, gain, start_frame + local_t, &mut fft_re);
+            fft_im.fill(0.0);
+
+            self.fft_512(&mut fft_re, &mut fft_im);
+
+            for b in 0..N_BINS {
+                let re = fft_re[b];
+                let im = fft_im[b];
+                pow_x[b] = (re * re + im * im) as f32;
+            }
+
+            db_chunk[local_t] = self.mel_from_power(
+                &pow_x,
+                &mut mel_chunk[local_t * MEL_BINS..(local_t + 1) * MEL_BINS],
+            );
+        }
+    }
+
+    #[inline]
+    fn fill_windowed_frame(
+        &self,
+        pcm: &[f32],
+        gain: f32,
+        frame_idx: usize,
+        dst: &mut [f64; N_FFT],
+    ) {
+        let center = frame_idx * HOP_SAMPLES;
+        let half_win = WINDOW_SAMPLES / 2;
+        let pcm_len = pcm.len();
+
+        let i_start = half_win.saturating_sub(center).min(WINDOW_SAMPLES);
+        let i_end = pcm_len
+            .saturating_add(half_win)
+            .saturating_sub(center)
+            .min(WINDOW_SAMPLES);
+
+        dst[..i_start].fill(0.0);
+        if i_start < i_end {
+            let pcm_base = center + i_start - half_win;
+            let pcm_slice = &pcm[pcm_base..pcm_base + (i_end - i_start)];
+            let hann_slice = &self.hann[i_start..i_end];
+            let dst_slice = &mut dst[i_start..i_end];
+            for ((out, &raw), &w) in dst_slice
+                .iter_mut()
+                .zip(pcm_slice.iter())
+                .zip(hann_slice.iter())
+            {
+                let sample = sanitize_sample(raw);
+                *out = f64::from(gain * sample * w);
+            }
+        }
+        dst[i_end..N_FFT].fill(0.0);
+    }
+
+    #[inline]
+    fn mel_from_power(&self, pow: &[f32; N_BINS], mel_row: &mut [f32]) -> f32 {
+        let log_floor = 2.0_f32.powi(-24);
+        let mut e = [0.0f32; MEL_BINS];
+        for (dst, range) in e.iter_mut().zip(self.mel_ranges.iter()) {
+            let len = range.end - range.start;
+            let weights = &self.mel_weights[range.weight_offset..range.weight_offset + len];
+            let mut acc = 0.0f32;
+            for (&w, &p) in weights.iter().zip(&pow[range.start..range.end]) {
+                acc += w * p;
+            }
+            *dst = acc;
+        }
+
+        let mut band = 0.0f64;
+        for &c in &self.band_channels {
+            band += f64::from(e[c]);
+        }
+        let db = (10.0 * (band + 1e-30).log10()) as f32;
+
+        for (dst, &ec) in mel_row.iter_mut().zip(e.iter()) {
+            *dst = (ec + log_floor).ln();
+        }
+        db
+    }
+
     /// In-place 512-point radix-2 Cooley-Tukey FFT.
     fn fft_512(&self, re: &mut [f64; N_FFT], im: &mut [f64; N_FFT]) {
-        // Bit-reversal permutation (9 bits for N=512).
-        let mut j = 0usize;
-        for i in 1..N_FFT {
-            let mut bit = N_FFT >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
+        // Bit-reversal permutation using the precomputed 512-entry table.
+        for (i, &rev) in self.bit_rev.iter().enumerate() {
+            let j = usize::from(rev);
             if i < j {
                 re.swap(i, j);
                 im.swap(i, j);
@@ -275,6 +412,61 @@ impl AudioFrontend {
     }
 }
 
+/// Row-major per-channel CMVN (sample std with `N - 1` denominator) using `[f64; 80]` accumulators.
+fn cmvn_row_major(mel: &mut [f32], frames: usize) {
+    debug_assert_eq!(mel.len(), frames * MEL_BINS);
+    let denom_var = (frames.max(2) - 1) as f64;
+    let inv_t = 1.0 / (frames as f64);
+
+    let mut sums = [0.0f64; MEL_BINS];
+    for row in mel.chunks_exact(MEL_BINS) {
+        for (s, &v) in sums.iter_mut().zip(row.iter()) {
+            *s += f64::from(v);
+        }
+    }
+
+    let mut means = [0.0f64; MEL_BINS];
+    for (m, &s) in means.iter_mut().zip(sums.iter()) {
+        *m = s * inv_t;
+    }
+
+    let mut sqs = [0.0f64; MEL_BINS];
+    for row in mel.chunks_exact(MEL_BINS) {
+        for ((sq, &v), &m) in sqs.iter_mut().zip(row.iter()).zip(means.iter()) {
+            let d = f64::from(v) - m;
+            *sq += d * d;
+        }
+    }
+
+    let mut inv_stds = [0.0f64; MEL_BINS];
+    for (inv_s, &sq) in inv_stds.iter_mut().zip(sqs.iter()) {
+        let std = (sq / denom_var).sqrt();
+        *inv_s = 1.0 / (std + 1e-5);
+    }
+
+    for row in mel.chunks_exact_mut(MEL_BINS) {
+        for ((v, &m), &inv_s) in row.iter_mut().zip(means.iter()).zip(inv_stds.iter()) {
+            *v = ((f64::from(*v) - m) * inv_s) as f32;
+        }
+    }
+}
+
+/// Selects the `(p99, p10)` order statistics in O(N) using `select_nth_unstable_by`.
+#[inline]
+fn quantile_p99_p10(values: &mut [f32]) -> (f32, f32) {
+    let n = values.len();
+    debug_assert!(n >= 2);
+    let idx_hi = ((((n - 1) as f32) * 0.99).floor() as usize).min(n - 1);
+    let idx_lo = ((((n - 1) as f32) * 0.10).floor() as usize).min(n - 1);
+    let (before_hi, &mut hi, _) = values.select_nth_unstable_by(idx_hi, f32::total_cmp);
+    let lo = if idx_lo == idx_hi {
+        hi
+    } else {
+        *before_hi.select_nth_unstable_by(idx_lo, f32::total_cmp).1
+    };
+    (hi, lo)
+}
+
 #[inline]
 fn sanitize_sample(x: f32) -> f32 {
     if x > -65536.0 && x < 65536.0 { x } else { 0.0 }
@@ -301,9 +493,8 @@ fn compute_level_gain(pcm: &[f32], padded_len: usize) -> f32 {
         }
         rms.push((sum_sq / (BLOCK as f64)).sqrt() as f32);
     }
-    rms.sort_by(f32::total_cmp);
-    let idx = (((k - 1) as f32) * 0.99).floor() as usize;
-    let q = rms[idx.min(k - 1)];
+    let idx = ((((k - 1) as f32) * 0.99).floor() as usize).min(k - 1);
+    let q = *rms.select_nth_unstable_by(idx, f32::total_cmp).1;
     if q > 1e-6 { 0.1 / q } else { 1.0 }
 }
 
@@ -368,5 +559,345 @@ mod tests {
         assert_eq!(uncancelled.frames, direct.frames);
         assert_eq!(uncancelled.is_silence, direct.is_silence);
         assert_eq!(uncancelled.mel, direct.mel);
+    }
+
+    /// Builds a realistic sparse triangular `[257, 80]` mel filterbank for parity tests.
+    fn synthetic_sparse_mel_filterbank() -> Vec<f32> {
+        let mut fb = vec![0.0f32; N_BINS * MEL_BINS];
+        for c in 0..MEL_BINS {
+            // Leave channel 0 all-zero and channel 79 single-bin to cover edge cases.
+            if c == 0 {
+                continue;
+            }
+            if c == MEL_BINS - 1 {
+                fb[(N_BINS - 1) * MEL_BINS + c] = 0.75;
+                continue;
+            }
+            let center = 2 + (c * (N_BINS - 6)) / MEL_BINS;
+            let width = 2 + (c / 16);
+            let lo = center.saturating_sub(width);
+            let hi = (center + width).min(N_BINS - 1);
+            for b in lo..=hi {
+                let dist = b.abs_diff(center) as f32;
+                let w = (1.0 - dist / ((width + 1) as f32)).max(0.0);
+                fb[b * MEL_BINS + c] = w * 0.25;
+            }
+        }
+        fb
+    }
+
+    /// Reference naive frontend: single-frame FFT, dense 257x80 matmul, column-major CMVN, full sort.
+    fn naive_extract_reference(
+        fe: &AudioFrontend,
+        pcm: &[f32],
+        mel_filterbank: &[f32],
+    ) -> AudioFeatures {
+        let n = pcm.len().max(WINDOW_SAMPLES);
+        let gain = compute_level_gain(pcm, n);
+        let frames = n / HOP_SAMPLES;
+
+        let mut mel = vec![0.0f32; frames * MEL_BINS];
+        let mut db = Vec::with_capacity(frames);
+
+        let mut fft_re = [0.0f64; N_FFT];
+        let mut fft_im = [0.0f64; N_FFT];
+        let mut pow = [0.0f32; N_BINS];
+        let mut e = [0.0f32; MEL_BINS];
+        let log_floor = 2.0_f32.powi(-24);
+
+        for t in 0..frames {
+            let center = t * HOP_SAMPLES;
+            let half_win = WINDOW_SAMPLES / 2;
+            for i in 0..WINDOW_SAMPLES {
+                let pos = center + i;
+                let sample = if pos >= half_win && pos - half_win < pcm.len() {
+                    sanitize_sample(pcm[pos - half_win])
+                } else {
+                    0.0
+                };
+                fft_re[i] = f64::from(gain * sample * fe.hann[i]);
+                fft_im[i] = 0.0;
+            }
+            for i in WINDOW_SAMPLES..N_FFT {
+                fft_re[i] = 0.0;
+                fft_im[i] = 0.0;
+            }
+
+            fe.fft_512(&mut fft_re, &mut fft_im);
+
+            for b in 0..N_BINS {
+                pow[b] = (fft_re[b] * fft_re[b] + fft_im[b] * fft_im[b]) as f32;
+            }
+
+            e.fill(0.0);
+            for b in 0..N_BINS {
+                let p = pow[b];
+                if p == 0.0 {
+                    continue;
+                }
+                let row = &mel_filterbank[b * MEL_BINS..(b + 1) * MEL_BINS];
+                for (dst, &w) in e.iter_mut().zip(row.iter()) {
+                    *dst += w * p;
+                }
+            }
+
+            let mut band = 0.0f64;
+            for &c in &fe.band_channels {
+                band += f64::from(e[c]);
+            }
+            db.push((10.0 * (band + 1e-30).log10()) as f32);
+
+            let mel_row = &mut mel[t * MEL_BINS..(t + 1) * MEL_BINS];
+            for (dst, &ec) in mel_row.iter_mut().zip(e.iter()) {
+                *dst = (ec + log_floor).ln();
+            }
+        }
+
+        if frames > 0 {
+            let denom_var = (frames.max(2) - 1) as f64;
+            let inv_t = 1.0 / (frames as f64);
+            for c in 0..MEL_BINS {
+                let mut sum = 0.0f64;
+                for t in 0..frames {
+                    sum += f64::from(mel[t * MEL_BINS + c]);
+                }
+                let mean = sum * inv_t;
+                let mut sq = 0.0f64;
+                for t in 0..frames {
+                    let d = f64::from(mel[t * MEL_BINS + c]) - mean;
+                    sq += d * d;
+                }
+                let std = (sq / denom_var).sqrt();
+                let inv_std = 1.0 / (std + 1e-5);
+                for t in 0..frames {
+                    let idx = t * MEL_BINS + c;
+                    mel[idx] = ((f64::from(mel[idx]) - mean) * inv_std) as f32;
+                }
+            }
+        }
+
+        let (is_silence, band_db_range) = if frames < 2 {
+            (true, 0.0)
+        } else {
+            db.sort_by(f32::total_cmp);
+            let idx_hi = (((frames - 1) as f32) * 0.99).floor() as usize;
+            let idx_lo = (((frames - 1) as f32) * 0.10).floor() as usize;
+            let range = db[idx_hi.min(frames - 1)] - db[idx_lo.min(frames - 1)];
+            (range < 5.0, range)
+        };
+
+        AudioFeatures {
+            mel,
+            frames,
+            is_silence,
+            band_db_range,
+        }
+    }
+
+    #[test]
+    fn bit_rev_table_matches_iterative_permutation() {
+        let fb = vec![0.0f32; N_BINS * MEL_BINS];
+        let fe = AudioFrontend::new(&fb);
+
+        let mut j = 0usize;
+        assert_eq!(usize::from(fe.bit_rev[0]), 0);
+        for i in 1..N_FFT {
+            let mut bit = N_FFT >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            assert_eq!(usize::from(fe.bit_rev[i]), j);
+            assert_eq!(usize::from(fe.bit_rev[j]), i);
+        }
+    }
+
+    #[test]
+    fn sparse_mel_matches_dense_matmul_bit_exact() {
+        let fb = synthetic_sparse_mel_filterbank();
+        let fe = AudioFrontend::new(&fb);
+
+        let mut pow = [0.0f32; N_BINS];
+        for (b, slot) in pow.iter_mut().enumerate() {
+            // Mix zeros and positive spectrum powers.
+            *slot = if b % 11 == 0 {
+                0.0
+            } else {
+                ((b as f32) * 0.17).sin().powi(2) * 12.5 + 1e-4
+            };
+        }
+
+        let mut sparse_mel = [0.0f32; MEL_BINS];
+        let sparse_db = fe.mel_from_power(&pow, &mut sparse_mel);
+
+        let mut e_dense = [0.0f32; MEL_BINS];
+        for b in 0..N_BINS {
+            let p = pow[b];
+            if p == 0.0 {
+                continue;
+            }
+            let row = &fb[b * MEL_BINS..(b + 1) * MEL_BINS];
+            for (dst, &w) in e_dense.iter_mut().zip(row.iter()) {
+                *dst += w * p;
+            }
+        }
+        let mut band = 0.0f64;
+        for &c in &fe.band_channels {
+            band += f64::from(e_dense[c]);
+        }
+        let dense_db = (10.0 * (band + 1e-30).log10()) as f32;
+        let log_floor = 2.0_f32.powi(-24);
+        let dense_mel: Vec<f32> = e_dense.iter().map(|&ec| (ec + log_floor).ln()).collect();
+
+        assert_eq!(sparse_db.to_bits(), dense_db.to_bits());
+        for c in 0..MEL_BINS {
+            assert_eq!(
+                sparse_mel[c].to_bits(),
+                dense_mel[c].to_bits(),
+                "channel {c} mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn cmvn_row_major_matches_column_major_bit_exact() {
+        for &frames in &[1usize, 2, 7, 64, 150] {
+            let mut input = vec![0.0f32; frames * MEL_BINS];
+            for (idx, slot) in input.iter_mut().enumerate() {
+                *slot = ((idx as f32) * 0.137).sin() * 4.5 - 2.25;
+            }
+
+            let mut row_major = input.clone();
+            cmvn_row_major(&mut row_major, frames);
+
+            let mut col_major = input;
+            let denom_var = (frames.max(2) - 1) as f64;
+            let inv_t = 1.0 / (frames as f64);
+            for c in 0..MEL_BINS {
+                let mut sum = 0.0f64;
+                for t in 0..frames {
+                    sum += f64::from(col_major[t * MEL_BINS + c]);
+                }
+                let mean = sum * inv_t;
+                let mut sq = 0.0f64;
+                for t in 0..frames {
+                    let d = f64::from(col_major[t * MEL_BINS + c]) - mean;
+                    sq += d * d;
+                }
+                let std = (sq / denom_var).sqrt();
+                let inv_std = 1.0 / (std + 1e-5);
+                for t in 0..frames {
+                    let idx = t * MEL_BINS + c;
+                    col_major[idx] = ((f64::from(col_major[idx]) - mean) * inv_std) as f32;
+                }
+            }
+
+            for (idx, (&a, &b)) in row_major.iter().zip(col_major.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "frames={frames} idx={idx}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quantile_p99_p10_matches_full_sort_bit_exact() {
+        for &n in &[2usize, 3, 10, 11, 63, 64, 100, 101, 500] {
+            let mut vals: Vec<f32> = (0..n)
+                .map(|i| match i % 7 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => -12.5,
+                    _ => ((i as f32) * 1.73).sin() * 50.0,
+                })
+                .collect();
+
+            let mut sorted = vals.clone();
+            sorted.sort_by(f32::total_cmp);
+            let idx_hi = ((((n - 1) as f32) * 0.99).floor() as usize).min(n - 1);
+            let idx_lo = ((((n - 1) as f32) * 0.10).floor() as usize).min(n - 1);
+            let expected = (sorted[idx_hi], sorted[idx_lo]);
+
+            let got = quantile_p99_p10(&mut vals);
+            assert_eq!(got.0.to_bits(), expected.0.to_bits(), "n={n} p99 mismatch");
+            assert_eq!(got.1.to_bits(), expected.1.to_bits(), "n={n} p10 mismatch");
+        }
+    }
+
+    #[test]
+    fn packed_two_frame_fft_and_full_extract_parity_odd_and_even() {
+        let fb = synthetic_sparse_mel_filterbank();
+        let fe = AudioFrontend::new(&fb);
+
+        // Cover odd and even frame counts below, at, and above the Rayon threshold (64).
+        for &target_frames in &[2usize, 3, 15, 16, 17, 63, 64, 65, 127, 128] {
+            let pcm_len = target_frames * HOP_SAMPLES;
+            let pcm: Vec<f32> = (0..pcm_len)
+                .map(|i| {
+                    let t = i as f32 / (SAMPLE_RATE as f32);
+                    0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                        + 0.25 * (2.0 * std::f32::consts::PI * 1320.0 * t).cos()
+                })
+                .collect();
+
+            let opt = fe.extract(&pcm, &fb);
+            let naive = naive_extract_reference(&fe, &pcm, &fb);
+
+            assert_eq!(opt.frames, naive.frames);
+            assert_eq!(opt.is_silence, naive.is_silence);
+            assert!(
+                (opt.band_db_range - naive.band_db_range).abs() <= 1e-5,
+                "frames={target_frames}: band_db_range {} vs {}",
+                opt.band_db_range,
+                naive.band_db_range
+            );
+            assert_eq!(opt.mel.len(), naive.mel.len());
+            for (idx, (&a, &b)) in opt.mel.iter().zip(naive.mel.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-5,
+                    "frames={target_frames} idx={idx}: {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rayon_parallel_path_matches_sequential_bit_exact() {
+        let fb = synthetic_sparse_mel_filterbank();
+        let fe = AudioFrontend::new(&fb);
+
+        for &target_frames in &[63usize, 64, 65, 130] {
+            let pcm_len = target_frames * HOP_SAMPLES;
+            let pcm: Vec<f32> = (0..pcm_len)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.6 + ((i as f32) * 0.113).cos() * 0.2)
+                .collect();
+
+            let got = fe.extract(&pcm, &fb);
+
+            // Run the exact same packed FFT + sparse mel path sequentially without Rayon.
+            let n = pcm.len().max(WINDOW_SAMPLES);
+            let gain = compute_level_gain(&pcm, n);
+            let frames = n / HOP_SAMPLES;
+            let mut seq_mel = vec![0.0f32; frames * MEL_BINS];
+            let mut seq_db = vec![0.0f32; frames];
+            fe.process_frame_chunk(&pcm, gain, 0, &mut seq_mel, &mut seq_db);
+            cmvn_row_major(&mut seq_mel, frames);
+            let (hi, lo) = quantile_p99_p10(&mut seq_db);
+            let seq_range = hi - lo;
+
+            assert_eq!(got.frames, frames);
+            assert_eq!(got.band_db_range.to_bits(), seq_range.to_bits());
+            assert_eq!(got.is_silence, seq_range < 5.0);
+            for (idx, (&a, &b)) in got.mel.iter().zip(seq_mel.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "frames={target_frames} idx={idx}: parallel {a} vs sequential {b}"
+                );
+            }
+        }
     }
 }
