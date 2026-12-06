@@ -1,6 +1,6 @@
 # wyoming-whistle
 
-Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) STT server for Home Assistant using [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
+Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server for Home Assistant using [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
 
 - **Tiny `FROM scratch` image**: ~20 MB multi-arch (`amd64`/`arm64`) with `whistle.cact` baked in.
 - **Runtime SIMD**: AVX2+FMA, SSSE3/SSE4.1 (non-AVX CPUs like Celeron J4125), and ARM64 NEON/dotprod.
