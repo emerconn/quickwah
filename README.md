@@ -13,7 +13,7 @@ Compared to `faster-whisper` (OpenAI's Whisper), `quickwah` runs much faster usi
 
 ## Key Features
 
-- **Tiny & self-contained**: ~20 MB Docker image (`amd64` & `arm64`) with the model built in—no GPU required.
+- **Tiny & self-contained**: ~20 MB Docker image with the model built in—no GPU required.
 - **Runs on any CPU**: Fast on low-power NAS boxes, Raspberry Pis, and mini-PCs alike.
 - **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
 - **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
