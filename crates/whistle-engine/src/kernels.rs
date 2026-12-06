@@ -3939,6 +3939,11 @@ mod tests {
         let cond_u: Vec<f32> = (0..8 * 512).map(|_| rng.next_f32() * 0.25).collect();
 
         let sm_ref = hada_cond_v_scalar(&x, &cond_v);
+        let mut cu_ref = [0.0f32; 512];
+        hada_cond_u_scalar(&sm_ref, &cond_u, &mut cu_ref);
+        assert!(sm_ref.iter().all(|v| v.is_finite()));
+        assert!(cu_ref.iter().all(|v| v.is_finite()));
+
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Feature detected above.
@@ -3952,8 +3957,6 @@ mod tests {
                 );
             }
 
-            let mut cu_ref = [0.0f32; 512];
-            hada_cond_u_scalar(&sm_ref, &cond_u, &mut cu_ref);
             let mut cu_act = [0.0f32; 512];
             // SAFETY: Feature detected above.
             #[allow(unsafe_code)]
