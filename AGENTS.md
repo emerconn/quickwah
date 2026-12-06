@@ -23,7 +23,7 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 - **100% pure Rust**: zero Python, zero C/C++ FFI, zero OpenSSL (`rustls` / pure-Rust deps only). Keep `crates/whistle-engine` sync and network-free.
 - **Baseline x86-64 + runtime SIMD**: never add `-C target-cpu=native` or global AVX flags; binaries must run on non-AVX CPUs (e.g. Intel Celeron J4125) and use runtime SIMD dispatch (`AVX2+FMA`, `SSSE3/SSE4.1`, `ARM64 NEON/dotprod`).
 - **Lints**: workspace sets `unsafe_code = "warn"`, `clippy::all = "warn"`, and `clippy::pedantic = "warn"`; CI enforces `-D warnings`.
-- **Supply chain & secrets**: `cargo deny check` (`deny.toml`) and `gitleaks` CI must stay green. Never commit secrets or log `HA_TOKEN`.
+- **Supply chain & secrets**: `cargo deny check` (`.cargo/deny.toml`) and `gitleaks` CI must stay green. Never commit secrets or log `HA_TOKEN`.
 
 ## Commands
 
