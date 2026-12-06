@@ -45,25 +45,34 @@ services:
 
 ## Benchmarks
 
+Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All runs across `L=8`, `L=6`, `L=4`, burst, and live stream matched reference transcripts with **0 dropped words**.
+
 ### NAS — Intel Celeron J4125 (4-core x86-64, SSE4.1 / no AVX)
 
-End-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
-
-| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `emerconn/wyoming-whistle:v0.2.1` |
+| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `emerconn/wyoming-whistle:v0.3.0` |
 | --- | ---: | ---: |
-| Image size | 184 MB | **20.2 MB** (9.1× smaller) |
-| Startup (`docker run` → `describe`) | 1,444 ms | **355 ms** (4.1× faster) |
-| RSS (idle / post-request) | 56.9 / 65.5 MiB | **29.4 / 45.9 MiB** |
-| `jfk_short.wav` (3.75 s, burst) | 2,331 ms (1.6× RT) | **723 ms** (5.2× RT, 3.2× faster) |
-| `jfk.wav` (11.0 s, burst) | 7,348 ms (1.5× RT) | **2,433 ms** (4.5× RT, 3.0× faster) |
-| `jfk_short.wav` (3.75 s, live stream) | — | **715 ms** tail (1st chunk `+2.25 s`) |
-| `jfk.wav` (11.0 s, live stream) | — | **2,453 ms** tail (1st chunk `+2.25 s`) |
+| Image size | 184.1 MB | **19.8 MB** (9.3× smaller) |
+| Startup (`docker run` → `describe`) | 1,572 ms | **515 ms** (3.1× faster) |
+| RSS (idle / post-request) | 48.0 / 64.1 MiB | **29.2 / 45.9 MiB** |
+| `silence.wav` (1.0 s, silence gate) | 6.94 ms | **3.09 ms** (2.2× faster) |
+| `jfk_short.wav` (3.75 s, burst, `L=8`) | 2,148 ms (1.7× RT) | **714 ms** (5.3× RT, 3.0× faster) |
+| `jfk_short.wav` (3.75 s, `L=8` / `6` / `4`) | — | **714 / 618 / 557 ms** (5.3–6.7× RT) |
+| `jfk.wav` (11.0 s, burst, `L=8`) | 7,137 ms (1.5× RT) | **2,421 ms** (4.5× RT, 2.9× faster) |
+| `jfk.wav` (11.0 s, `L=8` / `6` / `4`) | — | **2,421 / 2,114 / 1,852 ms** (4.5–5.9× RT) |
+| `jfk_short.wav` (3.75 s, live stream) | — | **713 ms** tail (1st chunk `+2.30 s`) |
+| `jfk.wav` (11.0 s, live stream) | — | **2,450 ms** tail (1st chunk `+2.30 s`) |
 
 ### Desktop — AMD Ryzen 9 5950X (16-core x86-64, AVX2+FMA)
 
-| Metric | Rust `emerconn/wyoming-whistle:v0.2.1` |
-| --- | ---: |
-| `silence.wav` (1.0 s, silence gate) | **0.61 ms** |
-| `jfk_short.wav` (3.75 s, Docker E2E) | **168.8 ms** (22.2× RT) |
-| `jfk_short.wav` (3.75 s, `L=8` / `L=6` / `L=4`) | **183.5 / 158.6 / 142.0 ms** (20.4–26.4× RT) |
-| `jfk.wav` (11.0 s, `L=8`) | **522.0 ms** (21.1× RT) |
+| Metric | Python `arpena/whistle-wyoming:0.3.0` | Rust `emerconn/wyoming-whistle:v0.3.0` |
+| --- | ---: | ---: |
+| Image size *(Docker 29 unpacked)* | 268.0 MB | **37.2 MB** (7.2× smaller) |
+| Startup (`docker run` → `describe`) | 601 ms | **196 ms** (3.1× faster) |
+| RSS (idle / post-request) | 51.1 / 67.6 MiB | **33.6 / 51.8 MiB** |
+| `silence.wav` (1.0 s, silence gate) | 2.18 ms | **1.14 ms** (1.9× faster) |
+| `jfk_short.wav` (3.75 s, burst, `L=8`) | **75 ms** (49.8× RT) | 170 ms (22.0× RT) |
+| `jfk_short.wav` (3.75 s, `L=8` / `6` / `4`) | — | **170 / 182 / 166 ms** (20.6–22.6× RT) |
+| `jfk.wav` (11.0 s, burst, `L=8`) | 592 ms (18.6× RT) | **572 ms** (19.2× RT) |
+| `jfk.wav` (11.0 s, `L=8` / `6` / `4`) | — | **572 / 522 / 458 ms** (19.2–24.0× RT) |
+| `jfk_short.wav` (3.75 s, live stream) | — | **170 ms** tail (1st chunk `+2.10 s`) |
+| `jfk.wav` (11.0 s, live stream) | — | **526 ms** tail (1st chunk `+2.20 s`) |
