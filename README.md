@@ -75,11 +75,13 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`) comparing Py
 
 ### Decoder Layer Scaling (`WHISTLE_LAYERS`)
 
-Rust `v0.3.0` latency across decoder layer depths (0 dropped words at all depths; Python does not support layer tuning):
+Rust `v0.3.0` latency and CPU time across decoder layer depths (0 dropped words at all depths; startup time and memory are unchanged across layers; Python does not support layer tuning):
 
-| Hardware & Clip | `L=8` | `L=6` | `L=4` |
+| Hardware & Metric | `L=8` | `L=6` | `L=4` |
 | --- | ---: | ---: | ---: |
 | NAS — `jfk_short.wav` (3.75s, burst / live-stream) | 714 / 713 ms | 618 / 615 ms | **557 / 554 ms** |
 | NAS — `jfk.wav` (11s, burst / live-stream) | 2,421 / 2,450 ms | 2,114 / 2,159 ms | **1,852 / 1,941 ms** |
+| NAS — CPU time (3.75s / 11s) | 0.76 / 2.53 CPU-s | 0.66 / 2.24 CPU-s | **0.59 / 2.00 CPU-s** |
 | Desktop — `jfk_short.wav` (3.75s, burst / live-stream) | 170 / 170 ms | 182 / 141 ms | **166 / 127 ms** |
 | Desktop — `jfk.wav` (11s, burst / live-stream) | 572 / 526 ms | 522 / 473 ms | **458 / 472 ms** |
+| Desktop — CPU time (3.75s / 11s) | 0.35 / 1.12 CPU-s | 0.30 / 1.07 CPU-s | **0.28 / 0.97 CPU-s** |
