@@ -86,8 +86,10 @@ jobs:
             --force-color \
             --config "${RUNNER_TEMP}/opengrep-rules/rust" \
             --config "${RUNNER_TEMP}/opengrep-rules/dockerfile" \
-            --sarif-output "${RUNNER_TEMP}/opengrep.sarif" \
+            --sarif-output "${RUNNER_TEMP}/opengrep-raw.sarif" \
             crates Dockerfile
+          jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
+            "${RUNNER_TEMP}/opengrep-raw.sarif" > "${RUNNER_TEMP}/opengrep.sarif"
 
       - name: Upload SARIF results
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
