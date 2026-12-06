@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "quickwah"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "whistle-engine"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "criterion",
  "memmap2",
