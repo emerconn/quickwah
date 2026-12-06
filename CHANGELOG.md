@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.0](https://github.com/emerconn/quickwah/compare/v0.3.1...v0.4.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* Binary renamed from wyoming-whistle to quickwah and runtime environment variables renamed from WHISTLE_* to QUICKWAH_*.
+
+### Features
+
+* rename project and environment variables to quickwah ([#51](https://github.com/emerconn/quickwah/issues/51)) ([99baed0](https://github.com/emerconn/quickwah/commit/99baed0d72691540d8f5064a80082c6281ee236d)), closes [#34](https://github.com/emerconn/quickwah/issues/34)
+
+
+### Documentation
+
+* add CPU-seconds benchmarks for NAS and Desktop ([#46](https://github.com/emerconn/quickwah/issues/46)) ([19dffd0](https://github.com/emerconn/quickwah/commit/19dffd0526e8b42f188801f3eed938458ff2a66d))
+* add Git and PR workflow rule to AGENTS.md ([#55](https://github.com/emerconn/quickwah/issues/55)) ([0b694f4](https://github.com/emerconn/quickwah/commit/0b694f48dbc2d18a6efad716b6419b888dd415dd))
+* add memory reduction ratios and clean up NAS/Desktop tables ([#50](https://github.com/emerconn/quickwah/issues/50)) ([39b5747](https://github.com/emerconn/quickwah/commit/39b57470fd97794dcd5db3e691e067278746e82b))
+* add quickwah name origin to README ([#52](https://github.com/emerconn/quickwah/issues/52)) ([da555d5](https://github.com/emerconn/quickwah/commit/da555d597401ca5ce453dc7aa8b2b880adaa1dae))
+* add relative comparison ratios to Wyoming STT servers table ([#54](https://github.com/emerconn/quickwah/issues/54)) ([bdcd64b](https://github.com/emerconn/quickwah/commit/bdcd64b25b29fbb09415080dfa826764c3766173))
+* add subtle status icons and callout to README benchmarks ([#49](https://github.com/emerconn/quickwah/issues/49)) ([a1eaf77](https://github.com/emerconn/quickwah/commit/a1eaf77a76e26c591fe2ff3830b5b30d7f30d0e9))
+* add Wyoming STT server comparison table to README ([#48](https://github.com/emerconn/quickwah/issues/48)) ([ce6fc58](https://github.com/emerconn/quickwah/commit/ce6fc5874fd90f736538b7e45ea00ee874adef61))
+* move quickwah name origin above Quick Start ([#53](https://github.com/emerconn/quickwah/issues/53)) ([f91779e](https://github.com/emerconn/quickwah/commit/f91779e12a60be0578696b634a580a8e93cf6656))
+
 ## [0.3.1](https://github.com/emerconn/wyoming-whistle/compare/v0.3.0...v0.3.1) (2026-12-06)
 
 
