@@ -89,7 +89,7 @@ jobs:
             crates Dockerfile
 
       - name: Upload SARIF results
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: ${{ runner.temp }}/opengrep.sarif
           category: opengrep
@@ -110,4 +110,4 @@ jobs:
           persist-credentials: false
 
       - name: Run Zizmor
-        uses: zizmorcore/zizmor-action@v0.9.2
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
