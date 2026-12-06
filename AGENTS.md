@@ -7,7 +7,7 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 | Path | Responsibility |
 |---|---|
 | `crates/whistle-engine` | Pure-Rust Cactus Whistle inference engine (no async, no network, no FFI) |
-| `crates/wyoming-whistle` | Wyoming TCP STT server, live transcript streaming, optional Home Assistant WebSocket keyword biasing |
+| `crates/quickwah` | Wyoming TCP STT server, live transcript streaming, optional Home Assistant WebSocket keyword biasing |
 | `docs/WHISTLE_SPEC.md` | Byte-level `.cact` container, CQ2/CQ4 math, encoder/decoder/mHC/engram spec, 2-pass streaming, and golden fixture contract |
 | `scripts/generate_golden.py` | Dev-only Python oracle script (`cactus-compute`) for regenerating `tests/fixtures/` (never used at runtime) |
 
@@ -34,8 +34,8 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 | Test | `cargo test --workspace` |
 | Dependency / license audit | `cargo deny check` |
 | Secret scan | `gitleaks git --redact -c .github/gitleaks.toml .` |
-| Static musl build (`amd64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin wyoming-whistle --target x86_64-unknown-linux-musl` |
-| Static musl build (`arm64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin wyoming-whistle --target aarch64-unknown-linux-musl` |
+| Static musl build (`amd64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin quickwah --target x86_64-unknown-linux-musl` |
+| Static musl build (`arm64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin quickwah --target aarch64-unknown-linux-musl` |
 | Release | Push an annotated/lightweight `vX.Y.Z` tag (`.github/workflows/release.yaml` builds musl tarballs + `SHA256SUMS`, pushes multi-arch GHCR images after smoke-testing, and publishes the GitHub Release) |
 
 ## Rust LSP (`agent-lsp`)

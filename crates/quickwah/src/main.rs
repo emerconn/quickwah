@@ -7,16 +7,16 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use clap::Parser;
+use quickwah::ha_keywords::{HaSyncConfig, clean_and_dedupe_keywords, run_sync_loop};
+use quickwah::wyoming::{
+    ServerState, ServerStreamConfig, WhistleTranscriber, parse_wyoming_uri, run_server,
+};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use whistle_engine::{
     Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, StreamConfig, WhistleModel,
-};
-use wyoming_whistle::ha_keywords::{HaSyncConfig, clean_and_dedupe_keywords, run_sync_loop};
-use wyoming_whistle::wyoming::{
-    ServerState, ServerStreamConfig, WhistleTranscriber, parse_wyoming_uri, run_server,
 };
 
 /// Minimum allowed interim streaming decode interval in milliseconds.
@@ -27,7 +27,7 @@ const DEFAULT_STREAM_INTERVAL_MS: u64 = 1000;
 
 /// Pure-Rust Wyoming STT server powered by Cactus Whistle.
 #[derive(Parser)]
-#[command(name = "wyoming-whistle", version, about)]
+#[command(name = "quickwah", version, about)]
 struct Args {
     /// Wyoming server bind URI (e.g. `tcp://0.0.0.0:10300`).
     #[arg(long, env = "WYOMING_URI", default_value = "tcp://0.0.0.0:10300")]
@@ -36,26 +36,26 @@ struct Args {
     /// Path to the `whistle.cact` model weights file.
     #[arg(
         long,
-        env = "WHISTLE_MODEL_PATH",
+        env = "QUICKWAH_MODEL_PATH",
         default_value = "/models/whistle.cact"
     )]
     model: PathBuf,
 
     /// Optional forced ISO 639-1 language (`en|de|fr|es|it|nl|pl`) to skip language-ID latency.
-    #[arg(long, env = "WHISTLE_LANGUAGE")]
+    #[arg(long, env = "QUICKWAH_LANGUAGE")]
     language: Option<Language>,
 
     /// Number of decoder layers to execute (`2..=8`).
     #[arg(
         long,
-        env = "WHISTLE_LAYERS",
+        env = "QUICKWAH_LAYERS",
         default_value_t = MAX_DECODER_LAYERS as u8,
         value_parser = clap::value_parser!(u8).range(MIN_DECODER_LAYERS as i64..=MAX_DECODER_LAYERS as i64)
     )]
     layers: u8,
 
     /// Optional Rayon worker thread count for inference.
-    #[arg(long, env = "WHISTLE_THREADS")]
+    #[arg(long, env = "QUICKWAH_THREADS")]
     threads: Option<NonZeroUsize>,
 
     /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
@@ -67,21 +67,21 @@ struct Args {
     ha_token: Option<String>,
 
     /// Interval in seconds between Home Assistant keyword refreshes.
-    #[arg(long, env = "WHISTLE_REFRESH_SECS", default_value_t = 3600)]
+    #[arg(long, env = "QUICKWAH_REFRESH_SECS", default_value_t = 3600)]
     ha_refresh_secs: u64,
 
     /// Optional comma-separated extra keywords to bias during beam search.
-    #[arg(long, env = "WHISTLE_EXTRA_KEYWORDS", value_delimiter = ',')]
+    #[arg(long, env = "QUICKWAH_EXTRA_KEYWORDS", value_delimiter = ',')]
     extra_keywords: Vec<String>,
 
     /// Maximum concurrent inference requests (defaults to 1 for low-power CPUs).
-    #[arg(long, env = "WHISTLE_MAX_CONCURRENT", default_value = "1")]
+    #[arg(long, env = "QUICKWAH_MAX_CONCURRENT", default_value = "1")]
     max_concurrent: NonZeroUsize,
 
     /// Interim streaming decode cadence in milliseconds (must be >= 250).
     #[arg(
         long,
-        env = "WHISTLE_STREAM_INTERVAL_MS",
+        env = "QUICKWAH_STREAM_INTERVAL_MS",
         default_value_t = DEFAULT_STREAM_INTERVAL_MS,
         value_parser = clap::value_parser!(u64).range(MIN_STREAM_INTERVAL_MS..)
     )]
@@ -94,7 +94,7 @@ struct Args {
     /// Enable or disable Wyoming transcript streaming via environment variable (`true`/`false`).
     #[arg(
         long = "streaming",
-        env = "WHISTLE_STREAMING",
+        env = "QUICKWAH_STREAMING",
         default_value_t = true,
         action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new(),
@@ -167,7 +167,7 @@ async fn main() -> Result<()> {
         extra_keywords = extra_keywords.len(),
         ha_sync_enabled = ha_config.is_some(),
         ha_refresh_secs = args.ha_refresh_secs,
-        "starting wyoming-whistle"
+        "starting quickwah"
     );
 
     let model = Arc::new(
@@ -259,26 +259,25 @@ mod tests {
 
     #[test]
     fn cli_streaming_defaults_and_flags() {
-        let defaults = Args::try_parse_from(["wyoming-whistle"]).unwrap();
+        let defaults = Args::try_parse_from(["quickwah"]).unwrap();
         assert!(defaults.streaming_enabled());
         assert_eq!(defaults.stream_interval_ms, 1000);
         let cfg = defaults.server_stream_config();
         assert!(cfg.enabled);
         assert_eq!(cfg.engine.step_interval_ms, 1000);
 
-        let disabled = Args::try_parse_from(["wyoming-whistle", "--no-streaming"]).unwrap();
+        let disabled = Args::try_parse_from(["quickwah", "--no-streaming"]).unwrap();
         assert!(!disabled.streaming_enabled());
         assert!(!disabled.server_stream_config().enabled);
 
         let custom_interval =
-            Args::try_parse_from(["wyoming-whistle", "--stream-interval-ms", "250"]).unwrap();
+            Args::try_parse_from(["quickwah", "--stream-interval-ms", "250"]).unwrap();
         assert_eq!(custom_interval.stream_interval_ms, 250);
 
-        let too_low = Args::try_parse_from(["wyoming-whistle", "--stream-interval-ms", "249"]);
+        let too_low = Args::try_parse_from(["quickwah", "--stream-interval-ms", "249"]);
         assert!(too_low.is_err());
 
-        let streaming_false =
-            Args::try_parse_from(["wyoming-whistle", "--streaming", "false"]).unwrap();
+        let streaming_false = Args::try_parse_from(["quickwah", "--streaming", "false"]).unwrap();
         assert!(!streaming_false.streaming_enabled());
     }
 }

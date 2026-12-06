@@ -520,7 +520,7 @@ uv pip install --python /tmp/cactus-venv/bin/python cactus-compute
 
 1. **Capability advertisement (`info` event)**:
    - `supports_transcript_streaming: bool` lives on **`AsrProgram`** (`asr[0].supports_transcript_streaming`, sibling of `name`, `models`, etc., NOT on `AsrModel`).
-   - Set to `true` by default; set to `false` when `--no-streaming` / `WHISTLE_STREAMING=false` is configured.
+   - Set to `true` by default; set to `false` when `--no-streaming` / `QUICKWAH_STREAMING=false` is configured.
 2. **Event schemas** (`wyoming.asr`):
    - `transcript-start`: `{"type": "transcript-start", "data": {"language": "en", "context": {...}}}` — both `language` and `context` are optional (omit `"data"` if empty). Echo `context` from client's `transcribe` event if provided.
    - `transcript-chunk`: `{"type": "transcript-chunk", "data": {"text": "<cumulative text so far>"}}` — `text` is required and carries the **entire transcript so far** (replaces previous chunk, NOT an additive delta). Optional `language` / `context`.
@@ -528,7 +528,7 @@ uv pip install --python /tmp/cactus-venv/bin/python cactus-compute
    - `transcript-stop`: `{"type": "transcript-stop"}` — empty `data`, marks end of the streaming transcript sequence.
 3. **Wire lifecycle**:
    - **Streaming enabled**: Client sends `transcribe` (opt) -> `audio-start` -> `audio-chunk`* -> `audio-stop`. Server emits `transcript-start` (lazily before first chunk or before final `transcript`) -> `transcript-chunk`* (each time committed text advances, deduplicated) -> (on `audio-stop`) `transcript` -> `transcript-stop`.
-   - **Streaming disabled (`--no-streaming` / `WHISTLE_STREAMING=false`)**: `info` advertises `supports_transcript_streaming: false`; server buffers audio and emits only `transcript` on `audio-stop` (`v0.1.0` behavior).
+   - **Streaming disabled (`--no-streaming` / `QUICKWAH_STREAMING=false`)**: `info` advertises `supports_transcript_streaming: false`; server buffers audio and emits only `transcript` on `audio-stop` (`v0.1.0` behavior).
    - **Home Assistant compatibility**: HA's `wyoming/stt.py` sends all `audio-chunk`s then `audio-stop`, then reads events until `Transcript.is_type(event.type)`. Emitting a small number of `transcript-chunk`s (only on confirmed word growth) keeps buffered TCP writes tiny (<2 KB), and sending `transcript` before `transcript-stop` guarantees both legacy HA and streaming-aware clients work seamlessly.
 
 ### 9.2 Cactus Whistle 2-Pass Streaming Algorithm
@@ -594,9 +594,9 @@ impl StreamSession {
 }
 ```
 
-### 9.4 CLI / Environment Tunables (`wyoming-whistle`)
+### 9.4 CLI / Environment Tunables (`quickwah`)
 
 | CLI Flag | Env Var | Default | Notes |
 |---|---|---|---|
-| `--stream-interval-ms <MS>` | `WHISTLE_STREAM_INTERVAL_MS` | `1000` | Interim decode cadence in ms (`>= 250`). |
-| `--no-streaming` | `WHISTLE_STREAMING` | `true` (streaming on) | `WHISTLE_STREAMING=false` or `--no-streaming` disables streaming and sets `supports_transcript_streaming: false`. |
+| `--stream-interval-ms <MS>` | `QUICKWAH_STREAM_INTERVAL_MS` | `1000` | Interim decode cadence in ms (`>= 250`). |
+| `--no-streaming` | `QUICKWAH_STREAMING` | `true` (streaming on) | `QUICKWAH_STREAMING=false` or `--no-streaming` disables streaming and sets `supports_transcript_streaming: false`. |
