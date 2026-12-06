@@ -51,40 +51,25 @@ services:
 ## Benchmarks
 
 > [!NOTE]
-> Measured end-to-end over Wyoming TCP (`QUICKWAH_LANGUAGE=en`, `L=8`) comparing `arpena/whistle-wyoming:0.3.0` (Python wrapper around Cactus Compute's native C++ `libcactus` engine) vs pure-Rust `emerconn/quickwah:v0.5.0`.
-> - **Faster than native C++ `libcactus`**: **6.8–15.7× faster** on AVX2+FMA desktop and **16.5–19.0× faster** on non-AVX Celeron J4125 with zero C/C++ FFI
-> - **Image size**: **19.9 MB** vs 184.1 MB (**9.2× smaller**, weights baked in)
+> Measured end-to-end over Wyoming TCP (`QUICKWAH_LANGUAGE=en`, `L=8`) on pure-Rust `emerconn/quickwah:v0.5.0` (`FROM scratch`, **19.9 MB** image with `whistle.cact` baked in).
 > - **Accuracy**: ✅ **0 dropped words** across all runs (`L=8`, `L=6`, `L=4`, burst, and live-stream)
 
-### NAS — Intel Celeron J4125 (4-core x86-64, SSE4.1 / no AVX)
+### NAS & Desktop (`L=8`, `v0.5.0`)
 
-| Metric | Python `0.3.0` | Rust `v0.5.0` |
+| Metric | NAS — Celeron J4125 (4-core, SSE4.1 / no AVX) | Desktop — Ryzen 9 5950X (16-core, AVX2+FMA) |
 | --- | ---: | ---: |
-| Startup (`docker run` → `describe`) | 1,572 ms | **413 ms** (3.8× faster) |
-| Memory (idle / post-request) | 48.0 / 64.1 MiB | **31.5 / 52.8 MiB** (1.2–1.5× less) |
-| CPU time (3.75s / 11s) | 6.43 / 20.00 CPU-s | **0.33 / 1.13 CPU-s** (17.7–19.7× less) |
-| `silence.wav` (1s) | 6.94 ms | **0.80 ms** (8.7× faster) |
-| `jfk_short.wav` (3.75s, burst) | 2,148 ms (1.7× RT) | **113 ms** (33.1× RT, 19.0× faster) |
-| `jfk.wav` (11s, burst) | 7,137 ms (1.5× RT) | **433 ms** (25.4× RT, 16.5× faster) |
-| Live-stream tail (3.75s / 11s) | *not supported* | **114 ms / 380 ms** (`≤ burst`) |
-| Live-stream tail + 1.0s VAD silence (`--reuse-encoder-on-silence`) | *not supported* | **150 ms / 268 ms** (1.49–1.51× faster vs off) |
-
-### Desktop — AMD Ryzen 9 5950X (16-core x86-64, AVX2+FMA)
-
-| Metric | Python `0.3.0` | Rust `v0.5.0` |
-| --- | ---: | ---: |
-| Startup (`docker run` → `describe`) | 601 ms | **192 ms** (3.1× faster) |
-| Memory (idle / post-request) | 51.1 / 67.6 MiB | **35.8 / 58.3 MiB** (1.2–1.4× less) |
-| CPU time (3.75s / 11s) | 0.34 / 3.93 CPU-s | **0.07 / 0.21 CPU-s** (5.0–18.7× less) |
-| `silence.wav` (1s) | 2.18 ms | **0.20 ms** (10.9× faster) |
-| `jfk_short.wav` (3.75s, burst) | 75 ms (49.8× RT) | **11.1 ms** (338× RT, 6.8× faster) |
-| `jfk.wav` (11s, burst) | 592 ms (18.6× RT) | **37.6 ms** (293× RT, 15.7× faster) |
-| Live-stream tail (3.75s / 11s) | *not supported* | **13.3 ms / 41.2 ms** |
-| Live-stream tail + 1.0s VAD silence (`--reuse-encoder-on-silence`) | *not supported* | **11.2 ms / 24.1 ms** (1.48–1.50× faster vs off) |
+| Startup (`docker run` → `describe`) | **413 ms** | **192 ms** |
+| Memory (idle / post-request) | **31.5 / 52.8 MiB** | **35.8 / 58.3 MiB** |
+| CPU time (3.75s / 11s) | **0.33 / 1.13 CPU-s** | **0.07 / 0.21 CPU-s** |
+| `silence.wav` (1s) | **0.80 ms** | **0.20 ms** |
+| `jfk_short.wav` (3.75s, burst) | **113 ms** (33.1× RT) | **11.1 ms** (338× RT) |
+| `jfk.wav` (11s, burst) | **433 ms** (25.4× RT) | **37.6 ms** (293× RT) |
+| Live-stream tail (3.75s / 11s) | **114 ms / 380 ms** (`≤ burst`) | **13.3 ms / 41.2 ms** |
+| Live-stream tail + 1.0s VAD silence (`--reuse-encoder-on-silence`) | **150 ms / 268 ms** | **11.2 ms / 24.1 ms** |
 
 ### Decoder Layer Scaling (`QUICKWAH_LAYERS`)
 
-Rust `v0.5.0` latency and CPU time across decoder layer depths (0 dropped words at all depths; startup time and memory are unchanged across layers; Python does not support layer tuning):
+`quickwah` `v0.5.0` latency and CPU time across decoder layer depths (0 dropped words at all depths; startup time and memory are unchanged across layers):
 
 | Hardware & Metric | `L=8` | `L=6` | `L=4` |
 | --- | ---: | ---: | ---: |
@@ -109,3 +94,5 @@ Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s
 | `whisper.cpp` (`base` / `small`) | ~1.5–5s (~13–44× slower) | ~4–18 CPU-s (~12–55× more) | ~100–250 MB (~5–13× larger) | ~150–400 MiB (~3–8× more) | ⚠️ Usually no | ❌ |
 | `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s (~2.6–8× slower) | ~1–3 CPU-s (~3–9× more) | ~200–400 MB (~10–20× larger) | ~150–400 MiB (~3–8× more) | ⚠️ Model-dependent | ❌ |
 | `wyoming-vosk` | ~0.2–0.5s (~1.8–4.4× slower) | ~0.3–0.8 CPU-s (comparable–2.5× more) | ~150–300 MB (~8–15× larger) | ~100–200 MiB (~2–4× more) | ✅ | ⚠️ Limited |
+
+> Directly compared to `arpena/whistle-wyoming:0.3.0` (Python wrapper around Cactus Compute's native C++ `libcactus` engine), pure-Rust `quickwah` is **16.5–19.0× faster** on Celeron J4125 (`113 ms` vs `2,148 ms` on 3.75s; `433 ms` vs `7,137 ms` on 11s; `413 ms` vs `1,572 ms` startup; `17.7–19.7×` less CPU) and **6.8–15.7× faster** on Ryzen 9 5950X (`11.1 ms` vs `75 ms` on 3.75s; `37.6 ms` vs `592 ms` on 11s; `192 ms` vs `601 ms` startup; `5.0–18.7×` less CPU), with zero C/C++ FFI.
