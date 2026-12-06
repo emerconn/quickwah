@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+  issues:
+    types:
+      - edited
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -26,6 +29,10 @@ permissions: {}
 jobs:
   renovate:
     name: Renovate
+    if: >-
+      github.event_name != 'issues' ||
+      (github.event.issue.title == 'Dependency Dashboard' &&
+       github.event.sender.login == github.repository_owner)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
