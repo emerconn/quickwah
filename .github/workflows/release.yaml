@@ -71,7 +71,7 @@ jobs:
         env:
           # Baseline x86-64 on amd64 (no -C target-cpu=native or global AVX flags)
           # so the binary runs on Celeron J4125 while using runtime SIMD dispatch.
-          RUSTFLAGS: "-C target-feature=+crt-static"
+          RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
         run: |
           set -euo pipefail
           cargo build --release --locked --bin wyoming-whistle --target "${{ matrix.target }}"
