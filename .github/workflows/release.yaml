@@ -15,7 +15,7 @@ env:
 
 jobs:
   build-and-push:
-    name: Build & Push [${{ matrix.arch }}]
+    name: Build & Push [${{ matrix.label }}]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -29,10 +29,12 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             arch: amd64
+            label: AMD64
             platform: linux/amd64
           - os: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
             arch: arm64
+            label: ARM64
             platform: linux/arm64
     steps:
       - uses: actions/checkout@v7
