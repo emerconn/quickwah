@@ -37,7 +37,7 @@ services:
 | `--model` | `QUICKWAH_MODEL_PATH` | `/models/whistle.cact` | Path to `whistle.cact` |
 | `--language` | `QUICKWAH_LANGUAGE` | *(auto)* | Force language (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) |
 | `--layers` | `QUICKWAH_LAYERS` | `8` | Decoder layers (`2..=8`) |
-| `--threads` | `QUICKWAH_THREADS` | *(auto)* | Inference thread count |
+| `--threads` | `QUICKWAH_THREADS` | *(auto, max 8)* | Inference thread count |
 | `--ha-url` | `HA_URL` | *(none)* | Home Assistant URL (`http`/`https`/`ws`/`wss`) |
 | `--ha-token` | `HA_TOKEN` | *(none)* | Home Assistant long-lived token |
 | `--ha-refresh-secs` | `QUICKWAH_REFRESH_SECS` | `3600` | Entity keyword refresh interval (s) |

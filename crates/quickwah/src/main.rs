@@ -25,6 +25,29 @@ const MIN_STREAM_INTERVAL_MS: u64 = 250;
 /// Default interim streaming decode interval in milliseconds.
 const DEFAULT_STREAM_INTERVAL_MS: u64 = 1000;
 
+/// Maximum default Rayon worker threads when `--threads` / `QUICKWAH_THREADS` is unset.
+///
+/// Caps auto-detected parallelism at 8 to match Whistle's 5-beam decoder and 8-chunk
+/// LM head without incurring cross-CCX/NUMA overhead on high-core CPUs.
+const MAX_DEFAULT_THREADS: usize = 8;
+
+/// Resolves the effective Rayon worker thread count from an optional user override
+/// and the detected host parallelism.
+const fn resolve_thread_count(explicit: Option<NonZeroUsize>, available: usize) -> usize {
+    match explicit {
+        Some(n) => n.get(),
+        None => {
+            if available == 0 {
+                1
+            } else if available > MAX_DEFAULT_THREADS {
+                MAX_DEFAULT_THREADS
+            } else {
+                available
+            }
+        }
+    }
+}
+
 /// Pure-Rust Wyoming STT server powered by Cactus Whistle.
 #[derive(Parser)]
 #[command(name = "quickwah", version, about)]
@@ -54,7 +77,7 @@ struct Args {
     )]
     layers: u8,
 
-    /// Optional Rayon worker thread count for inference.
+    /// Optional Rayon worker thread count for inference (defaults to available CPUs, capped at 8).
     #[arg(long, env = "QUICKWAH_THREADS")]
     threads: Option<NonZeroUsize>,
 
@@ -126,12 +149,12 @@ async fn main() -> Result<()> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
-    if let Some(num_threads) = args.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(num_threads.get())
-            .build_global()
-            .context("failed to configure Rayon global thread pool")?;
-    }
+    let available_threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let num_threads = resolve_thread_count(args.threads, available_threads);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .build_global()
+        .context("failed to configure Rayon global thread pool")?;
 
     let bind_addr = parse_wyoming_uri(&args.uri)?;
     let stream_config = args.server_stream_config();
@@ -160,7 +183,7 @@ async fn main() -> Result<()> {
         model = %args.model.display(),
         language = ?args.language,
         layers = args.layers,
-        threads = ?args.threads,
+        threads = num_threads,
         max_concurrent = args.max_concurrent,
         streaming = stream_config.enabled,
         stream_interval_ms = stream_config.engine.step_interval_ms,
@@ -279,5 +302,19 @@ mod tests {
 
         let streaming_false = Args::try_parse_from(["quickwah", "--streaming", "false"]).unwrap();
         assert!(!streaming_false.streaming_enabled());
+    }
+
+    #[test]
+    fn resolve_thread_count_caps_default_and_honors_override() {
+        assert_eq!(resolve_thread_count(None, 0), 1);
+        assert_eq!(resolve_thread_count(None, 1), 1);
+        assert_eq!(resolve_thread_count(None, 4), 4);
+        assert_eq!(resolve_thread_count(None, 8), 8);
+        assert_eq!(resolve_thread_count(None, 16), 8);
+        assert_eq!(resolve_thread_count(None, 32), 8);
+
+        assert_eq!(resolve_thread_count(NonZeroUsize::new(1), 16), 1);
+        assert_eq!(resolve_thread_count(NonZeroUsize::new(5), 32), 5);
+        assert_eq!(resolve_thread_count(NonZeroUsize::new(16), 32), 16);
     }
 }

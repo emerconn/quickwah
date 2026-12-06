@@ -2,8 +2,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rayon::prelude::*;
+
 use crate::cact::{CactModel, LANG_TOKEN_BASE, TEXT_VOCAB_SIZE};
-use crate::decoder::{DecoderWorkspace, LogitMode, active_layers_for_depth, decoder_step};
+use crate::decoder::{
+    DecoderWorkspace, LogitMode, active_layers_for_depth, decoder_step, decoder_step_serial,
+};
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::log_softmax_inplace;
 use crate::keywords::{KeywordAutomaton, KeywordState};
@@ -164,7 +168,7 @@ pub fn beam_search_with_config(
             bos_id,
             0,
             LogitMode::None,
-            &mut ws.scratch,
+            &mut ws.scratches[0],
         );
         let idx = Language::ALL
             .iter()
@@ -180,14 +184,14 @@ pub fn beam_search_with_config(
             bos_id,
             0,
             LogitMode::LanguageOnly,
-            &mut ws.scratch,
+            &mut ws.scratches[0],
         );
         let lang_count = Language::ALL
             .len()
             .min(model.header.vocab - TEXT_VOCAB_SIZE);
         let mut best_idx = 0usize;
         let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in ws.scratch.logits[..lang_count].iter().enumerate() {
+        for (i, &v) in ws.scratches[0].logits[..lang_count].iter().enumerate() {
             if v > best_val {
                 best_val = v;
                 best_idx = i;
@@ -209,6 +213,7 @@ pub fn beam_search_with_config(
     });
     let mut next_beams = Vec::with_capacity(width);
     let mut proposals = Vec::with_capacity(width * PER_BEAM);
+    let mut beam_tops = vec![[(f64::NEG_INFINITY, 0u32, KeywordState::default()); PER_BEAM]; width];
 
     let mut finished = 0usize;
     let mut best_score = f64::NEG_INFINITY;
@@ -230,30 +235,74 @@ pub fn beam_search_with_config(
         };
 
         // 1. Advance each live beam by one step and collect top-6 text-token proposals.
-        for (beam_idx, beam) in beams.iter().enumerate() {
-            check_cancelled(cancel)?;
-            decoder_step(
-                model,
-                &active_layers,
-                cross,
-                &mut cur_caches[beam.cache_slot],
-                beam.next_input,
-                pos,
-                LogitMode::TextOnly,
-                &mut ws.scratch,
-            );
-            let text_logits = &mut ws.scratch.logits[..TEXT_VOCAB_SIZE];
-            log_softmax_inplace(text_logits);
+        let n = beams.len();
+        if n > 1 && rayon::current_num_threads() > 1 {
+            for (beam_idx, beam) in beams.iter().enumerate() {
+                debug_assert_eq!(beam.cache_slot, beam_idx);
+            }
+            beams
+                .par_iter()
+                .zip(cur_caches[..n].par_iter_mut())
+                .zip(ws.scratches[..n].par_iter_mut())
+                .zip(beam_tops[..n].par_iter_mut())
+                .try_for_each(|(((beam, cache), scratch), top_out)| -> Result<()> {
+                    check_cancelled(cancel)?;
+                    decoder_step_serial(
+                        model,
+                        &active_layers,
+                        cross,
+                        cache,
+                        beam.next_input,
+                        pos,
+                        LogitMode::TextOnly,
+                        scratch,
+                    );
+                    let text_logits = &mut scratch.logits[..TEXT_VOCAB_SIZE];
+                    log_softmax_inplace(text_logits);
+                    *top_out = top_k_candidates(text_logits, beam.score, keywords, beam.kw_state);
+                    Ok(())
+                })?;
 
-            let top = top_k_candidates(text_logits, beam.score, keywords, beam.kw_state);
-            for (score, token, kw_state) in top {
-                if score.is_finite() {
-                    proposals.push(Proposal {
-                        beam_idx,
-                        token,
-                        score,
-                        kw_state,
-                    });
+            // Merge in deterministic `0..n` beam order for bit-exact parity with serial.
+            for (beam_idx, top) in beam_tops[..n].iter().enumerate() {
+                for &(score, token, kw_state) in top {
+                    if score.is_finite() {
+                        proposals.push(Proposal {
+                            beam_idx,
+                            token,
+                            score,
+                            kw_state,
+                        });
+                    }
+                }
+            }
+        } else {
+            let scratch = &mut ws.scratches[0];
+            for (beam_idx, beam) in beams.iter().enumerate() {
+                check_cancelled(cancel)?;
+                decoder_step(
+                    model,
+                    &active_layers,
+                    cross,
+                    &mut cur_caches[beam.cache_slot],
+                    beam.next_input,
+                    pos,
+                    LogitMode::TextOnly,
+                    scratch,
+                );
+                let text_logits = &mut scratch.logits[..TEXT_VOCAB_SIZE];
+                log_softmax_inplace(text_logits);
+
+                let top = top_k_candidates(text_logits, beam.score, keywords, beam.kw_state);
+                for (score, token, kw_state) in top {
+                    if score.is_finite() {
+                        proposals.push(Proposal {
+                            beam_idx,
+                            token,
+                            score,
+                            kw_state,
+                        });
+                    }
                 }
             }
         }

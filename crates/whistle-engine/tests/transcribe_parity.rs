@@ -261,3 +261,61 @@ fn transcribe_dynamic_depth_ladder() {
         assert_ne!(res.text.trim(), "");
     }
 }
+
+#[test]
+fn beam_search_serial_vs_parallel_bit_exact_parity() {
+    let root = repo_root();
+    let model_path = root.join("models/whistle.cact");
+    if !model_path.is_file() {
+        eprintln!("skipping: {} not present", model_path.display());
+        return;
+    }
+
+    let model = WhistleModel::from_file(&model_path).expect("load whistle.cact");
+    let pool_1t = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("build 1T rayon pool");
+    let pool_5t = rayon::ThreadPoolBuilder::new()
+        .num_threads(5)
+        .build()
+        .expect("build 5T rayon pool");
+
+    let kw_jfk =
+        Arc::new(model.compile_keywords(&["fellow Americans".to_owned(), "country".to_owned()]));
+
+    let fixtures = [
+        ("jfk_short.wav", None),
+        ("jfk_short.wav", Some(Arc::clone(&kw_jfk))),
+        ("jfk.wav", None),
+        ("jfk.wav", Some(kw_jfk)),
+    ];
+
+    let mut ws_1t = model.new_workspace();
+    let mut ws_5t = model.new_workspace();
+
+    for (wav_name, keywords) in fixtures {
+        let pcm = read_wav_f32(&root.join("tests/fixtures").join(wav_name));
+        let opts = TranscribeOptions {
+            keywords,
+            ..TranscribeOptions::default()
+        };
+
+        let res_1t = pool_1t
+            .install(|| model.transcribe(&pcm, &opts, &mut ws_1t))
+            .expect("1T transcribe");
+        let res_5t = pool_5t
+            .install(|| model.transcribe(&pcm, &opts, &mut ws_5t))
+            .expect("5T transcribe");
+
+        assert_eq!(
+            res_1t.language, res_5t.language,
+            "language mismatch on {wav_name}"
+        );
+        assert_eq!(
+            res_1t.tokens, res_5t.tokens,
+            "token sequence mismatch on {wav_name}"
+        );
+        assert_eq!(res_1t.text, res_5t.text, "text mismatch on {wav_name}");
+    }
+}
