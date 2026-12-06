@@ -4,7 +4,7 @@ Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server 
 
 - **Tiny image**: `FROM scratch` ~20 MB multi-arch with `whistle.cact` baked in.
 - **Runtime SIMD**: AVX2+FMA, SSSE3/SSE4.1 (non-AVX CPUs like Celeron J4125), and ARM64 NEON/dotprod.
-- **Live streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, and `--no-streaming` batch mode.
+- **Live-streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, and `--no-streaming` batch mode.
 - **Keyword biasing**: Optional Home Assistant WebSocket entity sync + custom keywords.
 
 ## Quick Start
@@ -40,12 +40,12 @@ services:
 | `--extra-keywords` | `WHISTLE_EXTRA_KEYWORDS` | *(none)* | Comma-separated extra bias keywords |
 | `--max-concurrent` | `WHISTLE_MAX_CONCURRENT` | `1` | Max concurrent requests |
 | `--stream-interval-ms` | `WHISTLE_STREAM_INTERVAL_MS` | `1000` | Interim decode interval in ms (`>= 250`) |
-| `--no-streaming` | `WHISTLE_STREAMING` | `true` | Disable live streaming (`false`) |
+| `--no-streaming` | `WHISTLE_STREAMING` | `true` | Disable live-streaming (`false`) |
 | — | `RUST_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
 
 ## Benchmarks
 
-Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All runs across `L=8`, `L=6`, `L=4`, burst, and live stream matched reference transcripts with **0 dropped words**.
+Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All runs across `L=8`, `L=6`, `L=4`, burst, and live-stream matched reference transcripts with **0 dropped words**.
 
 ### NAS — Intel Celeron J4125 (4-core x86-64, SSE4.1 / no AVX)
 
@@ -59,8 +59,8 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All
 | `jfk_short.wav` (3.75s, burst, `L=6` / `4`) | *not supported* | **618 / 557 ms** (6.1–6.7× RT) |
 | `jfk.wav` (11s, burst, `L=8`) | 7,137 ms (1.5× RT) | **2,421 ms** (4.5× RT, 2.9× faster) |
 | `jfk.wav` (11s, burst, `L=6` / `4`) | *not supported* | **2,114 / 1,852 ms** (5.2–5.9× RT) |
-| `jfk_short.wav` (3.75s, live stream, `L=8` / `6` / `4`) | *not supported* | **713 / 615 / 554 ms** tail (1st chunk `+2.30s`) |
-| `jfk.wav` (11s, live stream, `L=8` / `6` / `4`) | *not supported* | **2,450 / 2,159 / 1,941 ms** tail (1st chunk `+2.30s`) |
+| `jfk_short.wav` (3.75s, live-stream, `L=8` / `6` / `4`) | *not supported* | **713 / 615 / 554 ms** tail (1st chunk `+2.30s`) |
+| `jfk.wav` (11s, live-stream, `L=8` / `6` / `4`) | *not supported* | **2,450 / 2,159 / 1,941 ms** tail (1st chunk `+2.30s`) |
 
 ### Desktop — AMD Ryzen 9 5950X (16-core x86-64, AVX2+FMA)
 
@@ -74,5 +74,5 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All
 | `jfk_short.wav` (3.75s, burst, `L=6` / `4`) | *not supported* | **182 / 166 ms** (20.6–22.6× RT) |
 | `jfk.wav` (11s, burst, `L=8`) | 592 ms (18.6× RT) | **572 ms** (19.2× RT) |
 | `jfk.wav` (11s, burst, `L=6` / `4`) | *not supported* | **522 / 458 ms** (21.1–24.0× RT) |
-| `jfk_short.wav` (3.75s, live stream, `L=8` / `6` / `4`) | *not supported* | **170 / 141 / 127 ms** tail (1st chunk `+2.10–2.30s`) |
-| `jfk.wav` (11s, live stream, `L=8` / `6` / `4`) | *not supported* | **526 / 473 / 472 ms** tail (1st chunk `+2.10–2.20s`) |
+| `jfk_short.wav` (3.75s, live-stream, `L=8` / `6` / `4`) | *not supported* | **170 / 141 / 127 ms** tail (1st chunk `+2.10–2.30s`) |
+| `jfk.wav` (11s, live-stream, `L=8` / `6` / `4`) | *not supported* | **526 / 473 / 472 ms** tail (1st chunk `+2.10–2.20s`) |
