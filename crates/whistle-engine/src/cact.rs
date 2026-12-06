@@ -215,9 +215,29 @@ pub struct QMat {
     pub table: [i8; 16],
     /// Pre-scaled per-group norms: `fp16_norm[r, g] * cb_scale` (length `rows * n_groups`).
     pub nf: Vec<f32>,
+    /// 4-row-tiled per-group norms `[row_quad, gi, 4]` (length `(rows / 4) * n_groups * 4`)
+    /// for single-instruction vector scale loads in 4-row-unrolled SIMD kernels.
+    pub nf_tiled4: Vec<f32>,
 }
 
 impl QMat {
+    /// Tiles per-group norms from row-major `[row, gi]` into 4-row blocks `[row_quad, gi, 4]`
+    /// for all full 4-row quads (`rows / 4`). Remainder rows (`rows % 4`) read `nf` directly.
+    #[must_use]
+    pub fn tile_nf4(nf: &[f32], rows: usize, n_groups: usize) -> Vec<f32> {
+        let n_quads = rows / 4;
+        let mut tiled = Vec::with_capacity(n_quads * n_groups * 4);
+        for q in 0..n_quads {
+            let r0 = q * 4;
+            for gi in 0..n_groups {
+                tiled.push(nf[r0 * n_groups + gi]);
+                tiled.push(nf[(r0 + 1) * n_groups + gi]);
+                tiled.push(nf[(r0 + 2) * n_groups + gi]);
+                tiled.push(nf[(r0 + 3) * n_groups + gi]);
+            }
+        }
+        tiled
+    }
     /// Returns the zero-copy packed index slice for this matrix from the backing mmap.
     #[inline]
     #[must_use]
@@ -1003,6 +1023,8 @@ impl TensorLoader<'_> {
             nf.push(crate::kernels::fp16_to_f32(bits16) * cb_scale);
         }
 
+        let nf_tiled4 = QMat::tile_nf4(&nf, rows, n_groups);
+
         Ok(QMat {
             rows,
             cols,
@@ -1013,6 +1035,7 @@ impl TensorLoader<'_> {
             data_offset: d.offset,
             table,
             nf,
+            nf_tiled4,
         })
     }
 
