@@ -4,8 +4,8 @@ use crate::cact::{CactModel, TEXT_VOCAB_SIZE};
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::{
     HadaMlpScratch, QuantizedActivation, dot_f32, engram_hash_row, fake_quant8, hada_mlp,
-    mhc_begin, mhc_finish, qmat_row_float, qmat_vec, qmat_vec_slice, rope_inplace, sigmoid,
-    softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
+    mhc_begin, mhc_finish, qmat_row_float, qmat_vec, qmat_vec_slice, qmat_vec_slice_serial,
+    rope_inplace, sigmoid, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
 };
 use crate::{MAX_DECODER_LAYERS, MIN_DECODER_LAYERS};
 
@@ -244,26 +244,33 @@ pub struct DecoderWorkspace {
     pub caches_a: Vec<BeamCache>,
     /// Ping-pong beam cache pool B (`beam_width` slots).
     pub caches_b: Vec<BeamCache>,
-    /// Per-step scratch buffers (separate from cache pools for clean disjoint borrowing).
-    pub scratch: DecoderScratch,
+    /// Per-beam scratch buffers (`beam_width` slots, separate from cache pools for
+    /// clean disjoint borrowing across parallel beam evaluation).
+    pub scratches: Vec<DecoderScratch>,
 }
 
 impl DecoderWorkspace {
-    /// Pre-sizes all per-step scratch buffers and `beam_width` ping-pong cache slots.
+    /// Pre-sizes all per-beam scratch buffers and `beam_width` ping-pong cache slots.
     pub fn ensure_sized(&mut self, model: &CactModel, beam_width: usize) {
-        if self.caches_a.len() < beam_width {
-            self.caches_a.resize_with(beam_width, BeamCache::default);
+        let slots = beam_width.max(1);
+        if self.caches_a.len() < slots {
+            self.caches_a.resize_with(slots, BeamCache::default);
         }
-        if self.caches_b.len() < beam_width {
-            self.caches_b.resize_with(beam_width, BeamCache::default);
+        if self.caches_b.len() < slots {
+            self.caches_b.resize_with(slots, BeamCache::default);
         }
-        for cache in self.caches_a.iter_mut().take(beam_width) {
+        if self.scratches.len() < slots {
+            self.scratches.resize_with(slots, DecoderScratch::default);
+        }
+        for cache in self.caches_a.iter_mut().take(slots) {
             cache.ensure_sized(model);
         }
-        for cache in self.caches_b.iter_mut().take(beam_width) {
+        for cache in self.caches_b.iter_mut().take(slots) {
             cache.ensure_sized(model);
         }
-        self.scratch.ensure_sized(model);
+        for scratch in self.scratches.iter_mut().take(slots) {
+            scratch.ensure_sized(model);
+        }
     }
 }
 
@@ -285,7 +292,7 @@ const fn engram_ring_len(model: &CactModel) -> usize {
 /// - [`LogitMode::None`]: output head is skipped.
 /// - [`LogitMode::LanguageOnly`]: `ws.logits[0..(vocab - 8192)]` holds logits for `8192..vocab`.
 /// - [`LogitMode::TextOnly`]: `ws.logits[0..8192]` holds logits for `0..8192`.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn decoder_step(
     model: &CactModel,
     active_layers: &[usize],
@@ -295,6 +302,59 @@ pub fn decoder_step(
     pos: usize,
     logit_mode: LogitMode,
     ws: &mut DecoderScratch,
+) {
+    decoder_step_inner(
+        model,
+        active_layers,
+        cross,
+        cache,
+        token,
+        pos,
+        logit_mode,
+        ws,
+        true,
+    );
+}
+
+/// Single-threaded variant of [`decoder_step`] that executes the `lm_head` projection serially.
+///
+/// Used when multiple beams are evaluated in parallel across Rayon worker threads so each
+/// beam avoids nested Rayon work-stealing overhead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decoder_step_serial(
+    model: &CactModel,
+    active_layers: &[usize],
+    cross: &CrossAttentionCache,
+    cache: &mut BeamCache,
+    token: u32,
+    pos: usize,
+    logit_mode: LogitMode,
+    ws: &mut DecoderScratch,
+) {
+    decoder_step_inner(
+        model,
+        active_layers,
+        cross,
+        cache,
+        token,
+        pos,
+        logit_mode,
+        ws,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn decoder_step_inner(
+    model: &CactModel,
+    active_layers: &[usize],
+    cross: &CrossAttentionCache,
+    cache: &mut BeamCache,
+    token: u32,
+    pos: usize,
+    logit_mode: LogitMode,
+    ws: &mut DecoderScratch,
+    parallel_lm_head: bool,
 ) {
     let mmap = model.raw_bytes();
     let h = &model.header;
@@ -625,24 +685,46 @@ pub fn decoder_step(
         LogitMode::None => {}
         LogitMode::LanguageOnly => {
             let lang_count = h.vocab - TEXT_VOCAB_SIZE;
-            qmat_vec_slice(
-                mmap,
-                &model.embedding,
-                TEXT_VOCAB_SIZE,
-                lang_count,
-                &ws.quant,
-                &mut ws.logits[..lang_count],
-            );
+            if parallel_lm_head {
+                qmat_vec_slice(
+                    mmap,
+                    &model.embedding,
+                    TEXT_VOCAB_SIZE,
+                    lang_count,
+                    &ws.quant,
+                    &mut ws.logits[..lang_count],
+                );
+            } else {
+                qmat_vec_slice_serial(
+                    mmap,
+                    &model.embedding,
+                    TEXT_VOCAB_SIZE,
+                    lang_count,
+                    &ws.quant,
+                    &mut ws.logits[..lang_count],
+                );
+            }
         }
         LogitMode::TextOnly => {
-            qmat_vec_slice(
-                mmap,
-                &model.embedding,
-                0,
-                TEXT_VOCAB_SIZE,
-                &ws.quant,
-                &mut ws.logits[..TEXT_VOCAB_SIZE],
-            );
+            if parallel_lm_head {
+                qmat_vec_slice(
+                    mmap,
+                    &model.embedding,
+                    0,
+                    TEXT_VOCAB_SIZE,
+                    &ws.quant,
+                    &mut ws.logits[..TEXT_VOCAB_SIZE],
+                );
+            } else {
+                qmat_vec_slice_serial(
+                    mmap,
+                    &model.embedding,
+                    0,
+                    TEXT_VOCAB_SIZE,
+                    &ws.quant,
+                    &mut ws.logits[..TEXT_VOCAB_SIZE],
+                );
+            }
         }
     }
 }

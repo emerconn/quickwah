@@ -14,7 +14,9 @@ use crate::cact::{HadaMlpWeights, MhcWeights, QMat};
 /// large projections such as the `8192x512` LM head benefit strongly from rayon.
 const PARALLEL_ROW_THRESHOLD: usize = 2048;
 /// Number of output rows per rayon work chunk.
-const PARALLEL_ROW_CHUNK: usize = 128;
+/// Sized so the `8192x512` LM head splits into at most 8 chunks, preventing
+/// cross-CCX/CCD oversubscription on high-core-count CPUs.
+const PARALLEL_ROW_CHUNK: usize = 1024;
 
 /// Converts an IEEE 754 binary16 (`fp16`) bit pattern to `f32`.
 #[inline]
@@ -413,6 +415,27 @@ impl QMatBackend {
             Self::Scalar => qmat_vec_slice_scalar(mmap, mat, row_start, row_count, act, out),
         }
     }
+}
+
+/// Single-threaded quantized matrix-vector multiply on a contiguous slice of rows
+/// `[row_start .. row_start + row_count)`.
+///
+/// Used inside outer Rayon parallel regions (such as parallel multi-beam evaluation)
+/// to avoid nested work-stealing overhead on the `lm_head` projection.
+#[inline]
+pub(crate) fn qmat_vec_slice_serial(
+    mmap: &[u8],
+    mat: &QMat,
+    row_start: usize,
+    row_count: usize,
+    act: &QuantizedActivation,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(act.group_size, mat.group_size);
+    debug_assert!(row_start + row_count <= mat.rows);
+    debug_assert!(out.len() >= row_count);
+
+    QMatBackend::detect().run_slice(mmap, mat, row_start, row_count, act, out);
 }
 
 /// Quantized matrix-vector multiply on a contiguous slice of rows `[row_start .. row_start + row_count)`.
@@ -2458,7 +2481,20 @@ mod tests {
             let mut actual = vec![0.0f32; rows];
             qmat_vec(&mmap, &mat, &act, &mut actual);
 
-            for (r, (&g, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            let mut serial = vec![0.0f32; rows];
+            qmat_vec_slice_serial(&mmap, &mat, 0, rows, &act, &mut serial);
+
+            for (r, ((&g, &s), &e)) in actual
+                .iter()
+                .zip(serial.iter())
+                .zip(expected.iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    g.to_bits(),
+                    s.to_bits(),
+                    "qmat_vec_slice_serial vs qmat_vec bit mismatch bits={bits} rows={rows} row={r}: par={g}, ser={s}"
+                );
                 assert!(
                     (g - e).abs() <= 1e-4,
                     "qmat_vec mismatch bits={bits} rows={rows} row={r}: got={g}, expected={e}"
