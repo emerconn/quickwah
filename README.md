@@ -15,12 +15,11 @@ Compared to `faster-whisper` on low-power CPUs (such as an Intel Celeron J4125 N
 
 ## Key Features
 
-- **100% Pure Rust**: Zero Python, zero C/C++ FFI, and `rustls` instead of OpenSSL.
-- **Tiny Multi-Arch Image**: `FROM scratch` (~20 MB) for `linux/amd64` and `linux/arm64`, running as a non-root user (`10001:10001`) with a read-only root filesystem.
-- **Runtime SIMD Dispatch**: Compiles for baseline x86-64 and dispatches at runtime to `AVX2+FMA`, `SSSE3/SSE4.1` (for non-AVX CPUs like Celeron J4125), or `ARM64 NEON/dotprod`.
-- **Live-Streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, optional encoder reuse on trailing VAD silence, and `--no-streaming` batch mode.
-- **Home Assistant Keyword Biasing**: Optional WebSocket sync of your Home Assistant entities and areas plus custom extra keywords to boost recognition accuracy for smart-home commands.
-- **7 Supported Languages**: English (`en`), German (`de`), French (`fr`), Spanish (`es`), Italian (`it`), Dutch (`nl`), and Polish (`pl`).
+- **Tiny & self-contained**: ~20 MB Docker image (`amd64` & `arm64`) with the model built in—no GPU required.
+- **Runs on any CPU**: Fast on low-power NAS boxes, Raspberry Pis, and mini-PCs alike.
+- **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
+- **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
+- **7 languages**: English, German, French, Spanish, Italian, Dutch, and Polish.
 
 ## Quick Start
 
