@@ -10,6 +10,7 @@ use crate::decoder::{
     decoder_step_serial,
 };
 use crate::encoder::CrossAttentionCache;
+use crate::kernels::log_sum_exp;
 use crate::keywords::{KeywordAutomaton, KeywordState};
 use crate::{Language, Result, Transcript, WhistleError};
 
@@ -161,25 +162,6 @@ fn argmax_f32(logits: &[f32]) -> Option<(u32, f32)> {
         }
     }
     best_val.is_finite().then_some((best_idx as u32, best_val))
-}
-
-/// Computes `log(sum_i exp(logits[i]))` in a numerically stable way without mutating `logits`.
-#[inline]
-fn log_sum_exp(logits: &[f32]) -> f32 {
-    if logits.is_empty() {
-        return f32::NEG_INFINITY;
-    }
-    let mut mx = f32::NEG_INFINITY;
-    for &v in logits {
-        if v > mx {
-            mx = v;
-        }
-    }
-    let mut sum = 0.0f64;
-    for &v in logits {
-        sum += f64::from((v - mx).exp());
-    }
-    mx + (sum.ln() as f32)
 }
 
 /// Selects the top `PER_BEAM` text token continuations (`0..TEXT_VOCAB_SIZE`) for one beam

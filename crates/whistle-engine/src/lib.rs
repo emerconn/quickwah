@@ -341,16 +341,22 @@ impl WhistleModel {
             cancel,
         )?;
         let active_layers = decoder::active_layers_for_depth(opts.layers);
-        let cross = encoder::prepare_cross_attention_for_layers(
+        let mut cross = std::mem::take(&mut ws.encoder.cross_cache);
+        let prep_res = encoder::prepare_cross_attention_for_layers_into(
             &self.cact,
             &enc_out,
             t_enc,
             &active_layers,
+            &mut cross,
             &mut ws.encoder,
             cancel,
-        )?;
+        );
+        if let Err(err) = prep_res {
+            ws.encoder.cross_cache = cross;
+            return Err(err);
+        }
 
-        beam::beam_search_with_config(
+        let res = beam::beam_search_with_config(
             &self.cact,
             &cross,
             opts.language,
@@ -359,7 +365,9 @@ impl WhistleModel {
             opts.keywords.as_deref(),
             &mut ws.decoder,
             cancel,
-        )
+        );
+        ws.encoder.cross_cache = cross;
+        res
     }
 
     /// Computes encoder audio embeddings from 16 kHz mono `f32` PCM audio.
