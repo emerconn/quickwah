@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/emerconn/quickwah/compare/v0.4.0...v0.4.1) (2026-12-06)
+
+
+### Performance
+
+* **decoder:** parallelize 5-beam decoder across CPU cores ([#56](https://github.com/emerconn/quickwah/issues/56)) ([a230049](https://github.com/emerconn/quickwah/commit/a230049c500146fa40cf91b3a4dc3789b4921d2c))
+
 ## [0.4.0](https://github.com/emerconn/quickwah/compare/v0.3.1...v0.4.0) (2026-12-06)
 
 
