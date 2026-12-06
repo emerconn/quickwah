@@ -772,3 +772,205 @@ fn stream_cached_encoder_invalidated_on_new_audio_and_silence_final_ready() {
     let (transcript, _ws) = session.finish_with_workspace().expect("finish silence");
     assert_eq!(transcript.text, "");
 }
+
+fn assert_no_dropped_words(got: &str, expected: &[String], context: &str) {
+    let got_words: Vec<String> = got
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(['"', '\'', '.', ',', '!', '?', ';', ':'])
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut search_from = 0usize;
+    for word in expected {
+        let found = got_words[search_from..].iter().position(|w| w == word);
+        assert!(
+            found.is_some(),
+            "{context}: dropped word {word:?} (got {got:?}, expected {expected:?})"
+        );
+        search_from += found.unwrap() + 1;
+    }
+}
+
+#[test]
+fn stream_reuse_encoder_on_silence_golden_fixtures() {
+    type TailCase<'a> = (&'a str, &'a [f32]);
+
+    let Some(model) = load_model() else {
+        return;
+    };
+
+    let root = repo_root();
+    let mut ws = model.new_workspace();
+
+    let silence_0_5s = vec![0.0f32; 8_000];
+    let silence_1_0s = vec![0.0f32; 16_000];
+    let room_noise_0_5s: Vec<f32> = (0..8_000)
+        .map(|i| {
+            let t = i as f32 / 16_000.0;
+            0.004 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin()
+        })
+        .collect();
+
+    let cases: [(&str, &[usize], &[TailCase<'_>]); 2] = [
+        (
+            "jfk_short.wav",
+            &[4, 6, 8],
+            &[
+                ("0.5s zeros", &silence_0_5s),
+                ("1.0s zeros", &silence_1_0s),
+                ("0.5s room-noise", &room_noise_0_5s),
+            ],
+        ),
+        (
+            "jfk.wav",
+            &[8],
+            &[("0.5s zeros", &silence_0_5s), ("1.0s zeros", &silence_1_0s)],
+        ),
+    ];
+
+    for (fixture, layers_list, tails) in cases {
+        let speech = read_wav_f32(&root.join("tests/fixtures").join(fixture));
+
+        for &layers in layers_list {
+            let opts = TranscribeOptions {
+                language: Some(Language::En),
+                layers,
+                keywords: None,
+            };
+            let speech_batch = model
+                .transcribe(&speech, &opts, &mut ws)
+                .expect("speech batch transcribe");
+            let expected_words = normalize_words(&speech_batch.text);
+
+            for &(tail_label, tail) in tails {
+                for reuse in [false, true] {
+                    let mut session = StreamSession::new(
+                        Arc::clone(&model),
+                        opts.clone(),
+                        StreamConfig {
+                            interim_layers: Some(4),
+                            interim_beam_size: 1,
+                            reuse_encoder_on_silence: reuse,
+                            ..StreamConfig::default()
+                        },
+                        ws,
+                    )
+                    .expect("create session");
+
+                    let deltas = session.push_pcm_f32(&speech);
+                    assert_eq!(deltas.len(), 1);
+                    session.buffer_pcm_f32(tail);
+
+                    let ctx = format!("{fixture} L={layers} {tail_label} reuse={reuse}");
+                    assert_eq!(
+                        session.can_reuse_cached_encoder(),
+                        reuse,
+                        "{ctx}: unexpected cache reuse eligibility"
+                    );
+
+                    let (transcript, recycled_ws) = session
+                        .finish_with_workspace()
+                        .expect("finish with trailing silence");
+                    ws = recycled_ws;
+
+                    assert_no_dropped_words(&transcript.text, &expected_words, &ctx);
+                    if reuse {
+                        assert_eq!(
+                            transcript, speech_batch,
+                            "{ctx}: reused encoder must match speech-only full decode bit-for-bit"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_reuse_encoder_on_silence_reencodes_speech_and_handles_full_interim() {
+    let Some(model) = load_model() else {
+        return;
+    };
+
+    let root = repo_root();
+    let jfk_short = read_wav_f32(&root.join("tests/fixtures/jfk_short.wav"));
+    let mut ws = model.new_workspace();
+    let opts = TranscribeOptions {
+        language: Some(Language::En),
+        layers: 8,
+        keywords: None,
+    };
+    let full_batch = model
+        .transcribe(&jfk_short, &opts, &mut ws)
+        .expect("full batch transcribe");
+
+    // 1. Non-silence trailing speech MUST NOT reuse the cached encoder and MUST decode all words.
+    let split = 32_000; // 2.0s speech + 1.75s remaining speech
+    let mut session = StreamSession::new(
+        Arc::clone(&model),
+        opts.clone(),
+        StreamConfig {
+            reuse_encoder_on_silence: true,
+            ..StreamConfig::default()
+        },
+        ws,
+    )
+    .expect("create session");
+    let deltas = session.push_pcm_f32(&jfk_short[..split]);
+    assert_eq!(deltas.len(), 1);
+    session.buffer_pcm_f32(&jfk_short[split..]);
+    assert!(
+        !session.can_reuse_cached_encoder(),
+        "non-silence trailing speech must trigger full re-encoding"
+    );
+    let (transcript, ws) = session
+        .finish_with_workspace()
+        .expect("finish after speech tail");
+    assert_eq!(transcript, full_batch);
+
+    // 2. Full-quality interim (interim_layers=None, interim_beam_size=5) + trailing silence
+    // reuses the full-quality pass directly without re-encoding.
+    let mut session = StreamSession::new(
+        Arc::clone(&model),
+        opts,
+        StreamConfig {
+            interim_layers: None,
+            interim_beam_size: 5,
+            reuse_encoder_on_silence: true,
+            ..StreamConfig::default()
+        },
+        ws,
+    )
+    .expect("create full-interim session");
+    let deltas = session.push_pcm_f32(&jfk_short);
+    assert_eq!(deltas.len(), 1);
+    assert!(session.is_final_ready());
+    session.buffer_pcm_f32(&vec![0.0f32; 8_000]);
+    assert!(session.can_reuse_cached_encoder());
+    let (transcript, ws) = session
+        .finish_with_workspace()
+        .expect("finish full-interim with trailing silence");
+    assert_eq!(transcript, full_batch);
+
+    // 3. Silence interim + trailing silence returns empty transcript via cache reuse.
+    let mut session = StreamSession::new(
+        Arc::clone(&model),
+        TranscribeOptions::default(),
+        StreamConfig {
+            reuse_encoder_on_silence: true,
+            ..StreamConfig::default()
+        },
+        ws,
+    )
+    .expect("create silence session");
+    let deltas = session.push_pcm_f32(&vec![0.0f32; 24_000]);
+    assert_eq!(deltas.len(), 1);
+    session.buffer_pcm_f32(&vec![0.0f32; 8_000]);
+    assert!(session.can_reuse_cached_encoder());
+    let (transcript, _ws) = session
+        .finish_with_workspace()
+        .expect("finish silence with trailing silence");
+    assert_eq!(transcript.text, "");
+}

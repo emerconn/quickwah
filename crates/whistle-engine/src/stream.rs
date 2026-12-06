@@ -62,6 +62,9 @@ pub struct StreamConfig {
     /// Final passes (`finish` / `finish_with_workspace`) always run at full `opts.layers` and
     /// full beam width (`5`).
     pub interim_beam_size: usize,
+    /// Reuse cached encoder state from the previous interim pass on `finish` when all
+    /// trailing audio appended since that pass is pure silence (default: `false`).
+    pub reuse_encoder_on_silence: bool,
 }
 
 impl Default for StreamConfig {
@@ -73,6 +76,7 @@ impl Default for StreamConfig {
             window_overlap_ms: 1500,
             interim_layers: DEFAULT_INTERIM_LAYERS,
             interim_beam_size: DEFAULT_INTERIM_BEAM_SIZE,
+            reuse_encoder_on_silence: false,
         }
     }
 }
@@ -194,6 +198,7 @@ pub struct StreamSession {
     window_overlap_samples: usize,
     interim_layers: usize,
     interim_beam_size: usize,
+    reuse_encoder_on_silence: bool,
 
     window_buf: Vec<f32>,
     overflow_buf: Vec<f32>,
@@ -201,7 +206,7 @@ pub struct StreamSession {
     total_samples_pushed: u64,
     has_decoded_in_window: bool,
     has_rolled: bool,
-    last_pass_was_full_quality: bool,
+    last_full_pass_samples: Option<usize>,
 
     detected_language: Option<Language>,
     agreement: AgreementState,
@@ -235,6 +240,7 @@ impl StreamSession {
             .interim_layers
             .map_or(opts.layers, |l| opts.layers.min(l));
         let interim_beam_size = config.interim_beam_size;
+        let reuse_encoder_on_silence = config.reuse_encoder_on_silence;
         let initial_cap = max_window_samples.min(64_000);
         let detected_language = opts.language;
 
@@ -248,13 +254,14 @@ impl StreamSession {
             window_overlap_samples,
             interim_layers,
             interim_beam_size,
+            reuse_encoder_on_silence,
             window_buf: Vec::with_capacity(initial_cap),
             overflow_buf: Vec::new(),
             samples_since_last_pass: 0,
             total_samples_pushed: 0,
             has_decoded_in_window: false,
             has_rolled: false,
-            last_pass_was_full_quality: false,
+            last_full_pass_samples: None,
             detected_language,
             agreement: AgreementState::default(),
             last_pass_text: String::new(),
@@ -344,9 +351,60 @@ impl StreamSession {
     /// meaning [`Self::finish_with_workspace`] will return immediately without running inference.
     #[must_use]
     pub fn is_final_ready(&self) -> bool {
-        self.overflow_buf.is_empty()
-            && self.samples_since_last_pass == 0
-            && self.last_pass_was_full_quality
+        self.overflow_buf.is_empty() && self.last_pass_is_exact_full_quality()
+    }
+
+    #[inline]
+    fn last_pass_is_exact_full_quality(&self) -> bool {
+        self.samples_since_last_pass == 0
+            && self.last_full_pass_samples == Some(self.window_buf.len())
+    }
+
+    /// Returns `true` when [`Self::finish_with_workspace`] can reuse cached encoder
+    /// or full-quality pass state without re-running the encoder on the full window.
+    #[must_use]
+    pub fn can_reuse_cached_encoder(&self) -> bool {
+        if !self.overflow_buf.is_empty() {
+            return false;
+        }
+        if self.samples_since_last_pass == 0 {
+            return self.last_pass_is_exact_full_quality()
+                || self
+                    .cached_encoder
+                    .as_ref()
+                    .is_some_and(|c| c.window_samples == self.window_buf.len());
+        }
+        if !self.reuse_encoder_on_silence {
+            return false;
+        }
+        if let Some(prefix) = self.last_full_pass_samples
+            && prefix < self.window_buf.len()
+        {
+            return self
+                .model
+                .frontend()
+                .is_trailing_silence(&self.window_buf[prefix..]);
+        }
+        self.cached_encoder
+            .as_ref()
+            .filter(|c| c.window_samples < self.window_buf.len())
+            .is_some_and(|c| {
+                self.model
+                    .frontend()
+                    .is_trailing_silence(&self.window_buf[c.window_samples..])
+            })
+    }
+
+    #[inline]
+    fn record_appended_samples(&mut self, take: usize) {
+        if take > 0 {
+            self.samples_since_last_pass += take;
+            self.total_samples_pushed += take as u64;
+            if !self.reuse_encoder_on_silence {
+                self.cached_encoder = None;
+                self.last_full_pass_samples = None;
+            }
+        }
     }
 
     /// Buffers 16 kHz mono `i16` PCM samples without running interim passes.
@@ -369,12 +427,7 @@ impl StreamSession {
                     .iter()
                     .map(|&s| f32::from(s) / 32768.0),
             );
-            if take > 0 {
-                self.samples_since_last_pass += take;
-                self.total_samples_pushed += take as u64;
-                self.last_pass_was_full_quality = false;
-                self.cached_encoder = None;
-            }
+            self.record_appended_samples(take);
             offset += take;
         }
     }
@@ -396,12 +449,7 @@ impl StreamSession {
             let take = (samples.len() - offset).min(space);
             self.window_buf
                 .extend_from_slice(&samples[offset..offset + take]);
-            if take > 0 {
-                self.samples_since_last_pass += take;
-                self.total_samples_pushed += take as u64;
-                self.last_pass_was_full_quality = false;
-                self.cached_encoder = None;
-            }
+            self.record_appended_samples(take);
             offset += take;
         }
     }
@@ -440,12 +488,7 @@ impl StreamSession {
             let take = (pending.len() - offset).min(space);
             self.window_buf
                 .extend_from_slice(&pending[offset..offset + take]);
-            if take > 0 {
-                self.samples_since_last_pass += take;
-                self.total_samples_pushed += take as u64;
-                self.last_pass_was_full_quality = false;
-                self.cached_encoder = None;
-            }
+            self.record_appended_samples(take);
             offset += take;
         }
 
@@ -478,12 +521,7 @@ impl StreamSession {
                     .iter()
                     .map(|&s| f32::from(s) / 32768.0),
             );
-            if take > 0 {
-                self.samples_since_last_pass += take;
-                self.total_samples_pushed += take as u64;
-                self.last_pass_was_full_quality = false;
-                self.cached_encoder = None;
-            }
+            self.record_appended_samples(take);
             offset += take;
 
             let pass_upgrade = if offset == samples.len() {
@@ -525,12 +563,7 @@ impl StreamSession {
             let take = (samples.len() - offset).min(space);
             self.window_buf
                 .extend_from_slice(&samples[offset..offset + take]);
-            if take > 0 {
-                self.samples_since_last_pass += take;
-                self.total_samples_pushed += take as u64;
-                self.last_pass_was_full_quality = false;
-                self.cached_encoder = None;
-            }
+            self.record_appended_samples(take);
             offset += take;
 
             let pass_upgrade = if offset == samples.len() {
@@ -613,27 +646,7 @@ impl StreamSession {
             ));
         }
 
-        let (final_text, final_tokens) =
-            if self.samples_since_last_pass > 0 || !self.last_pass_was_full_quality {
-                let transcript = if self.samples_since_last_pass == 0
-                    && let Some(cache) = self
-                        .cached_encoder
-                        .take()
-                        .filter(|c| c.window_samples == self.window_buf.len())
-                {
-                    self.decode_final_from_cache(cache)?
-                } else {
-                    self.model
-                        .transcribe(&self.window_buf, &self.opts, &mut self.ws)?
-                };
-                if !transcript.text.trim().is_empty() && self.detected_language.is_none() {
-                    self.detected_language = Some(transcript.language);
-                    self.opts.language = Some(transcript.language);
-                }
-                (transcript.text, transcript.tokens)
-            } else {
-                (self.last_pass_text, self.last_pass_tokens)
-            };
+        let (final_text, final_tokens) = self.resolve_final_window()?;
 
         let language = self
             .detected_language
@@ -666,6 +679,50 @@ impl StreamSession {
             },
             self.ws,
         ))
+    }
+
+    fn resolve_final_window(&mut self) -> Result<(String, Vec<u32>)> {
+        let reuse_full_pass = self.last_pass_is_exact_full_quality()
+            || (self.reuse_encoder_on_silence
+                && self.samples_since_last_pass > 0
+                && self
+                    .last_full_pass_samples
+                    .filter(|&prefix| prefix < self.window_buf.len())
+                    .is_some_and(|prefix| {
+                        self.model
+                            .frontend()
+                            .is_trailing_silence(&self.window_buf[prefix..])
+                    }));
+        if reuse_full_pass {
+            return Ok((
+                std::mem::take(&mut self.last_pass_text),
+                std::mem::take(&mut self.last_pass_tokens),
+            ));
+        }
+
+        let reusable_cache = self.cached_encoder.take().filter(|cache| {
+            if self.samples_since_last_pass == 0 {
+                cache.window_samples == self.window_buf.len()
+            } else {
+                self.reuse_encoder_on_silence
+                    && cache.window_samples < self.window_buf.len()
+                    && self
+                        .model
+                        .frontend()
+                        .is_trailing_silence(&self.window_buf[cache.window_samples..])
+            }
+        });
+        let transcript = if let Some(cache) = reusable_cache {
+            self.decode_final_from_cache(cache)?
+        } else {
+            self.model
+                .transcribe(&self.window_buf, &self.opts, &mut self.ws)?
+        };
+        if !transcript.text.trim().is_empty() && self.detected_language.is_none() {
+            self.detected_language = Some(transcript.language);
+            self.opts.language = Some(transcript.language);
+        }
+        Ok((transcript.text, transcript.tokens))
     }
 
     fn decode_final_from_cache(&mut self, mut cache: CachedEncoderState) -> Result<Transcript> {
@@ -754,9 +811,7 @@ impl StreamSession {
     }
 
     fn roll_full_window(&mut self, cancel: Option<&AtomicBool>) -> Result<Option<StreamDelta>> {
-        let delta = if self.samples_since_last_pass > 0 || !self.last_pass_was_full_quality {
-            self.run_pass(true, true, cancel, None)?
-        } else {
+        let delta = if self.last_pass_is_exact_full_quality() {
             let committed = self.agreement.commit_pending();
             if committed.is_empty() {
                 None
@@ -769,6 +824,8 @@ impl StreamSession {
                     pass_ms: 0,
                 })
             }
+        } else {
+            self.run_pass(true, true, cancel, None)?
         };
         self.roll_window();
         Ok(delta)
@@ -940,7 +997,7 @@ impl StreamSession {
 
         self.samples_since_last_pass = 0;
         self.has_decoded_in_window = true;
-        self.last_pass_was_full_quality = is_full;
+        self.last_full_pass_samples = is_full.then_some(self.window_buf.len());
 
         if !transcript.text.trim().is_empty() && self.detected_language.is_none() {
             self.detected_language = Some(transcript.language);
@@ -973,7 +1030,7 @@ impl StreamSession {
 
         self.samples_since_last_pass = 0;
         self.has_decoded_in_window = false;
-        self.last_pass_was_full_quality = false;
+        self.last_full_pass_samples = None;
         self.last_pass_text.clear();
         self.last_pass_tokens.clear();
         self.cached_encoder = None;
@@ -1189,6 +1246,7 @@ mod tests {
         assert_eq!(cfg.window_overlap_ms, 1500);
         assert_eq!(cfg.interim_layers, Some(4));
         assert_eq!(cfg.interim_beam_size, 1);
+        assert!(!cfg.reuse_encoder_on_silence);
         assert!(cfg.validate().is_ok());
 
         // Boundary valid values
@@ -1200,6 +1258,7 @@ mod tests {
                 window_overlap_ms: 29_999,
                 interim_layers: Some(2),
                 interim_beam_size: 1,
+                reuse_encoder_on_silence: true,
             }
             .validate()
             .is_ok()
