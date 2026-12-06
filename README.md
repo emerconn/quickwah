@@ -4,7 +4,7 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 ## Why quickwah?
 
-Compared to `faster-whisper` (OpenAI's Whisper), `quickwah` runs much faster using far fewer resources—easily hostable on low-end hardware like 4-core Intel Celeron CPUs and Raspberry Pis ([full benchmarks](https://emerconn.github.io/quickwah/benchmarks.html)):
+Compared to `faster-whisper` (OpenAI's Whisper), `quickwah` runs much faster using far fewer resources—easily hostable on low-end hardware:
 
 - **7–70× faster** transcription (`0.08–0.11s` for a typical 3.75s voice command)
 - **~6–15× less memory** (`32–53 MiB` RAM)
