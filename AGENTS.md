@@ -24,6 +24,7 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 - **Baseline x86-64 + runtime SIMD**: never add `-C target-cpu=native` or global AVX flags; binaries must run on non-AVX CPUs (e.g. Intel Celeron J4125) and use runtime SIMD dispatch (`AVX2+FMA`, `SSSE3/SSE4.1`, `ARM64 NEON/dotprod`).
 - **Lints**: workspace sets `unsafe_code = "warn"`, `clippy::all = "warn"`, and `clippy::pedantic = "warn"`; CI enforces `-D warnings`.
 - **Supply chain & secrets**: `cargo deny check` (`.cargo/deny.toml`) and `gitleaks` CI must stay green. Never commit secrets or log `HA_TOKEN`.
+- **Git & PR workflow**: never commit directly to `main`. For any requested change, create a branch from `main`, commit using Conventional Commits (`feat:`, `fix:`, `docs:`, etc.), push the branch, and open a GitHub PR with `gh pr create`.
 
 ## Commands
 
