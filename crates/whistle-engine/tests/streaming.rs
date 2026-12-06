@@ -566,3 +566,209 @@ fn stream_cancel_crossing_max_window_preserves_overflow_samples() {
         "i16 overflow samples must be preserved across cancelled window roll"
     );
 }
+
+#[test]
+fn stream_cached_encoder_reuse_is_bit_exact_across_depths() {
+    let Some(model) = load_model() else {
+        return;
+    };
+
+    let wav = repo_root().join("tests/fixtures/jfk_short.wav");
+    let samples = read_wav_f32(&wav);
+    let mut ws = model.new_workspace();
+
+    for layers in [4usize, 6, 8] {
+        let opts = TranscribeOptions {
+            language: Some(Language::En),
+            layers,
+            keywords: None,
+        };
+        let batch = model
+            .transcribe(&samples, &opts, &mut ws)
+            .expect("batch transcribe");
+
+        let mut session = StreamSession::new(
+            Arc::clone(&model),
+            opts,
+            StreamConfig {
+                interim_layers: Some(4),
+                interim_beam_size: 1,
+                ..StreamConfig::default()
+            },
+            ws,
+        )
+        .expect("create session");
+
+        // Push full clip in one shot: runs L=4 greedy interim and caches encoder + cross-attn.
+        let deltas = session.push_pcm_f32(&samples);
+        assert_eq!(deltas.len(), 1);
+        assert!(
+            !session.is_final_ready(),
+            "L={layers}: greedy interim must not mark session as final-ready"
+        );
+
+        // Finish with 0 new samples -> reuses cached encoder state & extends cross-attn.
+        let (transcript, recycled_ws) = session
+            .finish_with_workspace()
+            .expect("finish from cached encoder");
+        ws = recycled_ws;
+
+        assert_eq!(
+            transcript, batch,
+            "L={layers}: cached encoder reuse must be 100% bit-exact with full burst"
+        );
+    }
+}
+
+#[test]
+fn stream_upgrade_to_final_is_bit_exact_across_depths() {
+    let Some(model) = load_model() else {
+        return;
+    };
+
+    let wav = repo_root().join("tests/fixtures/jfk_short.wav");
+    let samples = read_wav_f32(&wav);
+    let mut ws = model.new_workspace();
+
+    for layers in [4usize, 6, 8] {
+        let opts = TranscribeOptions {
+            language: Some(Language::En),
+            layers,
+            keywords: None,
+        };
+        let batch = model
+            .transcribe(&samples, &opts, &mut ws)
+            .expect("batch transcribe");
+
+        // 1. Pre-set upgrade_to_final=true -> upgrades right after encode_mel.
+        let mut session = StreamSession::new(
+            Arc::clone(&model),
+            opts.clone(),
+            StreamConfig {
+                interim_layers: Some(4),
+                interim_beam_size: 1,
+                ..StreamConfig::default()
+            },
+            ws,
+        )
+        .expect("create session");
+
+        let cancel = AtomicBool::new(false);
+        let upgrade = AtomicBool::new(true);
+        let deltas = session
+            .push_pcm_f32_with_signals(&samples, &cancel, &upgrade)
+            .expect("upgraded push must succeed");
+        assert_eq!(deltas.len(), 1);
+        assert!(
+            session.is_final_ready(),
+            "L={layers}: upgraded pass must mark session as final-ready"
+        );
+
+        let (transcript, recycled_ws) = session
+            .finish_with_workspace()
+            .expect("finish after upgrade");
+        ws = recycled_ws;
+        assert_eq!(
+            transcript, batch,
+            "L={layers}: upgraded pass must be 100% bit-exact with full burst"
+        );
+
+        // 2. Cancel takes priority over upgrade_to_final when both are true.
+        let mut session = StreamSession::new(Arc::clone(&model), opts, StreamConfig::default(), ws)
+            .expect("create session");
+        let cancel_both = AtomicBool::new(true);
+        let upgrade_both = AtomicBool::new(true);
+        let err = session
+            .push_pcm_f32_with_signals(&samples, &cancel_both, &upgrade_both)
+            .expect_err("cancel=true must override upgrade_to_final=true");
+        assert!(matches!(err, WhistleError::Cancelled));
+        let (transcript, recycled_ws) = session
+            .finish_with_workspace()
+            .expect("finish after cancel+upgrade");
+        ws = recycled_ws;
+        assert_eq!(transcript, batch);
+    }
+
+    // 3. Concurrent mid-pass upgrade_to_final on jfk.wav (11.0s) matches full burst bit-for-bit.
+    let jfk = read_wav_f32(&repo_root().join("tests/fixtures/jfk.wav"));
+    let opts = TranscribeOptions {
+        language: Some(Language::En),
+        layers: 8,
+        keywords: None,
+    };
+    let batch = model
+        .transcribe(&jfk, &opts, &mut ws)
+        .expect("batch jfk transcribe");
+
+    let mut session = StreamSession::new(Arc::clone(&model), opts, StreamConfig::default(), ws)
+        .expect("create jfk session");
+    let cancel = AtomicBool::new(false);
+    let upgrade = Arc::new(AtomicBool::new(false));
+    let upgrade_trigger = Arc::clone(&upgrade);
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        upgrade_trigger.store(true, Ordering::Relaxed);
+    });
+    let deltas = session
+        .push_pcm_f32_with_signals(&jfk, &cancel, &upgrade)
+        .expect("concurrent upgrade push must succeed");
+    handle.join().expect("join upgrade thread");
+    assert_eq!(deltas.len(), 1);
+
+    let (transcript, _ws) = session
+        .finish_with_workspace()
+        .expect("finish after concurrent upgrade");
+    assert_eq!(transcript, batch);
+}
+
+#[test]
+fn stream_cached_encoder_invalidated_on_new_audio_and_silence_final_ready() {
+    let Some(model) = load_model() else {
+        return;
+    };
+
+    let root = repo_root();
+    let jfk_short = read_wav_f32(&root.join("tests/fixtures/jfk_short.wav"));
+    let mut ws = model.new_workspace();
+    let opts = TranscribeOptions {
+        language: Some(Language::En),
+        layers: 8,
+        keywords: None,
+    };
+    let batch = model
+        .transcribe(&jfk_short, &opts, &mut ws)
+        .expect("batch transcribe");
+
+    // Push first 2.0s (triggers interim and caches encoder), then buffer remaining tail.
+    let split = 32_000.min(jfk_short.len() / 2);
+    let mut session = StreamSession::new(Arc::clone(&model), opts, StreamConfig::default(), ws)
+        .expect("create session");
+    let deltas = session.push_pcm_f32(&jfk_short[..split]);
+    assert_eq!(deltas.len(), 1);
+    assert!(!session.is_final_ready());
+
+    // Appending tail audio must invalidate cached_encoder so finish() decodes full clip.
+    session.buffer_pcm_f32(&jfk_short[split..]);
+    let (transcript, ws) = session
+        .finish_with_workspace()
+        .expect("finish after cache invalidation");
+    assert_eq!(transcript, batch);
+
+    // Silence clip marks session final-ready immediately after interim pass.
+    let silence = read_wav_f32(&root.join("tests/fixtures/silence.wav"));
+    let mut two_sec_silence = Vec::with_capacity(silence.len() * 2);
+    two_sec_silence.extend_from_slice(&silence);
+    two_sec_silence.extend_from_slice(&silence);
+    let mut session = StreamSession::new(
+        Arc::clone(&model),
+        TranscribeOptions::default(),
+        StreamConfig::default(),
+        ws,
+    )
+    .expect("create silence session");
+    let deltas = session.push_pcm_f32(&two_sec_silence);
+    assert_eq!(deltas.len(), 1);
+    assert!(session.is_final_ready());
+    let (transcript, _ws) = session.finish_with_workspace().expect("finish silence");
+    assert_eq!(transcript.text, "");
+}

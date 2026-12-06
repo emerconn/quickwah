@@ -52,4 +52,5 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 ## NAS Benchmarking
 
 - Stop the long-running production `quickwah` container on the NAS before running benchmark containers so only one STT container runs at a time, then bring it back up afterward.
+- NAS access details (host, SSH user, Docker usage) live in the owner's `homelab` repo (`devices/nas`); run NAS benchmarks inside Docker on the NAS using the single-command wrapper `./scripts/bench-nas.sh` (auto-resolves NAS settings from `../homelab/devices/nas` or `~/.config/quickwah/nas.env`).
 - Do not re-run baseline version benchmarks if those numbers are already recorded in `README.md`, unless explicitly requested.

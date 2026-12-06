@@ -474,16 +474,26 @@ fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
 /// Active streaming transcription session for a single utterance.
 pub trait StreamingSession: Send + 'static {
     /// Pushes 16 kHz mono `f32` PCM samples and runs any due interim decode passes,
-    /// cooperatively aborting with [`WhistleError::Cancelled`] if `cancel` is set.
+    /// cooperatively aborting with [`WhistleError::Cancelled`] if `cancel` is set,
+    /// or promoting directly to a full-quality final decode if `upgrade_to_final` is set.
     fn push_pcm_f32(
         &mut self,
         samples: &[f32],
         cancel: &AtomicBool,
+        upgrade_to_final: &AtomicBool,
     ) -> std::result::Result<Vec<StreamDelta>, WhistleError>;
 
     /// Appends 16 kHz mono `f32` PCM samples into the session buffer without
     /// triggering an interim decode pass (used to flush tail audio before `finish`).
     fn buffer_pcm_f32(&mut self, samples: &[f32]);
+
+    /// Returns `true` when the session already holds a full-quality final pass
+    /// covering all buffered audio (e.g. after an in-flight interim pass was
+    /// upgraded to final), so [`Self::finish`] can return immediately without
+    /// running additional inference.
+    fn is_final_ready(&self) -> bool {
+        false
+    }
 
     /// Returns the cumulative confirmed transcript so far.
     fn confirmed_text(&self) -> &str;
@@ -584,11 +594,12 @@ impl StreamingSession for WhistleStreamSession {
         &mut self,
         samples: &[f32],
         cancel: &AtomicBool,
+        upgrade_to_final: &AtomicBool,
     ) -> std::result::Result<Vec<StreamDelta>, WhistleError> {
         self.session
             .as_mut()
             .expect("stream session is always present until finish or drop")
-            .push_pcm_f32_cancellable(samples, cancel)
+            .push_pcm_f32_with_signals(samples, cancel, upgrade_to_final)
     }
 
     fn buffer_pcm_f32(&mut self, samples: &[f32]) {
@@ -596,6 +607,13 @@ impl StreamingSession for WhistleStreamSession {
             .as_mut()
             .expect("stream session is always present until finish or drop")
             .buffer_pcm_f32(samples);
+    }
+
+    fn is_final_ready(&self) -> bool {
+        self.session
+            .as_ref()
+            .expect("stream session is always present until finish or drop")
+            .is_final_ready()
     }
 
     fn confirmed_text(&self) -> &str {
@@ -842,6 +860,34 @@ type InterimOutput = (
 );
 type InterimTask = tokio::task::JoinHandle<InterimOutput>;
 
+/// Target maximum CPU duty cycle divisor for interim streaming passes (`1/4` = 25%).
+///
+/// When a completed interim pass takes longer than 25% of `step_interval_ms`, the next
+/// interim interval is stretched to `pass_ms * 4` (capped at [`MAX_ADAPTIVE_STEP_MULTIPLIER`]
+/// times `step_interval_ms`) to preserve CPU turbo headroom on low-power CPUs.
+const INTERIM_DUTY_CYCLE_DIVISOR: u64 = 4;
+
+/// Maximum stretch multiplier applied to `step_interval_ms` by adaptive cadence.
+const MAX_ADAPTIVE_STEP_MULTIPLIER: u64 = 4;
+
+/// Computes the effective interim step interval in milliseconds, stretching beyond
+/// `base_step_ms` when the previous interim pass exceeded 25% of `base_step_ms`.
+#[must_use]
+const fn adaptive_step_interval_ms(base_step_ms: u64, last_pass_ms: Option<u64>) -> u64 {
+    let Some(pass_ms) = last_pass_ms else {
+        return base_step_ms;
+    };
+    let stretched = pass_ms.saturating_mul(INTERIM_DUTY_CYCLE_DIVISOR);
+    let max_step = base_step_ms.saturating_mul(MAX_ADAPTIVE_STEP_MULTIPLIER);
+    if stretched <= base_step_ms {
+        base_step_ms
+    } else if stretched >= max_step {
+        max_step
+    } else {
+        stretched
+    }
+}
+
 /// Returns `true` when both buffered audio length and real wall-clock elapsed time
 /// satisfy the streaming cadence thresholds, preventing wasted interim passes on
 /// fast bursts of pre-recorded or buffered audio.
@@ -852,9 +898,10 @@ fn interim_pass_due(
     last_interim_started_at: Option<Instant>,
     now: Instant,
     config: &StreamConfig,
+    effective_step_interval_ms: u64,
 ) -> bool {
     let threshold_ms = if has_run_pass {
-        config.step_interval_ms
+        effective_step_interval_ms
     } else {
         config.min_audio_ms
     };
@@ -869,7 +916,7 @@ fn interim_pass_due(
     }
 
     if let Some(last_started) = last_interim_started_at {
-        let step_interval = Duration::from_millis(config.step_interval_ms);
+        let step_interval = Duration::from_millis(effective_step_interval_ms);
         if now.saturating_duration_since(last_started) < step_interval {
             return false;
         }
@@ -882,11 +929,13 @@ struct ActiveStream {
     session: Option<Box<dyn StreamingSession>>,
     in_flight: Option<InterimTask>,
     interim_cancel: Arc<AtomicBool>,
+    interim_upgrade: Arc<AtomicBool>,
     pending_pcm: Vec<f32>,
     remainder_bytes: Vec<u8>,
     total_samples: usize,
     audio_started_at: Instant,
     last_interim_started_at: Option<Instant>,
+    last_interim_pass_ms: Option<u64>,
     has_run_pass: bool,
     started_emitted: bool,
     last_emitted_text: String,
@@ -914,11 +963,13 @@ impl ActiveStream {
             session,
             in_flight: None,
             interim_cancel: Arc::new(AtomicBool::new(false)),
+            interim_upgrade: Arc::new(AtomicBool::new(false)),
             pending_pcm: Vec::new(),
             remainder_bytes: Vec::new(),
             total_samples: 0,
             audio_started_at: Instant::now(),
             last_interim_started_at: None,
+            last_interim_pass_ms: None,
             has_run_pass: false,
             started_emitted: false,
             last_emitted_text: String::new(),
@@ -999,6 +1050,10 @@ impl ActiveStream {
         }
 
         let now = Instant::now();
+        let effective_step_ms = adaptive_step_interval_ms(
+            state.streaming.engine.step_interval_ms,
+            self.last_interim_pass_ms,
+        );
         if !interim_pass_due(
             self.pending_pcm.len(),
             self.has_run_pass,
@@ -1006,6 +1061,7 @@ impl ActiveStream {
             self.last_interim_started_at,
             now,
             &state.streaming.engine,
+            effective_step_ms,
         ) {
             return;
         }
@@ -1018,19 +1074,30 @@ impl ActiveStream {
             return;
         };
 
+        if effective_step_ms > state.streaming.engine.step_interval_ms {
+            debug!(
+                base_step_ms = state.streaming.engine.step_interval_ms,
+                effective_step_ms,
+                last_pass_ms = ?self.last_interim_pass_ms,
+                "spawning interim streaming pass with adaptive cadence"
+            );
+        }
+
         let mut session = self
             .session
             .take()
             .expect("session checked to be Some before taking");
         let chunk = std::mem::take(&mut self.pending_pcm);
         self.interim_cancel.store(false, Ordering::Relaxed);
+        self.interim_upgrade.store(false, Ordering::Relaxed);
         let cancel = Arc::clone(&self.interim_cancel);
+        let upgrade = Arc::clone(&self.interim_upgrade);
         self.has_run_pass = true;
         self.last_interim_started_at = Some(now);
 
         self.in_flight = Some(tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let res = session.push_pcm_f32(&chunk, &cancel);
+            let res = session.push_pcm_f32(&chunk, &cancel, &upgrade);
             (session, res)
         }));
     }
@@ -1056,7 +1123,13 @@ impl ActiveStream {
         self.session = Some(session);
 
         let deltas = match push_res {
-            Ok(deltas) => deltas,
+            Ok(deltas) => {
+                let pass_ms = deltas
+                    .iter()
+                    .fold(0u64, |acc, delta| acc.saturating_add(delta.pass_ms));
+                self.last_interim_pass_ms = Some(pass_ms);
+                deltas
+            }
             Err(WhistleError::Cancelled) => {
                 debug!("interim streaming pass cancelled");
                 return Ok(());
@@ -1098,13 +1171,14 @@ impl ActiveStream {
         Ok(())
     }
 
-    async fn finish<T: Transcriber, W: AsyncWrite + Unpin>(
-        mut self,
-        state: &ServerState<T>,
-        writer: &mut W,
-    ) -> Result<()> {
+    async fn settle_in_flight(&mut self) {
         if let Some(handle) = self.in_flight.take() {
-            self.interim_cancel.store(true, Ordering::Relaxed);
+            if self.pending_pcm.is_empty() {
+                debug!("upgrading in-flight interim streaming pass to final on audio-stop");
+                self.interim_upgrade.store(true, Ordering::Relaxed);
+            } else {
+                self.interim_cancel.store(true, Ordering::Relaxed);
+            }
             match handle.await {
                 Ok((session, push_res)) => {
                     match push_res {
@@ -1133,6 +1207,15 @@ impl ActiveStream {
             }
         }
         self.interim_cancel.store(false, Ordering::Relaxed);
+        self.interim_upgrade.store(false, Ordering::Relaxed);
+    }
+
+    async fn finish<T: Transcriber, W: AsyncWrite + Unpin>(
+        mut self,
+        state: &ServerState<T>,
+        writer: &mut W,
+    ) -> Result<()> {
+        self.settle_in_flight().await;
 
         let (final_text, final_lang) = if self.total_samples < MIN_AUDIO_SAMPLES
             && !self.has_run_pass
@@ -1146,22 +1229,27 @@ impl ActiveStream {
             (String::new(), self.language)
         } else if let Some(mut session) = self.session.take() {
             let tail = std::mem::take(&mut self.pending_pcm);
-            let permit = state
-                .semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .context("inference semaphore closed")?;
-
-            let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if !tail.is_empty() {
-                    session.buffer_pcm_f32(&tail);
-                }
+            let result = if tail.is_empty() && session.is_final_ready() {
+                debug!("reusing upgraded final pass directly without re-running inference");
                 session.finish()
-            })
-            .await
-            .context("streaming finish task panicked")?;
+            } else {
+                let permit = state
+                    .semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .context("inference semaphore closed")?;
+
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if !tail.is_empty() {
+                        session.buffer_pcm_f32(&tail);
+                    }
+                    session.finish()
+                })
+                .await
+                .context("streaming finish task panicked")?
+            };
 
             match result {
                 Ok(transcript) => {
@@ -1378,7 +1466,6 @@ impl ConnectionSession {
                         ActiveStream::start(state, effective_language, self.request_context.clone())
                     });
                     active.ingest_chunk(&event.payload, self.audio_format);
-                    active.maybe_spawn_interim(state);
                 } else {
                     append_batch_audio_chunk(
                         &mut self.audio_buf,
@@ -1428,6 +1515,29 @@ impl ConnectionSession {
     }
 }
 
+/// Drains all immediately queued events from `ev_rx` before deciding whether to
+/// spawn an interim pass, preventing redundant interims when `audio-stop` (or EOF)
+/// is already queued right behind the final `audio-chunk`.
+///
+/// Returns `Ok(true)` when EOF or channel disconnect is observed.
+async fn drain_queued_events<T: Transcriber, W: AsyncWrite + Unpin>(
+    ev_rx: &mut mpsc::Receiver<Result<Option<WyomingEvent>>>,
+    conn: &mut ConnectionSession,
+    state: &ServerState<T>,
+    writer: &mut W,
+) -> Result<bool> {
+    loop {
+        match ev_rx.try_recv() {
+            Ok(Ok(Some(ev))) => {
+                conn.handle_event(ev, state, writer).await?;
+            }
+            Ok(Ok(None)) | Err(mpsc::error::TryRecvError::Disconnected) => return Ok(true),
+            Ok(Err(err)) => return Err(err),
+            Err(mpsc::error::TryRecvError::Empty) => return Ok(false),
+        }
+    }
+}
+
 /// Handles a single Wyoming TCP connection, supporting multiple sequential
 /// requests (`describe`, `transcribe` + `audio-*`) on the same stream.
 pub async fn handle_connection<T: Transcriber>(
@@ -1451,6 +1561,11 @@ pub async fn handle_connection<T: Transcriber>(
                 res = handle => {
                     if let Some(active) = conn.active_stream.as_mut() {
                         active.handle_interim_result(res, &mut writer).await?;
+                    }
+                    if drain_queued_events(&mut ev_rx, &mut conn, &state, &mut writer).await? {
+                        break;
+                    }
+                    if let Some(active) = conn.active_stream.as_mut() {
                         active.maybe_spawn_interim(&state);
                     }
                     continue;
@@ -1468,6 +1583,12 @@ pub async fn handle_connection<T: Transcriber>(
         };
 
         conn.handle_event(event, &state, &mut writer).await?;
+        if drain_queued_events(&mut ev_rx, &mut conn, &state, &mut writer).await? {
+            break;
+        }
+        if let Some(active) = conn.active_stream.as_mut() {
+            active.maybe_spawn_interim(&state);
+        }
     }
 
     Ok(())
@@ -1764,6 +1885,7 @@ mod tests {
             None,
             started + Duration::from_millis(5),
             &cfg,
+            cfg.step_interval_ms,
         ));
         assert!(!interim_pass_due(
             60_000,
@@ -1772,6 +1894,7 @@ mod tests {
             None,
             started + Duration::from_millis(999),
             &cfg,
+            cfg.step_interval_ms,
         ));
 
         // Real-time first pass: both sample cadence (16,000) and wall-clock (>= 1000 ms) met.
@@ -1782,6 +1905,7 @@ mod tests {
             None,
             started + Duration::from_millis(1000),
             &cfg,
+            cfg.step_interval_ms,
         ));
 
         // Wall-clock satisfied, but sample threshold not yet met.
@@ -1792,9 +1916,10 @@ mod tests {
             None,
             started + Duration::from_millis(1500),
             &cfg,
+            cfg.step_interval_ms,
         ));
 
-        // Subsequent passes require both step_interval_ms wall-clock and sample cadence.
+        // Subsequent passes require both effective step interval wall-clock and sample cadence.
         let first_started = started + Duration::from_millis(1000);
         assert!(!interim_pass_due(
             16_000,
@@ -1803,6 +1928,7 @@ mod tests {
             Some(first_started),
             first_started + Duration::from_millis(999),
             &cfg,
+            cfg.step_interval_ms,
         ));
         assert!(!interim_pass_due(
             15_999,
@@ -1811,6 +1937,7 @@ mod tests {
             Some(first_started),
             first_started + Duration::from_millis(1000),
             &cfg,
+            cfg.step_interval_ms,
         ));
         assert!(interim_pass_due(
             16_000,
@@ -1819,6 +1946,200 @@ mod tests {
             Some(first_started),
             first_started + Duration::from_millis(1000),
             &cfg,
+            cfg.step_interval_ms,
         ));
+
+        // Stretched effective step interval (1600 ms = 25,600 samples) gates both time and samples.
+        assert!(!interim_pass_due(
+            25_600,
+            true,
+            started,
+            Some(first_started),
+            first_started + Duration::from_millis(1599),
+            &cfg,
+            1600,
+        ));
+        assert!(!interim_pass_due(
+            25_599,
+            true,
+            started,
+            Some(first_started),
+            first_started + Duration::from_millis(1600),
+            &cfg,
+            1600,
+        ));
+        assert!(interim_pass_due(
+            25_600,
+            true,
+            started,
+            Some(first_started),
+            first_started + Duration::from_millis(1600),
+            &cfg,
+            1600,
+        ));
+    }
+
+    #[test]
+    fn adaptive_cadence_stretches_above_duty_threshold_and_caps() {
+        // No previous pass -> base step interval unchanged.
+        assert_eq!(adaptive_step_interval_ms(1000, None), 1000);
+
+        // Fast CPU (<= 25% of step_interval_ms) -> unchanged.
+        assert_eq!(adaptive_step_interval_ms(1000, Some(0)), 1000);
+        assert_eq!(adaptive_step_interval_ms(1000, Some(80)), 1000);
+        assert_eq!(adaptive_step_interval_ms(1000, Some(250)), 1000);
+
+        // Slow CPU (> 25% of step_interval_ms) -> stretched to 4 * pass_ms.
+        assert_eq!(adaptive_step_interval_ms(1000, Some(251)), 1004);
+        assert_eq!(adaptive_step_interval_ms(1000, Some(300)), 1200);
+        assert_eq!(adaptive_step_interval_ms(1000, Some(400)), 1600);
+        assert_eq!(adaptive_step_interval_ms(1000, Some(500)), 2000);
+
+        // Capped at 4 * base_step_ms even under severe CPU spikes.
+        assert_eq!(adaptive_step_interval_ms(1000, Some(1000)), 4000);
+        assert_eq!(adaptive_step_interval_ms(1000, Some(5000)), 4000);
+        assert_eq!(adaptive_step_interval_ms(1000, Some(u64::MAX)), 4000);
+    }
+
+    struct CountingTranscriber {
+        push_calls: Arc<std::sync::atomic::AtomicUsize>,
+        finish_samples: Arc<Mutex<Vec<usize>>>,
+    }
+
+    struct CountingSession {
+        push_calls: Arc<std::sync::atomic::AtomicUsize>,
+        finish_samples: Arc<Mutex<Vec<usize>>>,
+        total_samples: usize,
+    }
+
+    impl StreamingSession for CountingSession {
+        fn push_pcm_f32(
+            &mut self,
+            samples: &[f32],
+            _cancel: &AtomicBool,
+            _upgrade_to_final: &AtomicBool,
+        ) -> std::result::Result<Vec<StreamDelta>, WhistleError> {
+            self.push_calls.fetch_add(1, Ordering::SeqCst);
+            self.total_samples += samples.len();
+            Ok(Vec::new())
+        }
+
+        fn buffer_pcm_f32(&mut self, samples: &[f32]) {
+            self.total_samples += samples.len();
+        }
+
+        fn confirmed_text(&self) -> &'static str {
+            ""
+        }
+
+        fn language(&self) -> Option<Language> {
+            Some(Language::En)
+        }
+
+        fn finish(self: Box<Self>) -> std::result::Result<Transcript, WhistleError> {
+            self.finish_samples.lock().unwrap().push(self.total_samples);
+            Ok(Transcript {
+                text: "drained final".to_owned(),
+                language: Language::En,
+                tokens: Vec::new(),
+            })
+        }
+    }
+
+    impl Transcriber for CountingTranscriber {
+        fn transcribe(
+            &self,
+            _pcm_16k_f32: &[f32],
+            _opts: &TranscribeOptions,
+        ) -> std::result::Result<Transcript, WhistleError> {
+            Ok(Transcript {
+                text: "batch".to_owned(),
+                language: Language::En,
+                tokens: Vec::new(),
+            })
+        }
+
+        fn start_stream(
+            &self,
+            _opts: TranscribeOptions,
+            _config: StreamConfig,
+        ) -> std::result::Result<Box<dyn StreamingSession>, WhistleError> {
+            Ok(Box::new(CountingSession {
+                push_calls: Arc::clone(&self.push_calls),
+                finish_samples: Arc::clone(&self.finish_samples),
+                total_samples: 0,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_queued_events_consumes_queued_audio_stop_before_spawning_interim() {
+        let push_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finish_samples = Arc::new(Mutex::new(Vec::new()));
+        let transcriber = Arc::new(CountingTranscriber {
+            push_calls: Arc::clone(&push_calls),
+            finish_samples: Arc::clone(&finish_samples),
+        });
+        let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+        let state = ServerState::new(transcriber, Some(Language::En), 8, keywords, 1)
+            .with_streaming(ServerStreamConfig {
+                enabled: true,
+                engine: StreamConfig {
+                    min_audio_ms: 50,
+                    step_interval_ms: 50,
+                    ..StreamConfig::default()
+                },
+            });
+
+        let mut conn = ConnectionSession::default();
+        let mut wire = Vec::new();
+        let mut fmt_data = Map::new();
+        fmt_data.insert("rate".to_owned(), json!(16_000));
+        fmt_data.insert("width".to_owned(), json!(2));
+        fmt_data.insert("channels".to_owned(), json!(1));
+
+        // Start utterance and backdate `audio_started_at` so min_audio_ms is already met.
+        conn.handle_event(
+            WyomingEvent::with_data("audio-start", fmt_data.clone()),
+            &state,
+            &mut wire,
+        )
+        .await
+        .unwrap();
+        conn.active_stream.as_mut().unwrap().audio_started_at =
+            Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+
+        // Queue final audio-chunk (16,000 samples = 1.0s) followed immediately by audio-stop.
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        ev_tx
+            .send(Ok(Some(WyomingEvent::new("audio-stop"))))
+            .await
+            .unwrap();
+
+        let final_chunk =
+            WyomingEvent::with_data_and_payload("audio-chunk", fmt_data, vec![0u8; 32_000]);
+        conn.handle_event(final_chunk, &state, &mut wire)
+            .await
+            .unwrap();
+        let eof = drain_queued_events(&mut ev_rx, &mut conn, &state, &mut wire)
+            .await
+            .unwrap();
+        assert!(!eof);
+        if let Some(active) = conn.active_stream.as_mut() {
+            active.maybe_spawn_interim(&state);
+        }
+
+        // audio-stop was drained before maybe_spawn_interim, so zero interim passes ran
+        // and finish() received all 16,000 samples directly.
+        assert!(conn.active_stream.is_none());
+        assert_eq!(push_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*finish_samples.lock().unwrap(), vec![16_000]);
+
+        // Queued EOF returns true from drain_queued_events.
+        ev_tx.send(Ok(None)).await.unwrap();
+        let eof = drain_queued_events(&mut ev_rx, &mut conn, &state, &mut wire)
+            .await
+            .unwrap();
+        assert!(eof);
     }
 }

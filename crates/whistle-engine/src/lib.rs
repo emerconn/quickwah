@@ -322,9 +322,9 @@ impl WhistleModel {
             return Err(WhistleError::Cancelled);
         }
 
-        let features = self
-            .frontend
-            .extract(pcm_16k_f32, &self.cact.mel_filterbank);
+        let features =
+            self.frontend
+                .extract_cancellable(pcm_16k_f32, &self.cact.mel_filterbank, cancel)?;
         if features.is_silence {
             return Ok(Transcript {
                 text: String::new(),

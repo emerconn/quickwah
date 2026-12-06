@@ -14,8 +14,10 @@ use crate::keywords::{KeywordAutomaton, KeywordState};
 use crate::{Language, Result, Transcript, WhistleError};
 
 #[inline]
-fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+fn check_stop(cancel: Option<&AtomicBool>, early_stop: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        || early_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+    {
         return Err(WhistleError::Cancelled);
     }
     Ok(())
@@ -137,7 +139,7 @@ pub fn beam_search(
 
 /// Runs autoregressive beam search with configurable `beam_size` (`1` = fast greedy decode)
 /// and optional cooperative cancellation checked between decoder steps.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn beam_search_with_config(
     model: &CactModel,
     cross: &CrossAttentionCache,
@@ -148,7 +150,34 @@ pub fn beam_search_with_config(
     ws: &mut DecoderWorkspace,
     cancel: Option<&AtomicBool>,
 ) -> Result<Transcript> {
-    check_cancelled(cancel)?;
+    beam_search_with_signals(
+        model,
+        cross,
+        forced_language,
+        layers,
+        beam_size,
+        keywords,
+        ws,
+        cancel,
+        None,
+    )
+}
+
+/// Internal beam search entry point supporting both `cancel` and an optional `early_stop`
+/// flag (used to interrupt an interim greedy decode immediately when upgraded to final).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) fn beam_search_with_signals(
+    model: &CactModel,
+    cross: &CrossAttentionCache,
+    forced_language: Option<Language>,
+    layers: usize,
+    beam_size: usize,
+    keywords: Option<&KeywordAutomaton>,
+    ws: &mut DecoderWorkspace,
+    cancel: Option<&AtomicBool>,
+    early_stop: Option<&AtomicBool>,
+) -> Result<Transcript> {
+    check_stop(cancel, early_stop)?;
 
     let width = beam_size.max(1);
     ws.ensure_sized(model, width);
@@ -225,7 +254,7 @@ pub fn beam_search_with_config(
     let mut pos = 1usize;
 
     while !beams.is_empty() && finished < width && pos < model.header.max_seq_len {
-        check_cancelled(cancel)?;
+        check_stop(cancel, early_stop)?;
         proposals.clear();
 
         let (cur_caches, next_caches) = if use_a {
@@ -246,7 +275,7 @@ pub fn beam_search_with_config(
                 .zip(ws.scratches[..n].par_iter_mut())
                 .zip(beam_tops[..n].par_iter_mut())
                 .try_for_each(|(((beam, cache), scratch), top_out)| -> Result<()> {
-                    check_cancelled(cancel)?;
+                    check_stop(cancel, early_stop)?;
                     decoder_step_serial(
                         model,
                         &active_layers,
@@ -279,7 +308,7 @@ pub fn beam_search_with_config(
         } else {
             let scratch = &mut ws.scratches[0];
             for (beam_idx, beam) in beams.iter().enumerate() {
-                check_cancelled(cancel)?;
+                check_stop(cancel, early_stop)?;
                 decoder_step(
                     model,
                     &active_layers,
