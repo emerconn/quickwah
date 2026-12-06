@@ -56,9 +56,9 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All
 | RSS (idle / post-request) | 48.0 / 64.1 MiB | **29.2 / 45.9 MiB** |
 | `silence.wav` (1s, silence gate) | 6.94 ms | **3.09 ms** (2.2× faster) |
 | `jfk_short.wav` (3.75s, burst, `L=8`) | 2,148 ms (1.7× RT) | **714 ms** (5.3× RT, 3.0× faster) |
-| `jfk_short.wav` (3.75s, burst, `L=8` / `6` / `4`) | *not supported* | **714 / 618 / 557 ms** (5.3–6.7× RT) |
+| `jfk_short.wav` (3.75s, burst, `L=6` / `4`) | *not supported* | **618 / 557 ms** (6.1–6.7× RT) |
 | `jfk.wav` (11s, burst, `L=8`) | 7,137 ms (1.5× RT) | **2,421 ms** (4.5× RT, 2.9× faster) |
-| `jfk.wav` (11s, burst, `L=8` / `6` / `4`) | *not supported* | **2,421 / 2,114 / 1,852 ms** (4.5–5.9× RT) |
+| `jfk.wav` (11s, burst, `L=6` / `4`) | *not supported* | **2,114 / 1,852 ms** (5.2–5.9× RT) |
 | `jfk_short.wav` (3.75s, live stream, `L=8` / `6` / `4`) | *not supported* | **713 / 615 / 554 ms** tail (1st chunk `+2.30s`) |
 | `jfk.wav` (11s, live stream, `L=8` / `6` / `4`) | *not supported* | **2,450 / 2,159 / 1,941 ms** tail (1st chunk `+2.30s`) |
 
@@ -71,8 +71,8 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All
 | RSS (idle / post-request) | 51.1 / 67.6 MiB | **33.6 / 51.8 MiB** |
 | `silence.wav` (1s, silence gate) | 2.18 ms | **1.14 ms** (1.9× faster) |
 | `jfk_short.wav` (3.75s, burst, `L=8`) | **75 ms** (49.8× RT) | 170 ms (22.0× RT) |
-| `jfk_short.wav` (3.75s, burst, `L=8` / `6` / `4`) | *not supported* | **170 / 182 / 166 ms** (20.6–22.6× RT) |
+| `jfk_short.wav` (3.75s, burst, `L=6` / `4`) | *not supported* | **182 / 166 ms** (20.6–22.6× RT) |
 | `jfk.wav` (11s, burst, `L=8`) | 592 ms (18.6× RT) | **572 ms** (19.2× RT) |
-| `jfk.wav` (11s, burst, `L=8` / `6` / `4`) | *not supported* | **572 / 522 / 458 ms** (19.2–24.0× RT) |
+| `jfk.wav` (11s, burst, `L=6` / `4`) | *not supported* | **522 / 458 ms** (21.1–24.0× RT) |
 | `jfk_short.wav` (3.75s, live stream, `L=8` / `6` / `4`) | *not supported* | **170 / 141 / 127 ms** tail (1st chunk `+2.10–2.30s`) |
 | `jfk.wav` (11s, live stream, `L=8` / `6` / `4`) | *not supported* | **526 / 473 / 472 ms** tail (1st chunk `+2.10–2.20s`) |
