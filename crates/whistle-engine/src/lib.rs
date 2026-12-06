@@ -340,10 +340,12 @@ impl WhistleModel {
             &mut ws.encoder,
             cancel,
         )?;
-        let cross = encoder::prepare_cross_attention_cancellable(
+        let active_layers = decoder::active_layers_for_depth(opts.layers);
+        let cross = encoder::prepare_cross_attention_for_layers(
             &self.cact,
             &enc_out,
             t_enc,
+            &active_layers,
             &mut ws.encoder,
             cancel,
         )?;
