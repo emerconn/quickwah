@@ -48,3 +48,8 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
   - Symbol navigation: `go_to_definition`, `find_references`, `list_symbols`, `find_symbol`, `inspect_symbol`, `find_callers`, `type_hierarchy`.
   - Impact & diagnostics: `blast_radius` before refactors; `get_diagnostics` for compiler/borrow-checker feedback.
   - Safe edits: `preview_edit` / `simulate_edit` to check diagnostic deltas before applying changes with `safe_apply_edit`.
+
+## NAS Benchmarking
+
+- Stop the long-running production `quickwah` container on the NAS before running benchmark containers so only one STT container runs at a time, then bring it back up afterward.
+- Do not re-run baseline version benchmarks if those numbers are already recorded in `README.md`, unless explicitly requested.
