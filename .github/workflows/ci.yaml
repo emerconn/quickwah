@@ -46,7 +46,7 @@ jobs:
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yaml$|\.github/actions/image/)' <<< "$changed"; then
+          if grep -Eq '^(Dockerfile$|\.dockerignore$|crates/|Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$|\.github/actions/image/)' <<< "$changed"; then
             echo "docker=true" >> "$GITHUB_OUTPUT"
           else
             echo "docker=false" >> "$GITHUB_OUTPUT"
