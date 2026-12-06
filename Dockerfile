@@ -5,7 +5,8 @@
 # Stage 1: Download & verify Cactus Whistle model weights + CA certificates
 # Architecture-independent: runs on $BUILDPLATFORM to avoid QEMU emulation.
 # =============================================================================
-FROM --platform=$BUILDPLATFORM alpine:3.25 AS model
+# nosemgrep -- $BUILDPLATFORM avoids QEMU emulation in this arch-independent stage
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS model
 
 ARG WHISTLE_MODEL_URL="https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact"
 ARG WHISTLE_MODEL_SHA256="b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb"
@@ -25,7 +26,7 @@ RUN apk add --no-cache ca-certificates curl && \
 # AVX flags) so the binary runs on Celeron J4125 (no AVX) with runtime SIMD
 # dispatch.
 # =============================================================================
-FROM rust:1-alpine AS builder
+FROM rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 
 ARG TARGETARCH
 
@@ -75,6 +76,7 @@ ENTRYPOINT ["/quickwah"]
 # Packages a natively compiled static musl binary from the build context:
 #   docker buildx build --target ci --build-arg PREBUILT_BIN=dist/quickwah .
 # =============================================================================
+# nosemgrep -- runtime-base is a local multi-stage build target, not a remote image
 FROM runtime-base AS ci
 
 ARG PREBUILT_BIN=quickwah
@@ -83,6 +85,7 @@ COPY --chmod=0755 ${PREBUILT_BIN} /quickwah
 # =============================================================================
 # Stage 4b: Default target (source build inside Docker)
 # =============================================================================
+# nosemgrep -- runtime-base is a local multi-stage build target, not a remote image
 FROM runtime-base AS runtime
 
 COPY --from=builder --chmod=0755 /out/quickwah /quickwah
