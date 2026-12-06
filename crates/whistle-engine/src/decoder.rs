@@ -3,9 +3,10 @@
 use crate::cact::{CactModel, TEXT_VOCAB_SIZE};
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::{
-    HadaMlpScratch, QuantizedActivation, dot_f32, engram_hash_row, fake_quant8, hada_mlp,
-    mhc_begin, mhc_finish, qmat_row_float, qmat_vec, qmat_vec_slice, qmat_vec_slice_serial,
-    rope_inplace, sigmoid, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
+    HadaMlpScratch, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32, engram_hash_row,
+    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, qmat_row_float,
+    qmat_vec, qmat_vec_slice, qmat_vec_slice_serial, rope_inplace_with_trig, sigmoid,
+    softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
 };
 use crate::{MAX_DECODER_LAYERS, MIN_DECODER_LAYERS};
 
@@ -188,6 +189,9 @@ pub struct DecoderScratch {
     pub logits: Vec<f32>,
     pub quant: QuantizedActivation,
     pub hada_scratch: HadaMlpScratch,
+    pub rope_inv_freq: Vec<f64>,
+    pub rope_cos: Vec<f64>,
+    pub rope_sin: Vec<f64>,
 }
 
 impl DecoderScratch {
@@ -234,6 +238,12 @@ impl DecoderScratch {
         if self.logits.len() < h.vocab {
             self.logits.resize(h.vocab, 0.0);
         }
+        let half_qk = h.qk_head_dim / 2;
+        if self.rope_inv_freq.len() != half_qk {
+            self.rope_inv_freq = compute_rope_inv_freq(h.qk_head_dim, h.rope_theta);
+        }
+        self.rope_cos.resize(half_qk, 0.0);
+        self.rope_sin.resize(half_qk, 0.0);
     }
 }
 
@@ -381,6 +391,17 @@ fn decoder_step_inner(
         ws.scores.resize(min_scores, 0.0);
     }
 
+    // Precompute RoPE (cos, sin) once for `pos`, shared across all active layers and heads.
+    let half_qk = qk_dim / 2;
+    if ws.rope_inv_freq.len() != half_qk {
+        ws.rope_inv_freq = compute_rope_inv_freq(qk_dim, rope_theta);
+    }
+    if ws.rope_cos.len() != half_qk {
+        ws.rope_cos.resize(half_qk, 0.0);
+        ws.rope_sin.resize(half_qk, 0.0);
+    }
+    fill_rope_trig(pos, &ws.rope_inv_freq, &mut ws.rope_cos, &mut ws.rope_sin);
+
     // 1. Token embedding scaled by sqrt(d_model), replicated into all 4 mHC lanes.
     qmat_row_float(mmap, &model.embedding, token as usize, &mut ws.x);
     let emb_scale = (d_model as f32).sqrt();
@@ -457,9 +478,7 @@ fn decoder_step_inner(
                 let src_slot = (pos - lag) % ring_len;
                 let src = &val_ring[src_slot * d_model..(src_slot + 1) * d_model];
                 let tap = &site.taps[p * d_model..(p + 1) * d_model];
-                for ((dst, &sv), &tv) in tapped.iter_mut().zip(src.iter()).zip(tap.iter()) {
-                    *dst += sv * tv;
-                }
+                fma_slice_f32(tapped, src, tap);
             }
         }
     }
@@ -500,9 +519,7 @@ fn decoder_step_inner(
             }
             let denom = (ss_u / d_model_f64 + 1e-6).sqrt() * (ss_k / d_model_f64 + 1e-6).sqrt();
             let alpha = sigmoid(((dot / denom) * inv_sqrt_d) as f32);
-            for (xv, &vv) in ws.x.iter_mut().zip(val_tapped.iter()) {
-                *xv += alpha * vv;
-            }
+            axpy_f32(&mut ws.x, val_tapped, alpha);
         }
 
         // 3b. Causal GQA Self-Attention (8q:2kv, qk=48, v=64, 3-tap causal conv).
@@ -552,13 +569,13 @@ fn decoder_step_inner(
         for qh in 0..num_heads {
             let slice = &mut ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
             zc_rms_norm_inplace(slice, &blk.q_norm);
-            rope_inplace(slice, pos, rope_theta);
+            rope_inplace_with_trig(slice, &ws.rope_cos, &ws.rope_sin);
             fake_quant8(slice);
         }
         for kh in 0..num_kv_heads {
             let k_slice = &mut ws.kv[kh * qk_dim..(kh + 1) * qk_dim];
             zc_rms_norm_inplace(k_slice, &blk.k_norm);
-            rope_inplace(k_slice, pos, rope_theta);
+            rope_inplace_with_trig(k_slice, &ws.rope_cos, &ws.rope_sin);
             fake_quant8(k_slice);
 
             let v_slice = &mut ws.vv[kh * v_dim..(kh + 1) * v_dim];
@@ -582,9 +599,7 @@ fn decoder_step_inner(
             for t in 0..=pos {
                 let w = ws.scores[t];
                 let v_head = &lcache.v[t * v_stride + kh * v_dim..t * v_stride + (kh + 1) * v_dim];
-                for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
-                    *dst += w * vv;
-                }
+                axpy_f32(out_head, v_head, w);
             }
         }
 
@@ -595,9 +610,7 @@ fn decoder_step_inner(
         qmat_vec(mmap, &blk.out_proj, &ws.quant, &mut ws.proj_out);
         zc_rms_norm_inplace(&mut ws.proj_out, &blk.post_norm);
         let self_gate = sigmoid(blk.attn_gate);
-        for (xv, &yv) in ws.x.iter_mut().zip(ws.proj_out.iter()) {
-            *xv += self_gate * yv;
-        }
+        axpy_f32(&mut ws.x, &ws.proj_out, self_gate);
 
         // 3c. Gated Cross-Attention (8q:8kv, qk=48, v=64, no RoPE).
         zc_rms_norm(&ws.x, &ca.cross_norm, &mut ws.h_norm);
@@ -630,9 +643,7 @@ fn decoder_step_inner(
                 let w = ws.scores[t];
                 let v_head =
                     &cross_vals[t * val_stride + head * v_dim..t * val_stride + (head + 1) * v_dim];
-                for (dst, &vv) in out_head.iter_mut().zip(v_head.iter()) {
-                    *dst += w * vv;
-                }
+                axpy_f32(out_head, v_head, w);
             }
         }
 
@@ -643,9 +654,7 @@ fn decoder_step_inner(
         qmat_vec(mmap, &ca.out_proj, &ws.quant, &mut ws.proj_out);
         zc_rms_norm_inplace(&mut ws.proj_out, &ca.post_cross_norm);
         let cross_gate = sigmoid(ca.cross_gate);
-        for (xv, &yv) in ws.x.iter_mut().zip(ws.proj_out.iter()) {
-            *xv += cross_gate * yv;
-        }
+        axpy_f32(&mut ws.x, &ws.proj_out, cross_gate);
 
         // 3d. Monarch Hadamard MLP (full step).
         zc_rms_norm(&ws.x, &blk.pre_hada, &mut ws.h_norm);
@@ -744,9 +753,7 @@ fn apply_ring_taps(
         let src_slot = (pos - j) % ring_len;
         let src = &ring[src_slot * dim..(src_slot + 1) * dim];
         let tap = &taps[j * dim..(j + 1) * dim];
-        for ((dst, &sv), &tv) in out.iter_mut().zip(src.iter()).zip(tap.iter()) {
-            *dst += sv * tv;
-        }
+        fma_slice_f32(out, src, tap);
     }
 }
 
