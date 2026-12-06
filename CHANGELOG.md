@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.5.0](https://github.com/emerconn/quickwah/compare/v0.4.2...v0.5.0) (2026-12-06)
+
+
+### Features
+
+* **stream:** add optional trailing-silence encoder reuse ([#70](https://github.com/emerconn/quickwah/issues/70)) ([#81](https://github.com/emerconn/quickwah/issues/81)) ([0e6f3da](https://github.com/emerconn/quickwah/commit/0e6f3dad7192a615a04a2e65fdc7478198ff955f))
+
+
+### Performance
+
+* add SSE4.1 & ARM64 NEON fast CQ2/CQ4 kernel parity and single-pshufb abs_q ([#67](https://github.com/emerconn/quickwah/issues/67)) ([#74](https://github.com/emerconn/quickwah/issues/74)) ([268fe63](https://github.com/emerconn/quickwah/commit/268fe639cc8cdb7972bd8d08061a4a309c855be3))
+* add SSE4.1 & ARM64 NEON fast CQ2/CQ4 parity and single-pshufb abs_q optimization ([268fe63](https://github.com/emerconn/quickwah/commit/268fe639cc8cdb7972bd8d08061a4a309c855be3))
+* promote interim encoder state and fix live-stream tail latency ([#66](https://github.com/emerconn/quickwah/issues/66)) ([#73](https://github.com/emerconn/quickwah/issues/73)) ([d52f202](https://github.com/emerconn/quickwah/commit/d52f202dea017517197cc4bf3e657031cf7003ab))
+* structural overhead reductions across encoder, audio, beam, and SIMD kernels ([#69](https://github.com/emerconn/quickwah/issues/69)) ([#79](https://github.com/emerconn/quickwah/issues/79)) ([628bc16](https://github.com/emerconn/quickwah/commit/628bc162a5ff21a8f4207220be0befe25bfea031))
+* vectorize expf activations with SIMD polynomial and use multiplicative Sinkhorn ([#71](https://github.com/emerconn/quickwah/issues/71)) ([#78](https://github.com/emerconn/quickwah/issues/78)) ([d1b6bcf](https://github.com/emerconn/quickwah/commit/d1b6bcf5a35a8ace22dbc3ad30627c29b1284cf8))
+* **whistle-engine:** batch qmat_mat for 5-beam lm_head and 4-frame encoder ([c47d4d2](https://github.com/emerconn/quickwah/commit/c47d4d253dcc82918c062816e96886e653422748))
+* **whistle-engine:** batch qmat_mat for 5-beam lm_head and 4-frame encoder ([#68](https://github.com/emerconn/quickwah/issues/68)) ([#80](https://github.com/emerconn/quickwah/issues/80)) ([c47d4d2](https://github.com/emerconn/quickwah/commit/c47d4d253dcc82918c062816e96886e653422748))
+
+
+### Documentation
+
+* highlight speedup over native C++ libcactus in README benchmarks ([#64](https://github.com/emerconn/quickwah/issues/64)) ([b4d3759](https://github.com/emerconn/quickwah/commit/b4d37598916c69930f6013231e0287c4218c2a9d))
+* trim AGENTS.md to reduce token overhead ([#76](https://github.com/emerconn/quickwah/issues/76)) ([441ec0b](https://github.com/emerconn/quickwah/commit/441ec0b30c5745f6870ee83e201df612bca80635))
+* update project tagline in README and Dockerfile ([#77](https://github.com/emerconn/quickwah/issues/77)) ([26854d2](https://github.com/emerconn/quickwah/commit/26854d2486138ae23a46bc60da23b4802859c782))
+* update README benchmarks for v0.5.0 ([#82](https://github.com/emerconn/quickwah/issues/82)) ([68a30f4](https://github.com/emerconn/quickwah/commit/68a30f4fb91f294adf22a1bc200b9176128a6eb5))
+
+
+### CI
+
+* enable CodeQL dependency caching for Rust ([#75](https://github.com/emerconn/quickwah/issues/75)) ([9428638](https://github.com/emerconn/quickwah/commit/9428638d296825a73c0fdfc384aa12f8963e6bca))
+
 ## [0.4.2](https://github.com/emerconn/quickwah/compare/v0.4.1...v0.4.2) (2026-12-06)
 
 
