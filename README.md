@@ -93,15 +93,15 @@ Rust `v0.3.0` latency and CPU time across decoder layer depths (0 dropped words 
 
 ### Comparison to Other Wyoming STT Servers
 
-Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s voice command (`quickwah` and `arpena/whistle-wyoming` directly measured on Celeron J4125; other servers are typical CPU-only ranges):
+Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s voice command (`quickwah` and `arpena/whistle-wyoming` directly measured on Celeron J4125; other servers are typical CPU-only ranges; ratios are vs `quickwah` at default `L=8`):
 
 | Wyoming STT Server | Latency | CPU Time / Command | Image Size | Memory | Live-Streaming | HA Keyword Biasing |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
 | **`quickwah` (`v0.3.0`)** | **0.56–0.71s** | **0.59–0.76 CPU-s** | **19.8 MB** | **29–46 MiB** | ✅ | ✅ |
-| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s | 6.43 CPU-s | 184 MB | 48–64 MiB | ❌ | ✅ |
-| `faster-whisper` (`small-int8`) | ~3–8s | ~10–25 CPU-s | ~800 MB–1.5 GB | ~500–800 MiB | ❌ | ❌ |
-| `faster-whisper` (`base-int8`) | ~1.5–3s | ~4–10 CPU-s | ~800 MB–1.5 GB | ~300–500 MiB | ❌ | ❌ |
-| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s | ~2–5 CPU-s | ~800 MB–1.5 GB | ~200–350 MiB | ❌ | ❌ |
-| `whisper.cpp` (`base` / `small`) | ~1.5–5s | ~4–18 CPU-s | ~100–250 MB | ~150–400 MiB | ⚠️ Usually no | ❌ |
-| `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s | ~1–3 CPU-s | ~200–400 MB | ~150–400 MiB | ⚠️ Model-dependent | ❌ |
-| `wyoming-vosk` | ~0.2–0.5s | ~0.3–0.8 CPU-s | ~150–300 MB | ~100–200 MiB | ✅ | ⚠️ Limited |
+| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s (3.0× slower) | 6.43 CPU-s (8.5× more) | 184 MB (9.3× larger) | 48–64 MiB (1.4–1.6× more) | ❌ | ✅ |
+| `faster-whisper` (`small-int8`) | ~3–8s (~4–11× slower) | ~10–25 CPU-s (~13–33× more) | ~800 MB–1.5 GB (~40–75× larger) | ~500–800 MiB (~11–17× more) | ❌ | ❌ |
+| `faster-whisper` (`base-int8`) | ~1.5–3s (~2–4× slower) | ~4–10 CPU-s (~5–13× more) | ~800 MB–1.5 GB (~40–75× larger) | ~300–500 MiB (~7–11× more) | ❌ | ❌ |
+| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s (~1.1–2× slower) | ~2–5 CPU-s (~3–7× more) | ~800 MB–1.5 GB (~40–75× larger) | ~200–350 MiB (~4–8× more) | ❌ | ❌ |
+| `whisper.cpp` (`base` / `small`) | ~1.5–5s (~2–7× slower) | ~4–18 CPU-s (~5–24× more) | ~100–250 MB (~5–13× larger) | ~150–400 MiB (~3–9× more) | ⚠️ Usually no | ❌ |
+| `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s (~2× faster–1.3× slower) | ~1–3 CPU-s (~1.3–4× more) | ~200–400 MB (~10–20× larger) | ~150–400 MiB (~3–9× more) | ⚠️ Model-dependent | ❌ |
+| `wyoming-vosk` | ~0.2–0.5s (~1.4–3.5× faster) | ~0.3–0.8 CPU-s (comparable) | ~150–300 MB (~8–15× larger) | ~100–200 MiB (~2–4× more) | ✅ | ⚠️ Limited |
