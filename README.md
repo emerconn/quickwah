@@ -1,6 +1,6 @@
 # quickwah
 
-Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server for Home Assistant using [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
+The fastest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text for Home Assistant, powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
 
 **Compared to `faster-whisper`**: **3–30× faster** on low-power CPUs, **~10× less memory**, **~40× smaller image**, and **3–33× less CPU per command**—with live-streaming and Home Assistant keyword biasing built in. ([Benchmarks](#benchmarks))
 
