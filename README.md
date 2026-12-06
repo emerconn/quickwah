@@ -2,25 +2,22 @@
 
 The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text (STT) server, powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) in 100% pure Rust.
 
-> *Named after a Western quickdraw + the classic desert "wah-wah-wah" whistle by Ennio Morricone from **The Good, the Bad and the Ugly**.*
-
 ## Why quickwah?
 
-Compared to `faster-whisper` on low-power CPUs (such as an Intel Celeron J4125 NAS or Raspberry Pi-class hardware), `quickwah` delivers ([full benchmarks](https://emerconn.github.io/quickwah/benchmarks.html)):
+Compared to `faster-whisper` (OpenAI's Whisper), `quickwah` runs much faster using far fewer resources—easily hostable on low-end hardware like 4-core Intel Celeron CPUs and Raspberry Pis ([full benchmarks](https://emerconn.github.io/quickwah/benchmarks.html)):
 
 - **7–70× faster** transcription (`0.08–0.11s` for a typical 3.75s voice command)
-- **~6–15× less memory** (`32–53 MiB` RSS)
+- **~6–15× less memory** (`32–53 MiB` RAM)
 - **~40× smaller container image** (`19.9 MB` `FROM scratch` with `whistle.cact` baked in)
 - **6–75× less CPU per command** (`0.24–0.33 CPU-s`)
 
 ## Key Features
 
-- **100% Pure Rust**: Zero Python, zero C/C++ FFI, and `rustls` instead of OpenSSL.
-- **Tiny Multi-Arch Image**: `FROM scratch` (~20 MB) for `linux/amd64` and `linux/arm64`, running as a non-root user (`10001:10001`) with a read-only root filesystem.
-- **Runtime SIMD Dispatch**: Compiles for baseline x86-64 and dispatches at runtime to `AVX2+FMA`, `SSSE3/SSE4.1` (for non-AVX CPUs like Celeron J4125), or `ARM64 NEON/dotprod`.
-- **Live-Streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, optional encoder reuse on trailing VAD silence, and `--no-streaming` batch mode.
-- **Home Assistant Keyword Biasing**: Optional WebSocket sync of your Home Assistant entities and areas plus custom extra keywords to boost recognition accuracy for smart-home commands.
-- **7 Supported Languages**: English (`en`), German (`de`), French (`fr`), Spanish (`es`), Italian (`it`), Dutch (`nl`), and Polish (`pl`).
+- **Tiny & self-contained**: ~20 MB Docker image (`amd64` & `arm64`) with the model built in—no GPU required.
+- **Runs on any CPU**: Fast on low-power NAS boxes, Raspberry Pis, and mini-PCs alike.
+- **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
+- **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
+- **7 languages**: English, German, French, Spanish, Italian, Dutch, and Polish.
 
 ## Quick Start
 
@@ -51,7 +48,7 @@ Typical CPU-only performance on low-power hardware (Intel Celeron J4125 / Raspbe
 | `faster-whisper`<br>`tiny-int8` | ~0.8–1.5s<br>(7–13× slower) | ~2–5 | ~0.8–1.5&nbsp;GB | ~200–350&nbsp;MiB | ❌ | ❌ |
 | `faster-whisper`<br>`small-int8` | ~3–8s<br>(27–71× slower) | ~10–25 | ~0.8–1.5&nbsp;GB | ~500–800&nbsp;MiB | ❌ | ❌ |
 
-See [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) for full NAS & desktop results, decoder layer scaling (`L=8`/`L=6`/`L=4`), and comparisons with `whisper.cpp`, `sherpa-onnx`, and `wyoming-vosk`.
+See full benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
 
 ## Documentation
 
