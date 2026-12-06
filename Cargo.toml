@@ -38,3 +38,9 @@ opt-level = 3
 
 [profile.release.package."*"]
 opt-level = "z"
+
+[profile.release.package.rayon]
+opt-level = 3
+
+[profile.release.package.rayon-core]
+opt-level = 3

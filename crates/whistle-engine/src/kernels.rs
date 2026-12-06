@@ -509,23 +509,52 @@ fn qmat_vec_slice_scalar(
     }
 }
 
-/// Active SIMD/scalar backend selected once per `qmat_vec_slice` call.
-#[derive(Clone, Copy)]
+/// Active SIMD/scalar backend selected once and cached for the process lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum QMatBackend {
+    Scalar = 1,
     #[cfg(target_arch = "x86_64")]
-    Avx2Fma,
+    Sse41 = 2,
     #[cfg(target_arch = "x86_64")]
-    Sse41,
+    Avx2Fma = 3,
     #[cfg(target_arch = "aarch64")]
-    Dotprod,
+    Neon = 4,
     #[cfg(target_arch = "aarch64")]
-    Neon,
-    Scalar,
+    Dotprod = 5,
 }
 
 impl QMatBackend {
     #[inline]
     fn detect() -> Self {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        static CACHED: AtomicU8 = AtomicU8::new(0);
+
+        match CACHED.load(Ordering::Relaxed) {
+            #[cfg(target_arch = "x86_64")]
+            3 => Self::Avx2Fma,
+            #[cfg(target_arch = "x86_64")]
+            2 => Self::Sse41,
+            #[cfg(target_arch = "aarch64")]
+            5 => Self::Dotprod,
+            #[cfg(target_arch = "aarch64")]
+            4 => Self::Neon,
+            1 => Self::Scalar,
+            _ => Self::detect_slow(&CACHED),
+        }
+    }
+
+    #[cold]
+    fn detect_slow(cache: &std::sync::atomic::AtomicU8) -> Self {
+        use std::sync::atomic::Ordering;
+
+        let backend = Self::detect_uncached();
+        cache.store(backend as u8, Ordering::Relaxed);
+        backend
+    }
+
+    fn detect_uncached() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx2")
@@ -703,9 +732,9 @@ pub fn qmat_row_float(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
     }
 }
 
-/// Symmetric int8 fake quantization in-place (used on Q, K, V, and engram values).
+/// Scalar reference symmetric int8 fake quantization in-place.
 #[inline]
-pub fn fake_quant8(x: &mut [f32]) {
+fn fake_quant8_scalar(x: &mut [f32]) {
     let mut mx = 0.0f32;
     for &v in x.iter() {
         let av = v.abs();
@@ -721,6 +750,42 @@ pub fn fake_quant8(x: &mut [f32]) {
     for v in x.iter_mut() {
         *v = round_away_from_zero(*v * inv_sc) * sc;
     }
+}
+
+/// Symmetric int8 fake quantization in-place (used on Q, K, V, and engram values).
+#[inline]
+pub fn fake_quant8(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::fake_quant8_avx2(x);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::fake_quant8_sse41(x);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::fake_quant8_neon(x);
+            }
+            return;
+        }
+    }
+    fake_quant8_scalar(x);
 }
 
 /// Scalar reference zero-centered `RMSNorm`.
@@ -1115,23 +1180,67 @@ pub fn softmax_inplace(x: &mut [f32]) {
     softmax_inplace_scalar(x);
 }
 
+/// Scalar reference numerically stable `log(sum(exp(x)))`.
+#[inline]
+#[must_use]
+fn log_sum_exp_scalar(x: &[f32]) -> f32 {
+    if x.is_empty() {
+        return f32::NEG_INFINITY;
+    }
+    let mut mx = f32::NEG_INFINITY;
+    for &v in x {
+        if v > mx {
+            mx = v;
+        }
+    }
+    let mut sum = 0.0f64;
+    for &v in x {
+        sum += f64::from((v - mx).exp());
+    }
+    mx + (sum.ln() as f32)
+}
+
+/// Numerically stable `log(sum(exp(x)))` using runtime-dispatched SIMD.
+///
+/// Returns `f32::NEG_INFINITY` for an empty slice.
+#[inline]
+#[must_use]
+pub fn log_sum_exp(x: &[f32]) -> f32 {
+    if x.is_empty() {
+        return f32::NEG_INFINITY;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check confirmed AVX2 and FMA support.
+            #[allow(unsafe_code)]
+            return unsafe { simd_x86::log_sum_exp_avx2_fma(x) };
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            return unsafe { simd_x86::log_sum_exp_sse41(x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            return unsafe { simd_aarch64::log_sum_exp_neon(x) };
+        }
+    }
+    log_sum_exp_scalar(x)
+}
+
 /// Scalar reference numerically stable in-place log-softmax.
 #[inline]
 fn log_softmax_inplace_scalar(x: &mut [f32]) {
     if x.is_empty() {
         return;
     }
-    let mut mx = f32::NEG_INFINITY;
-    for &v in x.iter() {
-        if v > mx {
-            mx = v;
-        }
-    }
-    let mut sum = 0.0f64;
-    for &v in x.iter() {
-        sum += f64::from((v - mx).exp());
-    }
-    let lse = mx + (sum.ln() as f32);
+    let lse = log_sum_exp_scalar(x);
     for v in x.iter_mut() {
         *v -= lse;
     }
@@ -1558,8 +1667,9 @@ pub fn mhc_begin(
     }
 }
 
-/// Applies `mhc.finish(stream, x, u)` updating the 4-lane residual `stream` in-place.
-pub fn mhc_finish(stream: &mut [f32], x: &[f32], u: &[f32], step: &MhcStep, d_model: usize) {
+/// Scalar reference `mhc.finish(stream, x, u)` updating the 4-lane residual `stream` in-place.
+#[inline]
+fn mhc_finish_scalar(stream: &mut [f32], x: &[f32], u: &[f32], step: &MhcStep, d_model: usize) {
     const LANES: usize = 4;
     debug_assert_eq!(stream.len(), LANES * d_model);
     debug_assert_eq!(x.len(), d_model);
@@ -1577,6 +1687,47 @@ pub fn mhc_finish(stream: &mut [f32], x: &[f32], u: &[f32], step: &MhcStep, d_mo
                 step.h_post[i] * y + r[0] * s0 + r[1] * s1 + r[2] * s2 + r[3] * s3;
         }
     }
+}
+
+/// Applies `mhc.finish(stream, x, u)` updating the 4-lane residual `stream` in-place.
+#[inline]
+pub fn mhc_finish(stream: &mut [f32], x: &[f32], u: &[f32], step: &MhcStep, d_model: usize) {
+    const LANES: usize = 4;
+    debug_assert_eq!(stream.len(), LANES * d_model);
+    debug_assert_eq!(x.len(), d_model);
+    debug_assert_eq!(u.len(), d_model);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::mhc_finish_avx2(stream, x, u, step, d_model);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::mhc_finish_sse41(stream, x, u, step, d_model);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::mhc_finish_neon(stream, x, u, step, d_model);
+            }
+            return;
+        }
+    }
+    mhc_finish_scalar(stream, x, u, step, d_model);
 }
 
 /// Reusable scratch buffers for `hada_mlp`.
@@ -1869,43 +2020,44 @@ pub fn conv1d_causal_taps(
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 mod simd_x86 {
     use std::arch::x86_64::{
-        __m128, __m128d, __m128i, __m256, __m256i, _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
-        _mm_abs_epi8, _mm_add_epi32, _mm_add_pd, _mm_add_ps, _mm_add_sd, _mm_add_ss, _mm_and_ps,
-        _mm_and_si128, _mm_castsi128_ps, _mm_cvtepi8_epi16, _mm_cvtepi32_pd, _mm_cvtps_epi32,
-        _mm_cvtps_pd, _mm_cvtsd_f64, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_cvttps_epi32,
-        _mm_div_ps, _mm_floor_ps, _mm_loadu_ps, _mm_loadu_si128, _mm_madd_epi16, _mm_maddubs_epi16,
-        _mm_max_ps, _mm_min_ps, _mm_movehdup_ps, _mm_movehl_ps, _mm_moveldup_ps, _mm_movelh_ps,
-        _mm_mul_pd, _mm_mul_ps, _mm_or_ps, _mm_packs_epi16, _mm_packs_epi32, _mm_round_ps,
-        _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_pd, _mm_set1_ps, _mm_setr_epi8,
-        _mm_setr_pd, _mm_setr_ps, _mm_setzero_pd, _mm_setzero_ps, _mm_setzero_si128,
-        _mm_shuffle_epi8, _mm_shuffle_ps, _mm_sign_epi8, _mm_slli_epi32, _mm_srli_epi16,
-        _mm_srli_si128, _mm_storeu_pd, _mm_storeu_ps, _mm_storeu_si128, _mm_sub_ps,
+        __m128, __m128d, __m128i, __m256, __m256i, _CMP_LT_OQ, _MM_FROUND_NO_EXC,
+        _MM_FROUND_TO_NEAREST_INT, _mm_abs_epi8, _mm_add_epi32, _mm_add_pd, _mm_add_ps, _mm_add_sd,
+        _mm_add_ss, _mm_and_ps, _mm_and_si128, _mm_castsi128_ps, _mm_cmplt_ps, _mm_cvtepi8_epi16,
+        _mm_cvtepi32_pd, _mm_cvtps_epi32, _mm_cvtps_pd, _mm_cvtsd_f64, _mm_cvtsi128_si32,
+        _mm_cvtss_f32, _mm_cvttps_epi32, _mm_div_ps, _mm_floor_ps, _mm_loadu_ps, _mm_loadu_si128,
+        _mm_madd_epi16, _mm_maddubs_epi16, _mm_max_ps, _mm_min_ps, _mm_movehdup_ps, _mm_movehl_ps,
+        _mm_moveldup_ps, _mm_movelh_ps, _mm_mul_pd, _mm_mul_ps, _mm_or_ps, _mm_packs_epi16,
+        _mm_packs_epi32, _mm_round_ps, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_pd,
+        _mm_set1_ps, _mm_setr_epi8, _mm_setr_pd, _mm_setr_ps, _mm_setzero_pd, _mm_setzero_ps,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_ps, _mm_sign_epi8, _mm_slli_epi32,
+        _mm_srli_epi16, _mm_srli_si128, _mm_storeu_pd, _mm_storeu_ps, _mm_storeu_si128, _mm_sub_ps,
         _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
         _mm_unpackhi_pd, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
         _mm_unpacklo_epi64, _mm_xor_ps, _mm256_abs_epi8, _mm256_add_epi32, _mm256_add_pd,
         _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_broadcastsi128_si256,
         _mm256_castpd256_pd128, _mm256_castps128_ps256, _mm256_castps256_ps128,
-        _mm256_castsi128_si256, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
-        _mm256_cvtepi32_pd, _mm256_cvtps_epi32, _mm256_cvtps_pd, _mm256_cvttps_epi32,
-        _mm256_div_ps, _mm256_extractf128_pd, _mm256_extractf128_ps, _mm256_extracti128_si256,
-        _mm256_floor_ps, _mm256_fmadd_pd, _mm256_fmadd_ps, _mm256_insertf128_ps,
-        _mm256_inserti128_si256, _mm256_loadu_ps, _mm256_loadu_si256, _mm256_madd_epi16,
-        _mm256_maddubs_epi16, _mm256_max_ps, _mm256_min_ps, _mm256_movehdup_ps, _mm256_moveldup_ps,
-        _mm256_mul_pd, _mm256_mul_ps, _mm256_or_ps, _mm256_packs_epi16, _mm256_packs_epi32,
-        _mm256_permute_ps, _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32, _mm256_round_ps,
-        _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_pd, _mm256_set1_ps,
-        _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_pd, _mm256_setr_ps, _mm256_setzero_pd,
-        _mm256_setzero_ps, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8,
-        _mm256_slli_epi32, _mm256_srli_epi16, _mm256_storeu_pd, _mm256_storeu_ps,
-        _mm256_storeu_si256, _mm256_sub_ps, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16,
-        _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
-        _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_ps,
+        _mm256_castsi128_si256, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmp_ps,
+        _mm256_cvtepi8_epi16, _mm256_cvtepi32_pd, _mm256_cvtps_epi32, _mm256_cvtps_pd,
+        _mm256_cvttps_epi32, _mm256_div_ps, _mm256_extractf128_pd, _mm256_extractf128_ps,
+        _mm256_extracti128_si256, _mm256_floor_ps, _mm256_fmadd_pd, _mm256_fmadd_ps,
+        _mm256_insertf128_ps, _mm256_inserti128_si256, _mm256_loadu_ps, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_ps, _mm256_min_ps, _mm256_movehdup_ps,
+        _mm256_moveldup_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_or_ps, _mm256_packs_epi16,
+        _mm256_packs_epi32, _mm256_permute_ps, _mm256_permute4x64_epi64,
+        _mm256_permutevar8x32_epi32, _mm256_round_ps, _mm256_set1_epi8, _mm256_set1_epi16,
+        _mm256_set1_epi32, _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi8, _mm256_setr_epi32,
+        _mm256_setr_pd, _mm256_setr_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi32, _mm256_srli_epi16,
+        _mm256_storeu_pd, _mm256_storeu_ps, _mm256_storeu_si256, _mm256_sub_ps,
+        _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
+        _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+        _mm256_xor_ps,
     };
 
     use super::{
         EXP_C2, EXP_C3, EXP_C4, EXP_C5, EXP_C6, EXP_C7, EXP_HI, EXP_LN2_HI, EXP_LN2_LO, EXP_LO,
-        EXP_LOG2E, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar, fwht_scalar,
-        round_away_from_zero, sigmoid, silu,
+        EXP_LOG2E, MhcStep, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar,
+        fwht_scalar, round_away_from_zero, sigmoid, silu,
     };
     use crate::cact::QMat;
 
@@ -5339,9 +5491,9 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn log_softmax_inplace_avx2_fma(x: &mut [f32]) {
+    pub unsafe fn log_sum_exp_avx2_fma(x: &[f32]) -> f32 {
         let len = x.len();
-        let ptr = x.as_mut_ptr();
+        let ptr = x.as_ptr();
         // SAFETY: AVX2+FMA enabled; all pointer accesses stay within `0..len`.
         unsafe {
             let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
@@ -5378,7 +5530,17 @@ mod simd_x86 {
                 i += 1;
             }
 
-            let lse = mx + (sum.ln() as f32);
+            mx + (sum.ln() as f32)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn log_softmax_inplace_avx2_fma(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: AVX2+FMA enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let lse = log_sum_exp_avx2_fma(x);
             let vlse = _mm256_set1_ps(lse);
             let mut i = 0usize;
             while i + 8 <= len {
@@ -5394,9 +5556,9 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "sse4.1")]
-    pub unsafe fn log_softmax_inplace_sse41(x: &mut [f32]) {
+    pub unsafe fn log_sum_exp_sse41(x: &[f32]) -> f32 {
         let len = x.len();
-        let ptr = x.as_mut_ptr();
+        let ptr = x.as_ptr();
         // SAFETY: SSE4.1 enabled; all pointer accesses stay within `0..len`.
         unsafe {
             let mut vmax = _mm_set1_ps(f32::NEG_INFINITY);
@@ -5430,7 +5592,17 @@ mod simd_x86 {
                 i += 1;
             }
 
-            let lse = mx + (sum.ln() as f32);
+            mx + (sum.ln() as f32)
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn log_softmax_inplace_sse41(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: SSE4.1 enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let lse = log_sum_exp_sse41(x);
             let vlse = _mm_set1_ps(lse);
             let mut i = 0usize;
             while i + 4 <= len {
@@ -5444,6 +5616,393 @@ mod simd_x86 {
             }
         }
     }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn fake_quant8_avx2(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: AVX2 enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MAX));
+            let sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+            let zero = _mm256_setzero_ps();
+            let mut mx_v0 = zero;
+            let mut mx_v1 = zero;
+
+            let mut i = 0usize;
+            while i + 16 <= len {
+                let v0 = _mm256_loadu_ps(ptr.add(i));
+                let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+                mx_v0 = _mm256_max_ps(mx_v0, _mm256_and_ps(v0, abs_mask));
+                mx_v1 = _mm256_max_ps(mx_v1, _mm256_and_ps(v1, abs_mask));
+                i += 16;
+            }
+            mx_v0 = _mm256_max_ps(mx_v0, mx_v1);
+            while i + 8 <= len {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                mx_v0 = _mm256_max_ps(mx_v0, _mm256_and_ps(v, abs_mask));
+                i += 8;
+            }
+
+            let mut mx = hmax_ps_avx2(mx_v0);
+            while i < len {
+                let av = (*ptr.add(i)).abs();
+                if av > mx {
+                    mx = av;
+                }
+                i += 1;
+            }
+            if mx == 0.0 {
+                return;
+            }
+
+            let sc = mx / 127.0;
+            let inv_sc = 1.0 / sc;
+            let sc_v = _mm256_set1_ps(sc);
+            let inv_sc_v = _mm256_set1_ps(inv_sc);
+            let half = _mm256_set1_ps(0.5);
+
+            let mut idx = 0usize;
+            while idx + 16 <= len {
+                let y0 = _mm256_mul_ps(_mm256_loadu_ps(ptr.add(idx)), inv_sc_v);
+                let y1 = _mm256_mul_ps(_mm256_loadu_ps(ptr.add(idx + 8)), inv_sc_v);
+
+                let neg0 = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(y0, zero), sign_mask);
+                let neg1 = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(y1, zero), sign_mask);
+
+                let r0 = _mm256_or_ps(
+                    _mm256_floor_ps(_mm256_add_ps(_mm256_and_ps(y0, abs_mask), half)),
+                    neg0,
+                );
+                let r1 = _mm256_or_ps(
+                    _mm256_floor_ps(_mm256_add_ps(_mm256_and_ps(y1, abs_mask), half)),
+                    neg1,
+                );
+
+                _mm256_storeu_ps(ptr.add(idx), _mm256_mul_ps(r0, sc_v));
+                _mm256_storeu_ps(ptr.add(idx + 8), _mm256_mul_ps(r1, sc_v));
+                idx += 16;
+            }
+            while idx + 8 <= len {
+                let scaled = _mm256_mul_ps(_mm256_loadu_ps(ptr.add(idx)), inv_sc_v);
+                let neg = _mm256_and_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(scaled, zero), sign_mask);
+                let rounded = _mm256_or_ps(
+                    _mm256_floor_ps(_mm256_add_ps(_mm256_and_ps(scaled, abs_mask), half)),
+                    neg,
+                );
+                _mm256_storeu_ps(ptr.add(idx), _mm256_mul_ps(rounded, sc_v));
+                idx += 8;
+            }
+            while idx < len {
+                let elem = ptr.add(idx);
+                *elem = round_away_from_zero(*elem * inv_sc) * sc;
+                idx += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn fake_quant8_sse41(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: SSE4.1 enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(i32::MAX));
+            let sign_mask = _mm_castsi128_ps(_mm_set1_epi32(i32::MIN));
+            let zero = _mm_setzero_ps();
+            let mut mx_v0 = zero;
+            let mut mx_v1 = zero;
+
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let v0 = _mm_loadu_ps(ptr.add(i));
+                let v1 = _mm_loadu_ps(ptr.add(i + 4));
+                mx_v0 = _mm_max_ps(mx_v0, _mm_and_ps(v0, abs_mask));
+                mx_v1 = _mm_max_ps(mx_v1, _mm_and_ps(v1, abs_mask));
+                i += 8;
+            }
+            mx_v0 = _mm_max_ps(mx_v0, mx_v1);
+            while i + 4 <= len {
+                let v = _mm_loadu_ps(ptr.add(i));
+                mx_v0 = _mm_max_ps(mx_v0, _mm_and_ps(v, abs_mask));
+                i += 4;
+            }
+
+            let mut mx = hmax_ps_sse(mx_v0);
+            while i < len {
+                let av = (*ptr.add(i)).abs();
+                if av > mx {
+                    mx = av;
+                }
+                i += 1;
+            }
+            if mx == 0.0 {
+                return;
+            }
+
+            let sc = mx / 127.0;
+            let inv_sc = 1.0 / sc;
+            let sc_v = _mm_set1_ps(sc);
+            let inv_sc_v = _mm_set1_ps(inv_sc);
+            let half = _mm_set1_ps(0.5);
+
+            let mut idx = 0usize;
+            while idx + 8 <= len {
+                let y0 = _mm_mul_ps(_mm_loadu_ps(ptr.add(idx)), inv_sc_v);
+                let y1 = _mm_mul_ps(_mm_loadu_ps(ptr.add(idx + 4)), inv_sc_v);
+
+                let neg0 = _mm_and_ps(_mm_cmplt_ps(y0, zero), sign_mask);
+                let neg1 = _mm_and_ps(_mm_cmplt_ps(y1, zero), sign_mask);
+
+                let r0 = _mm_or_ps(
+                    _mm_floor_ps(_mm_add_ps(_mm_and_ps(y0, abs_mask), half)),
+                    neg0,
+                );
+                let r1 = _mm_or_ps(
+                    _mm_floor_ps(_mm_add_ps(_mm_and_ps(y1, abs_mask), half)),
+                    neg1,
+                );
+
+                _mm_storeu_ps(ptr.add(idx), _mm_mul_ps(r0, sc_v));
+                _mm_storeu_ps(ptr.add(idx + 4), _mm_mul_ps(r1, sc_v));
+                idx += 8;
+            }
+            while idx + 4 <= len {
+                let scaled = _mm_mul_ps(_mm_loadu_ps(ptr.add(idx)), inv_sc_v);
+                let neg = _mm_and_ps(_mm_cmplt_ps(scaled, zero), sign_mask);
+                let rounded = _mm_or_ps(
+                    _mm_floor_ps(_mm_add_ps(_mm_and_ps(scaled, abs_mask), half)),
+                    neg,
+                );
+                _mm_storeu_ps(ptr.add(idx), _mm_mul_ps(rounded, sc_v));
+                idx += 4;
+            }
+            while idx < len {
+                let elem = ptr.add(idx);
+                *elem = round_away_from_zero(*elem * inv_sc) * sc;
+                idx += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn mhc_finish_avx2(
+        stream: &mut [f32],
+        x: &[f32],
+        u: &[f32],
+        step: &MhcStep,
+        d_model: usize,
+    ) {
+        assert_eq!(stream.len(), 4 * d_model);
+        assert_eq!(x.len(), d_model);
+        assert_eq!(u.len(), d_model);
+
+        let s_ptr = stream.as_mut_ptr();
+        let x_ptr = x.as_ptr();
+        let u_ptr = u.as_ptr();
+
+        // SAFETY: AVX2 enabled; `stream.len() == 4 * d_model`, `x.len() == u.len() == d_model`.
+        // Uses separate IEEE-754 `mul` + `add` in left-associative order for bit-exact parity
+        // with `mhc_finish_scalar`.
+        unsafe {
+            let p0 = s_ptr;
+            let p1 = s_ptr.add(d_model);
+            let p2 = s_ptr.add(2 * d_model);
+            let p3 = s_ptr.add(3 * d_model);
+
+            let hp0 = _mm256_set1_ps(step.h_post[0]);
+            let hp1 = _mm256_set1_ps(step.h_post[1]);
+            let hp2 = _mm256_set1_ps(step.h_post[2]);
+            let hp3 = _mm256_set1_ps(step.h_post[3]);
+
+            let r00 = _mm256_set1_ps(step.h_res[0][0]);
+            let r01 = _mm256_set1_ps(step.h_res[0][1]);
+            let r02 = _mm256_set1_ps(step.h_res[0][2]);
+            let r03 = _mm256_set1_ps(step.h_res[0][3]);
+
+            let r10 = _mm256_set1_ps(step.h_res[1][0]);
+            let r11 = _mm256_set1_ps(step.h_res[1][1]);
+            let r12 = _mm256_set1_ps(step.h_res[1][2]);
+            let r13 = _mm256_set1_ps(step.h_res[1][3]);
+
+            let r20 = _mm256_set1_ps(step.h_res[2][0]);
+            let r21 = _mm256_set1_ps(step.h_res[2][1]);
+            let r22 = _mm256_set1_ps(step.h_res[2][2]);
+            let r23 = _mm256_set1_ps(step.h_res[2][3]);
+
+            let r30 = _mm256_set1_ps(step.h_res[3][0]);
+            let r31 = _mm256_set1_ps(step.h_res[3][1]);
+            let r32 = _mm256_set1_ps(step.h_res[3][2]);
+            let r33 = _mm256_set1_ps(step.h_res[3][3]);
+
+            let mut col = 0usize;
+            while col + 8 <= d_model {
+                let delta = _mm256_sub_ps(
+                    _mm256_loadu_ps(x_ptr.add(col)),
+                    _mm256_loadu_ps(u_ptr.add(col)),
+                );
+                let s0 = _mm256_loadu_ps(p0.add(col));
+                let s1 = _mm256_loadu_ps(p1.add(col));
+                let s2 = _mm256_loadu_ps(p2.add(col));
+                let s3 = _mm256_loadu_ps(p3.add(col));
+
+                let mut o0 = _mm256_mul_ps(hp0, delta);
+                o0 = _mm256_add_ps(o0, _mm256_mul_ps(r00, s0));
+                o0 = _mm256_add_ps(o0, _mm256_mul_ps(r01, s1));
+                o0 = _mm256_add_ps(o0, _mm256_mul_ps(r02, s2));
+                o0 = _mm256_add_ps(o0, _mm256_mul_ps(r03, s3));
+                _mm256_storeu_ps(p0.add(col), o0);
+
+                let mut o1 = _mm256_mul_ps(hp1, delta);
+                o1 = _mm256_add_ps(o1, _mm256_mul_ps(r10, s0));
+                o1 = _mm256_add_ps(o1, _mm256_mul_ps(r11, s1));
+                o1 = _mm256_add_ps(o1, _mm256_mul_ps(r12, s2));
+                o1 = _mm256_add_ps(o1, _mm256_mul_ps(r13, s3));
+                _mm256_storeu_ps(p1.add(col), o1);
+
+                let mut o2 = _mm256_mul_ps(hp2, delta);
+                o2 = _mm256_add_ps(o2, _mm256_mul_ps(r20, s0));
+                o2 = _mm256_add_ps(o2, _mm256_mul_ps(r21, s1));
+                o2 = _mm256_add_ps(o2, _mm256_mul_ps(r22, s2));
+                o2 = _mm256_add_ps(o2, _mm256_mul_ps(r23, s3));
+                _mm256_storeu_ps(p2.add(col), o2);
+
+                let mut o3 = _mm256_mul_ps(hp3, delta);
+                o3 = _mm256_add_ps(o3, _mm256_mul_ps(r30, s0));
+                o3 = _mm256_add_ps(o3, _mm256_mul_ps(r31, s1));
+                o3 = _mm256_add_ps(o3, _mm256_mul_ps(r32, s2));
+                o3 = _mm256_add_ps(o3, _mm256_mul_ps(r33, s3));
+                _mm256_storeu_ps(p3.add(col), o3);
+
+                col += 8;
+            }
+
+            while col < d_model {
+                let delta = *x_ptr.add(col) - *u_ptr.add(col);
+                let s0 = *p0.add(col);
+                let s1 = *p1.add(col);
+                let s2 = *p2.add(col);
+                let s3 = *p3.add(col);
+                for (lane, lane_ptr) in [p0, p1, p2, p3].into_iter().enumerate() {
+                    let row = &step.h_res[lane];
+                    *lane_ptr.add(col) = step.h_post[lane] * delta
+                        + row[0] * s0
+                        + row[1] * s1
+                        + row[2] * s2
+                        + row[3] * s3;
+                }
+                col += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn mhc_finish_sse41(
+        stream: &mut [f32],
+        x: &[f32],
+        u: &[f32],
+        step: &MhcStep,
+        d_model: usize,
+    ) {
+        assert_eq!(stream.len(), 4 * d_model);
+        assert_eq!(x.len(), d_model);
+        assert_eq!(u.len(), d_model);
+
+        let s_ptr = stream.as_mut_ptr();
+        let x_ptr = x.as_ptr();
+        let u_ptr = u.as_ptr();
+
+        // SAFETY: SSE4.1 enabled; `stream.len() == 4 * d_model`, `x.len() == u.len() == d_model`.
+        // Uses separate IEEE-754 `mul` + `add` in left-associative order for bit-exact parity
+        // with `mhc_finish_scalar`.
+        unsafe {
+            let p0 = s_ptr;
+            let p1 = s_ptr.add(d_model);
+            let p2 = s_ptr.add(2 * d_model);
+            let p3 = s_ptr.add(3 * d_model);
+
+            let hp0 = _mm_set1_ps(step.h_post[0]);
+            let hp1 = _mm_set1_ps(step.h_post[1]);
+            let hp2 = _mm_set1_ps(step.h_post[2]);
+            let hp3 = _mm_set1_ps(step.h_post[3]);
+
+            let r00 = _mm_set1_ps(step.h_res[0][0]);
+            let r01 = _mm_set1_ps(step.h_res[0][1]);
+            let r02 = _mm_set1_ps(step.h_res[0][2]);
+            let r03 = _mm_set1_ps(step.h_res[0][3]);
+
+            let r10 = _mm_set1_ps(step.h_res[1][0]);
+            let r11 = _mm_set1_ps(step.h_res[1][1]);
+            let r12 = _mm_set1_ps(step.h_res[1][2]);
+            let r13 = _mm_set1_ps(step.h_res[1][3]);
+
+            let r20 = _mm_set1_ps(step.h_res[2][0]);
+            let r21 = _mm_set1_ps(step.h_res[2][1]);
+            let r22 = _mm_set1_ps(step.h_res[2][2]);
+            let r23 = _mm_set1_ps(step.h_res[2][3]);
+
+            let r30 = _mm_set1_ps(step.h_res[3][0]);
+            let r31 = _mm_set1_ps(step.h_res[3][1]);
+            let r32 = _mm_set1_ps(step.h_res[3][2]);
+            let r33 = _mm_set1_ps(step.h_res[3][3]);
+
+            let mut col = 0usize;
+            while col + 4 <= d_model {
+                let delta = _mm_sub_ps(_mm_loadu_ps(x_ptr.add(col)), _mm_loadu_ps(u_ptr.add(col)));
+                let s0 = _mm_loadu_ps(p0.add(col));
+                let s1 = _mm_loadu_ps(p1.add(col));
+                let s2 = _mm_loadu_ps(p2.add(col));
+                let s3 = _mm_loadu_ps(p3.add(col));
+
+                let mut o0 = _mm_mul_ps(hp0, delta);
+                o0 = _mm_add_ps(o0, _mm_mul_ps(r00, s0));
+                o0 = _mm_add_ps(o0, _mm_mul_ps(r01, s1));
+                o0 = _mm_add_ps(o0, _mm_mul_ps(r02, s2));
+                o0 = _mm_add_ps(o0, _mm_mul_ps(r03, s3));
+                _mm_storeu_ps(p0.add(col), o0);
+
+                let mut o1 = _mm_mul_ps(hp1, delta);
+                o1 = _mm_add_ps(o1, _mm_mul_ps(r10, s0));
+                o1 = _mm_add_ps(o1, _mm_mul_ps(r11, s1));
+                o1 = _mm_add_ps(o1, _mm_mul_ps(r12, s2));
+                o1 = _mm_add_ps(o1, _mm_mul_ps(r13, s3));
+                _mm_storeu_ps(p1.add(col), o1);
+
+                let mut o2 = _mm_mul_ps(hp2, delta);
+                o2 = _mm_add_ps(o2, _mm_mul_ps(r20, s0));
+                o2 = _mm_add_ps(o2, _mm_mul_ps(r21, s1));
+                o2 = _mm_add_ps(o2, _mm_mul_ps(r22, s2));
+                o2 = _mm_add_ps(o2, _mm_mul_ps(r23, s3));
+                _mm_storeu_ps(p2.add(col), o2);
+
+                let mut o3 = _mm_mul_ps(hp3, delta);
+                o3 = _mm_add_ps(o3, _mm_mul_ps(r30, s0));
+                o3 = _mm_add_ps(o3, _mm_mul_ps(r31, s1));
+                o3 = _mm_add_ps(o3, _mm_mul_ps(r32, s2));
+                o3 = _mm_add_ps(o3, _mm_mul_ps(r33, s3));
+                _mm_storeu_ps(p3.add(col), o3);
+
+                col += 4;
+            }
+
+            while col < d_model {
+                let delta = *x_ptr.add(col) - *u_ptr.add(col);
+                let s0 = *p0.add(col);
+                let s1 = *p1.add(col);
+                let s2 = *p2.add(col);
+                let s3 = *p3.add(col);
+                for (lane, lane_ptr) in [p0, p1, p2, p3].into_iter().enumerate() {
+                    let row = &step.h_res[lane];
+                    *lane_ptr.add(col) = step.h_post[lane] * delta
+                        + row[0] * s0
+                        + row[1] * s1
+                        + row[2] * s2
+                        + row[3] * s3;
+                }
+                col += 1;
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -5451,7 +6010,7 @@ mod simd_x86 {
 mod simd_aarch64 {
     use std::arch::aarch64::{
         float32x4_t, float64x2_t, int8x16_t, int32x4_t, uint8x16_t, vabsq_f32, vadd_f32, vaddq_f32,
-        vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vaddvq_s32, vandq_u8, vandq_u32,
+        vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vaddvq_s32, vandq_u8, vandq_u32, vcltzq_f32,
         vcombine_f32, vcvt_f64_f32, vcvt_high_f64_f32, vcvtq_f64_s64, vcvtq_s32_f32, vdivq_f32,
         vdotq_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vdupq_n_u8, vdupq_n_u32, vfmaq_f32,
         vfmaq_f64, vget_high_f32, vget_low_f32, vget_low_s8, vget_low_s32, vld1q_f32, vld1q_s8,
@@ -5466,8 +6025,8 @@ mod simd_aarch64 {
 
     use super::{
         EXP_C2, EXP_C3, EXP_C4, EXP_C5, EXP_C6, EXP_C7, EXP_HI, EXP_LN2_HI, EXP_LN2_LO, EXP_LO,
-        EXP_LOG2E, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar, fwht_scalar,
-        round_away_from_zero, sigmoid, silu,
+        EXP_LOG2E, MhcStep, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar,
+        fwht_scalar, round_away_from_zero, sigmoid, silu,
     };
     use crate::cact::QMat;
 
@@ -7496,9 +8055,9 @@ mod simd_aarch64 {
     }
 
     #[target_feature(enable = "neon")]
-    pub unsafe fn log_softmax_inplace_neon(x: &mut [f32]) {
+    pub unsafe fn log_sum_exp_neon(x: &[f32]) -> f32 {
         let len = x.len();
-        let ptr = x.as_mut_ptr();
+        let ptr = x.as_ptr();
         // SAFETY: NEON enabled; all pointer accesses stay within `0..len`.
         unsafe {
             let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
@@ -7532,7 +8091,17 @@ mod simd_aarch64 {
                 i += 1;
             }
 
-            let lse = mx + (sum.ln() as f32);
+            mx + (sum.ln() as f32)
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn log_softmax_inplace_neon(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: NEON enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let lse = log_sum_exp_neon(x);
             let vlse = vdupq_n_f32(lse);
             let mut i = 0usize;
             while i + 4 <= len {
@@ -7543,6 +8112,196 @@ mod simd_aarch64 {
             while i < len {
                 *ptr.add(i) -= lse;
                 i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn fake_quant8_neon(x: &mut [f32]) {
+        let len = x.len();
+        let ptr = x.as_mut_ptr();
+        // SAFETY: NEON enabled; all pointer accesses stay within `0..len`.
+        unsafe {
+            let mut mx_v0 = vdupq_n_f32(0.0);
+            let mut mx_v1 = vdupq_n_f32(0.0);
+
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let v0 = vld1q_f32(ptr.add(i));
+                let v1 = vld1q_f32(ptr.add(i + 4));
+                mx_v0 = vmaxq_f32(mx_v0, vabsq_f32(v0));
+                mx_v1 = vmaxq_f32(mx_v1, vabsq_f32(v1));
+                i += 8;
+            }
+            mx_v0 = vmaxq_f32(mx_v0, mx_v1);
+            while i + 4 <= len {
+                let v = vld1q_f32(ptr.add(i));
+                mx_v0 = vmaxq_f32(mx_v0, vabsq_f32(v));
+                i += 4;
+            }
+
+            let mut mx = vmaxvq_f32(mx_v0);
+            while i < len {
+                let av = (*ptr.add(i)).abs();
+                if av > mx {
+                    mx = av;
+                }
+                i += 1;
+            }
+            if mx == 0.0 {
+                return;
+            }
+
+            let sc = mx / 127.0;
+            let inv_sc = 1.0 / sc;
+            let sc_v = vdupq_n_f32(sc);
+            let inv_sc_v = vdupq_n_f32(inv_sc);
+            let half = vdupq_n_f32(0.5);
+            let sign_mask = vdupq_n_u32(0x8000_0000);
+
+            let mut idx = 0usize;
+            while idx + 8 <= len {
+                let y0 = vmulq_f32(vld1q_f32(ptr.add(idx)), inv_sc_v);
+                let y1 = vmulq_f32(vld1q_f32(ptr.add(idx + 4)), inv_sc_v);
+
+                let neg0 = vandq_u32(vcltzq_f32(y0), sign_mask);
+                let neg1 = vandq_u32(vcltzq_f32(y1), sign_mask);
+
+                let r0 = vreinterpretq_f32_u32(vorrq_u32(
+                    vreinterpretq_u32_f32(vrndmq_f32(vaddq_f32(vabsq_f32(y0), half))),
+                    neg0,
+                ));
+                let r1 = vreinterpretq_f32_u32(vorrq_u32(
+                    vreinterpretq_u32_f32(vrndmq_f32(vaddq_f32(vabsq_f32(y1), half))),
+                    neg1,
+                ));
+
+                vst1q_f32(ptr.add(idx), vmulq_f32(r0, sc_v));
+                vst1q_f32(ptr.add(idx + 4), vmulq_f32(r1, sc_v));
+                idx += 8;
+            }
+            while idx + 4 <= len {
+                let scaled = vmulq_f32(vld1q_f32(ptr.add(idx)), inv_sc_v);
+                let neg = vandq_u32(vcltzq_f32(scaled), sign_mask);
+                let rounded = vreinterpretq_f32_u32(vorrq_u32(
+                    vreinterpretq_u32_f32(vrndmq_f32(vaddq_f32(vabsq_f32(scaled), half))),
+                    neg,
+                ));
+                vst1q_f32(ptr.add(idx), vmulq_f32(rounded, sc_v));
+                idx += 4;
+            }
+            while idx < len {
+                let elem = ptr.add(idx);
+                *elem = round_away_from_zero(*elem * inv_sc) * sc;
+                idx += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn mhc_finish_neon(
+        stream: &mut [f32],
+        x: &[f32],
+        u: &[f32],
+        step: &MhcStep,
+        d_model: usize,
+    ) {
+        assert_eq!(stream.len(), 4 * d_model);
+        assert_eq!(x.len(), d_model);
+        assert_eq!(u.len(), d_model);
+
+        let s_ptr = stream.as_mut_ptr();
+        let x_ptr = x.as_ptr();
+        let u_ptr = u.as_ptr();
+
+        // SAFETY: NEON enabled; `stream.len() == 4 * d_model`, `x.len() == u.len() == d_model`.
+        // Uses separate IEEE-754 `mul` + `add` in left-associative order for bit-exact parity
+        // with `mhc_finish_scalar`.
+        unsafe {
+            let p0 = s_ptr;
+            let p1 = s_ptr.add(d_model);
+            let p2 = s_ptr.add(2 * d_model);
+            let p3 = s_ptr.add(3 * d_model);
+
+            let hp0 = vdupq_n_f32(step.h_post[0]);
+            let hp1 = vdupq_n_f32(step.h_post[1]);
+            let hp2 = vdupq_n_f32(step.h_post[2]);
+            let hp3 = vdupq_n_f32(step.h_post[3]);
+
+            let r00 = vdupq_n_f32(step.h_res[0][0]);
+            let r01 = vdupq_n_f32(step.h_res[0][1]);
+            let r02 = vdupq_n_f32(step.h_res[0][2]);
+            let r03 = vdupq_n_f32(step.h_res[0][3]);
+
+            let r10 = vdupq_n_f32(step.h_res[1][0]);
+            let r11 = vdupq_n_f32(step.h_res[1][1]);
+            let r12 = vdupq_n_f32(step.h_res[1][2]);
+            let r13 = vdupq_n_f32(step.h_res[1][3]);
+
+            let r20 = vdupq_n_f32(step.h_res[2][0]);
+            let r21 = vdupq_n_f32(step.h_res[2][1]);
+            let r22 = vdupq_n_f32(step.h_res[2][2]);
+            let r23 = vdupq_n_f32(step.h_res[2][3]);
+
+            let r30 = vdupq_n_f32(step.h_res[3][0]);
+            let r31 = vdupq_n_f32(step.h_res[3][1]);
+            let r32 = vdupq_n_f32(step.h_res[3][2]);
+            let r33 = vdupq_n_f32(step.h_res[3][3]);
+
+            let mut col = 0usize;
+            while col + 4 <= d_model {
+                let delta = vsubq_f32(vld1q_f32(x_ptr.add(col)), vld1q_f32(u_ptr.add(col)));
+                let s0 = vld1q_f32(p0.add(col));
+                let s1 = vld1q_f32(p1.add(col));
+                let s2 = vld1q_f32(p2.add(col));
+                let s3 = vld1q_f32(p3.add(col));
+
+                let mut o0 = vmulq_f32(hp0, delta);
+                o0 = vaddq_f32(o0, vmulq_f32(r00, s0));
+                o0 = vaddq_f32(o0, vmulq_f32(r01, s1));
+                o0 = vaddq_f32(o0, vmulq_f32(r02, s2));
+                o0 = vaddq_f32(o0, vmulq_f32(r03, s3));
+                vst1q_f32(p0.add(col), o0);
+
+                let mut o1 = vmulq_f32(hp1, delta);
+                o1 = vaddq_f32(o1, vmulq_f32(r10, s0));
+                o1 = vaddq_f32(o1, vmulq_f32(r11, s1));
+                o1 = vaddq_f32(o1, vmulq_f32(r12, s2));
+                o1 = vaddq_f32(o1, vmulq_f32(r13, s3));
+                vst1q_f32(p1.add(col), o1);
+
+                let mut o2 = vmulq_f32(hp2, delta);
+                o2 = vaddq_f32(o2, vmulq_f32(r20, s0));
+                o2 = vaddq_f32(o2, vmulq_f32(r21, s1));
+                o2 = vaddq_f32(o2, vmulq_f32(r22, s2));
+                o2 = vaddq_f32(o2, vmulq_f32(r23, s3));
+                vst1q_f32(p2.add(col), o2);
+
+                let mut o3 = vmulq_f32(hp3, delta);
+                o3 = vaddq_f32(o3, vmulq_f32(r30, s0));
+                o3 = vaddq_f32(o3, vmulq_f32(r31, s1));
+                o3 = vaddq_f32(o3, vmulq_f32(r32, s2));
+                o3 = vaddq_f32(o3, vmulq_f32(r33, s3));
+                vst1q_f32(p3.add(col), o3);
+
+                col += 4;
+            }
+
+            while col < d_model {
+                let delta = *x_ptr.add(col) - *u_ptr.add(col);
+                let s0 = *p0.add(col);
+                let s1 = *p1.add(col);
+                let s2 = *p2.add(col);
+                let s3 = *p3.add(col);
+                for (lane, lane_ptr) in [p0, p1, p2, p3].into_iter().enumerate() {
+                    let row = &step.h_res[lane];
+                    *lane_ptr.add(col) = step.h_post[lane] * delta
+                        + row[0] * s0
+                        + row[1] * s1
+                        + row[2] * s2
+                        + row[3] * s3;
+                }
+                col += 1;
             }
         }
     }
@@ -9154,6 +9913,207 @@ mod tests {
                         expected[i][j]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_matches_scalar_and_log_softmax() {
+        assert_eq!(log_sum_exp(&[]), f32::NEG_INFINITY);
+
+        let mut rng = XorShift64::new(0x1065_E400_0001);
+        for len in [1usize, 3, 4, 7, 8, 9, 15, 16, 63, 128, 512, 8192] {
+            let input: Vec<f32> = (0..len).map(|_| rng.next_f32() * 8.0).collect();
+            let expected = log_sum_exp_scalar(&input);
+            let got = log_sum_exp(&input);
+            assert!(
+                (got - expected).abs() <= 1e-5,
+                "log_sum_exp mismatch len={len}: got={got}, expected={expected}"
+            );
+
+            // Bit-exact parity with `log_softmax_inplace` under the active dispatch backend.
+            let mut lsm = input.clone();
+            log_softmax_inplace(&mut lsm);
+            for (i, (&v, &ls)) in input.iter().zip(lsm.iter()).enumerate() {
+                assert_eq!(
+                    (v - got).to_bits(),
+                    ls.to_bits(),
+                    "log_sum_exp vs log_softmax_inplace mismatch len={len} idx={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qmat_backend_detect_cached_matches_uncached() {
+        let uncached = QMatBackend::detect_uncached();
+        assert_eq!(QMatBackend::detect(), uncached);
+        assert_eq!(QMatBackend::detect(), uncached);
+    }
+
+    #[test]
+    fn fake_quant8_matches_scalar_exact() {
+        let mut rng = XorShift64::new(0xFA4E_0008_0001);
+
+        let verify_exact = |name: &str, got: &[f32], expected: &[f32]| {
+            assert_eq!(got.len(), expected.len());
+            for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "{name} fake_quant8 mismatch len={} idx={i}: got={g} ({:#010x}), expected={e} ({:#010x})",
+                    got.len(),
+                    g.to_bits(),
+                    e.to_bits()
+                );
+            }
+        };
+
+        // Cover empty, non-multiples, head_dim=64, d_model=512, all-zeros, -0.0, and half-way ties.
+        for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 64, 127, 512, 513] {
+            let mut input: Vec<f32> = (0..len).map(|_| rng.next_f32() * 5.0).collect();
+            if len >= 8 {
+                input[0] = 0.0;
+                input[1] = -0.0;
+                input[2] = 127.0;
+                input[3] = -127.0;
+                input[4] = 0.5;
+                input[5] = -0.5;
+                input[6] = 1.5;
+                input[7] = -1.5;
+            }
+
+            let mut expected = input.clone();
+            fake_quant8_scalar(&mut expected);
+
+            let mut disp = input.clone();
+            fake_quant8(&mut disp);
+            verify_exact("dispatch", &disp, &expected);
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    let mut sse = input.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::fake_quant8_sse41(&mut sse);
+                    }
+                    verify_exact("SSE4.1", &sse, &expected);
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut avx = input.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::fake_quant8_avx2(&mut avx);
+                    }
+                    verify_exact("AVX2", &avx, &expected);
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                let mut neon = input.clone();
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_aarch64::fake_quant8_neon(&mut neon);
+                }
+                verify_exact("NEON", &neon, &expected);
+            }
+        }
+
+        // All-zero input (including -0.0) must return unchanged.
+        let zeros = vec![0.0f32, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0];
+        let mut z_exp = zeros.clone();
+        fake_quant8_scalar(&mut z_exp);
+        let mut z_disp = zeros;
+        fake_quant8(&mut z_disp);
+        verify_exact("all-zero", &z_disp, &z_exp);
+    }
+
+    #[test]
+    fn mhc_finish_matches_scalar_exact() {
+        let mut rng = XorShift64::new(0x34C0_F115_0001);
+
+        let verify_exact = |name: &str, got: &[f32], expected: &[f32]| {
+            assert_eq!(got.len(), expected.len());
+            for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "{name} mhc_finish mismatch len={} idx={i}: got={g} ({:#010x}), expected={e} ({:#010x})",
+                    got.len(),
+                    g.to_bits(),
+                    e.to_bits()
+                );
+            }
+        };
+
+        for d_model in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 63, 64, 128, 512, 515] {
+            let stream: Vec<f32> = (0..4 * d_model).map(|_| rng.next_f32() * 2.0).collect();
+            let x: Vec<f32> = (0..d_model).map(|_| rng.next_f32() * 2.0).collect();
+            let u: Vec<f32> = (0..d_model).map(|_| rng.next_f32() * 2.0).collect();
+            let step = MhcStep {
+                h_pre: [
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    rng.next_f32(),
+                    rng.next_f32(),
+                ],
+                h_post: [
+                    rng.next_f32() + 1.0,
+                    rng.next_f32() + 1.0,
+                    rng.next_f32() + 1.0,
+                    rng.next_f32() + 1.0,
+                ],
+                h_res: [
+                    [0.7, 0.1, 0.1, 0.1],
+                    [0.1, 0.6, 0.2, 0.1],
+                    [0.1, 0.2, 0.5, 0.2],
+                    [0.1, 0.1, 0.2, 0.6],
+                ],
+            };
+
+            let mut expected = stream.clone();
+            mhc_finish_scalar(&mut expected, &x, &u, &step, d_model);
+
+            let mut disp = stream.clone();
+            mhc_finish(&mut disp, &x, &u, &step, d_model);
+            verify_exact("dispatch", &disp, &expected);
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    let mut sse = stream.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::mhc_finish_sse41(&mut sse, &x, &u, &step, d_model);
+                    }
+                    verify_exact("SSE4.1", &sse, &expected);
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut avx = stream.clone();
+                    // SAFETY: Feature detected above.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::mhc_finish_avx2(&mut avx, &x, &u, &step, d_model);
+                    }
+                    verify_exact("AVX2", &avx, &expected);
+                }
+            }
+
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                let mut neon = stream.clone();
+                // SAFETY: Feature detected above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_aarch64::mhc_finish_neon(&mut neon, &x, &u, &step, d_model);
+                }
+                verify_exact("NEON", &neon, &expected);
             }
         }
     }
