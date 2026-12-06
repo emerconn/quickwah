@@ -61,9 +61,9 @@ End-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, `L=8`):
 
 ### Desktop — AMD Ryzen 9 5950X (x86-64, AVX2+FMA)
 
-| Clip | Latency | Speed |
-| --- | ---: | ---: |
-| `silence.wav` (1.0 s, silence gate) | **0.61 ms** | — |
-| `jfk_short.wav` (3.75 s, Docker E2E) | **168.8 ms** | **22.2× RT** |
-| `jfk_short.wav` (3.75 s, `L=8/6/4`) | **183.5 / 158.6 / 142.0 ms** | **20.4–26.4× RT** |
-| `jfk.wav` (11.0 s, `L=8`) | **522.0 ms** | **21.1× RT** |
+| Metric | Rust `emerconn/wyoming-whistle:v0.2.1` |
+| --- | ---: |
+| `silence.wav` (1.0 s, silence gate) | **0.61 ms** |
+| `jfk_short.wav` (3.75 s, Docker E2E) | **168.8 ms** (22.2× RT) |
+| `jfk_short.wav` (3.75 s, `L=8` / `L=6` / `L=4`) | **183.5 / 158.6 / 142.0 ms** (20.4–26.4× RT) |
+| `jfk.wav` (11.0 s, `L=8`) | **522.0 ms** (21.1× RT) |
