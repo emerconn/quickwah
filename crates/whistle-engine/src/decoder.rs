@@ -624,24 +624,26 @@ fn decoder_step_inner(
 
         let cross_keys = &cross.k[l];
         let cross_vals = &cross.v[l];
-        let key_stride = num_heads * qk_dim;
-        let val_stride = num_heads * v_dim;
+        let head_key_stride = t_enc * qk_dim;
+        let head_val_stride = t_enc * v_dim;
 
         ws.attn_out.fill(0.0);
         for head in 0..num_heads {
             let q_head = &ws.qv[head * qk_dim..(head + 1) * qk_dim];
-            for t in 0..t_enc {
-                let k_head = &cross_keys
-                    [t * key_stride + head * qk_dim..t * key_stride + (head + 1) * qk_dim];
-                ws.scores[t] = dot_f32(q_head, k_head) * attn_scale;
+            let k_base = head * head_key_stride;
+            let k_head_all = &cross_keys[k_base..k_base + head_key_stride];
+            for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
+                ws.scores[t] = dot_f32(q_head, k_frame) * attn_scale;
             }
             softmax_inplace(&mut ws.scores[..t_enc]);
             let out_head = &mut ws.attn_out[head * v_dim..(head + 1) * v_dim];
-            for t in 0..t_enc {
-                let w = ws.scores[t];
-                let v_head =
-                    &cross_vals[t * val_stride + head * v_dim..t * val_stride + (head + 1) * v_dim];
-                axpy_f32(out_head, v_head, w);
+            let v_base = head * head_val_stride;
+            let v_head_all = &cross_vals[v_base..v_base + head_val_stride];
+            for (&w, v_frame) in ws.scores[..t_enc]
+                .iter()
+                .zip(v_head_all.chunks_exact(v_dim))
+            {
+                axpy_f32(out_head, v_frame, w);
             }
         }
 
@@ -763,5 +765,91 @@ mod tests {
         assert_eq!(active_layers_for_depth(6), vec![0, 1, 2, 3, 5, 7]);
         assert_eq!(active_layers_for_depth(4), vec![0, 3, 5, 7]);
         assert_eq!(active_layers_for_depth(2), vec![0, 7]);
+    }
+
+    #[test]
+    fn cross_attention_head_major_indexing_matches_strided_bit_exact() {
+        let num_heads = 8usize;
+        let t_enc = 47usize;
+        let qk_dim = 48usize;
+        let v_dim = 64usize;
+        let attn_scale = 1.0 / (qk_dim as f32).sqrt();
+
+        let qv: Vec<f32> = (0..num_heads * qk_dim)
+            .map(|i| ((i as f32) * 0.137).sin() * 0.5)
+            .collect();
+        let k_strided: Vec<f32> = (0..t_enc * num_heads * qk_dim)
+            .map(|i| ((i as f32) * 0.073).cos() * 0.4)
+            .collect();
+        let v_strided: Vec<f32> = (0..t_enc * num_heads * v_dim)
+            .map(|i| ((i as f32) * 0.051).sin() * 0.6)
+            .collect();
+
+        // Transpose [t_enc, num_heads, dim] -> [num_heads, t_enc, dim].
+        let mut k_head_major = vec![0.0f32; num_heads * t_enc * qk_dim];
+        let mut v_head_major = vec![0.0f32; num_heads * t_enc * v_dim];
+        for t in 0..t_enc {
+            for h in 0..num_heads {
+                let k_src = (t * num_heads + h) * qk_dim;
+                let k_dst = (h * t_enc + t) * qk_dim;
+                k_head_major[k_dst..k_dst + qk_dim]
+                    .copy_from_slice(&k_strided[k_src..k_src + qk_dim]);
+
+                let v_src = (t * num_heads + h) * v_dim;
+                let v_dst = (h * t_enc + t) * v_dim;
+                v_head_major[v_dst..v_dst + v_dim]
+                    .copy_from_slice(&v_strided[v_src..v_src + v_dim]);
+            }
+        }
+
+        // Reference strided cross-attention.
+        let mut out_strided = vec![0.0f32; num_heads * v_dim];
+        let mut scores_ref = vec![0.0f32; t_enc];
+        let key_stride = num_heads * qk_dim;
+        let val_stride = num_heads * v_dim;
+        for head in 0..num_heads {
+            let q_head = &qv[head * qk_dim..(head + 1) * qk_dim];
+            for (t, score) in scores_ref.iter_mut().enumerate() {
+                let k_head = &k_strided
+                    [t * key_stride + head * qk_dim..t * key_stride + (head + 1) * qk_dim];
+                *score = dot_f32(q_head, k_head) * attn_scale;
+            }
+            softmax_inplace(&mut scores_ref);
+            let out_head = &mut out_strided[head * v_dim..(head + 1) * v_dim];
+            for (t, &w) in scores_ref.iter().enumerate() {
+                let v_head =
+                    &v_strided[t * val_stride + head * v_dim..t * val_stride + (head + 1) * v_dim];
+                axpy_f32(out_head, v_head, w);
+            }
+        }
+
+        // Contiguous head-major cross-attention (as in decoder_step_inner).
+        let mut out_head_major = vec![0.0f32; num_heads * v_dim];
+        let mut scores_new = vec![0.0f32; t_enc];
+        let head_key_stride = t_enc * qk_dim;
+        let head_val_stride = t_enc * v_dim;
+        for head in 0..num_heads {
+            let q_head = &qv[head * qk_dim..(head + 1) * qk_dim];
+            let k_base = head * head_key_stride;
+            let k_head_all = &k_head_major[k_base..k_base + head_key_stride];
+            for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
+                scores_new[t] = dot_f32(q_head, k_frame) * attn_scale;
+            }
+            softmax_inplace(&mut scores_new);
+            let out_head = &mut out_head_major[head * v_dim..(head + 1) * v_dim];
+            let v_base = head * head_val_stride;
+            let v_head_all = &v_head_major[v_base..v_base + head_val_stride];
+            for (&w, v_frame) in scores_new.iter().zip(v_head_all.chunks_exact(v_dim)) {
+                axpy_f32(out_head, v_frame, w);
+            }
+        }
+
+        for (i, (&a, &b)) in out_strided.iter().zip(out_head_major.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "bit mismatch at index {i}: strided={a}, head_major={b}"
+            );
+        }
     }
 }
