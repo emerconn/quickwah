@@ -57,7 +57,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS runtime-base
 
 LABEL org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
-      org.opencontainers.image.description="Lean & fast Wyoming STT for Home Assistant using Cactus Whistle" \
+      org.opencontainers.image.description="The fastest & lightest Wyoming STT, powered by Cactus Whistle" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
