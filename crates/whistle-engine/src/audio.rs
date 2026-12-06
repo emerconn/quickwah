@@ -3,6 +3,9 @@
 //! Matches `docs/WHISTLE_SPEC.md` §3 for 16 kHz mono `f32` PCM in `[-1.0, 1.0]`.
 
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::{Result, WhistleError};
 
 /// Expected input sample rate (Hz).
 pub const SAMPLE_RATE: usize = 16_000;
@@ -96,6 +99,22 @@ impl AudioFrontend {
     /// Extracts CMVN-normalized 80-bin log-mel features and evaluates the silence gate.
     #[must_use]
     pub fn extract(&self, pcm: &[f32], mel_filterbank: &[f32]) -> AudioFeatures {
+        self.extract_cancellable(pcm, mel_filterbank, None)
+            .expect("uncancellable extract cannot be cancelled")
+    }
+
+    /// Extracts CMVN-normalized 80-bin log-mel features and evaluates the silence gate,
+    /// checking `cancel` every 64 frames and returning [`WhistleError::Cancelled`] if set.
+    pub fn extract_cancellable(
+        &self,
+        pcm: &[f32],
+        mel_filterbank: &[f32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<AudioFeatures> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(WhistleError::Cancelled);
+        }
+
         let n = pcm.len().max(WINDOW_SAMPLES);
         let gain = compute_level_gain(pcm, n);
         let frames = n / HOP_SAMPLES;
@@ -111,6 +130,9 @@ impl AudioFrontend {
         let log_floor = 2.0_f32.powi(-24);
 
         for t in 0..frames {
+            if t % 64 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(WhistleError::Cancelled);
+            }
             let center = t * HOP_SAMPLES;
             let half_win = WINDOW_SAMPLES / 2;
 
@@ -161,6 +183,10 @@ impl AudioFrontend {
             }
         }
 
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(WhistleError::Cancelled);
+        }
+
         // Per-channel CMVN (sample std with N - 1 denominator).
         if frames > 0 {
             let denom_var = (frames.max(2) - 1) as f64;
@@ -197,12 +223,12 @@ impl AudioFrontend {
             (range < 5.0, range)
         };
 
-        AudioFeatures {
+        Ok(AudioFeatures {
             mel,
             frames,
             is_silence,
             band_db_range,
-        }
+        })
     }
 
     /// In-place 512-point radix-2 Cooley-Tukey FFT.
@@ -319,5 +345,28 @@ mod tests {
             assert!(re[b].abs() < 1e-9);
             assert!(im[b].abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn extract_cancellable_honors_cancel_flag() {
+        let fb = vec![0.01f32; N_BINS * MEL_BINS];
+        let fe = AudioFrontend::new(&fb);
+        // 1.5s of non-zero audio (> 64 frames)
+        let pcm: Vec<f32> = (0..24_000).map(|i| ((i as f32) * 0.01).sin()).collect();
+
+        let cancel_true = AtomicBool::new(true);
+        let err = fe
+            .extract_cancellable(&pcm, &fb, Some(&cancel_true))
+            .expect_err("extract_cancellable with cancel=true must return Cancelled");
+        assert!(matches!(err, WhistleError::Cancelled));
+
+        let cancel_false = AtomicBool::new(false);
+        let uncancelled = fe
+            .extract_cancellable(&pcm, &fb, Some(&cancel_false))
+            .expect("extract_cancellable with cancel=false must succeed");
+        let direct = fe.extract(&pcm, &fb);
+        assert_eq!(uncancelled.frames, direct.frames);
+        assert_eq!(uncancelled.is_silence, direct.is_silence);
+        assert_eq!(uncancelled.mel, direct.mel);
     }
 }

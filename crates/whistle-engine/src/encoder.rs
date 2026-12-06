@@ -103,7 +103,7 @@ pub fn encode_mel_cancellable(
 
     let d_model = model.header.d_model;
     let lanes = model.manifest.enc_lanes;
-    let t_enc = run_stem(model, mel, mel_frames, ws);
+    let t_enc = run_stem(model, mel, mel_frames, ws, cancel)?;
     check_cancelled(cancel)?;
 
     // Replicate stem output (in ws.u[0..t_enc * d_model]) into all 4 mHC lanes.
@@ -164,7 +164,6 @@ pub fn prepare_cross_attention_cancellable(
 
 /// Pre-projects decoder cross-attention K and V only for `active_layers`, skipping inactive
 /// layers when dynamic decoder depth `L < 8`.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn prepare_cross_attention_for_layers(
     model: &CactModel,
     enc_out: &[f32],
@@ -173,7 +172,40 @@ pub(crate) fn prepare_cross_attention_for_layers(
     ws: &mut EncoderWorkspace,
     cancel: Option<&AtomicBool>,
 ) -> Result<CrossAttentionCache> {
+    let num_layers = model.header.num_layers;
+    let mut cache = CrossAttentionCache {
+        frames: t_enc,
+        k: vec![Vec::new(); num_layers],
+        v: vec![Vec::new(); num_layers],
+    };
+    extend_cross_attention_for_layers(
+        model,
+        enc_out,
+        t_enc,
+        active_layers,
+        &mut cache,
+        ws,
+        cancel,
+    )?;
+    Ok(cache)
+}
+
+/// Projects decoder cross-attention K and V for `additional_layers` into an existing
+/// [`CrossAttentionCache`], leaving already-projected layers untouched.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn extend_cross_attention_for_layers(
+    model: &CactModel,
+    enc_out: &[f32],
+    t_enc: usize,
+    additional_layers: &[usize],
+    cache: &mut CrossAttentionCache,
+    ws: &mut EncoderWorkspace,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     check_cancelled(cancel)?;
+    if additional_layers.is_empty() {
+        return Ok(());
+    }
 
     let mmap = model.raw_bytes();
     let d_model = model.header.d_model;
@@ -182,6 +214,14 @@ pub(crate) fn prepare_cross_attention_for_layers(
     let v_dim = model.header.v_head_dim;
     let num_layers = model.header.num_layers;
     let half = d_model / 2;
+
+    cache.frames = t_enc;
+    if cache.k.len() != num_layers {
+        cache.k.resize_with(num_layers, Vec::new);
+    }
+    if cache.v.len() != num_layers {
+        cache.v.resize_with(num_layers, Vec::new);
+    }
 
     // 1. Add gated sinusoidal positional encoding to encoder output.
     let g = sigmoid(model.pe_gate);
@@ -196,7 +236,10 @@ pub(crate) fn prepare_cross_attention_for_layers(
         ws.cross_mem
             .par_chunks_exact_mut(d_model)
             .enumerate()
-            .for_each(|(t, dst)| {
+            .try_for_each(|(t, dst)| -> Result<()> {
+                if t % 32 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 let tf = t as f64;
                 let src = &enc_out[t * d_model..(t + 1) * d_model];
                 for i in 0..half {
@@ -204,9 +247,13 @@ pub(crate) fn prepare_cross_attention_for_layers(
                     dst[i] = src[i] + g * (s as f32);
                     dst[half + i] = src[half + i] + g * (c as f32);
                 }
-            });
+                Ok(())
+            })?;
     } else {
         for t in 0..t_enc {
+            if t % 32 == 0 {
+                check_cancelled(cancel)?;
+            }
             let tf = t as f64;
             let src = &enc_out[t * d_model..(t + 1) * d_model];
             let dst = &mut ws.cross_mem[t * d_model..(t + 1) * d_model];
@@ -218,17 +265,17 @@ pub(crate) fn prepare_cross_attention_for_layers(
         }
     }
 
-    // 2. Project K and V for active decoder layers and all frames.
+    // 2. Project K and V for the requested layers and all frames.
     let k_stride = num_heads * qk_dim;
     let v_stride = num_heads * v_dim;
-    let mut k_layers = vec![Vec::new(); num_layers];
-    let mut v_layers = vec![Vec::new(); num_layers];
-    for &l in active_layers {
-        k_layers[l].resize(t_enc * k_stride, 0.0);
-        v_layers[l].resize(t_enc * v_stride, 0.0);
+    let mut layer_active = vec![false; num_layers];
+    for &l in additional_layers {
+        layer_active[l] = true;
+        cache.k[l].resize(t_enc * k_stride, 0.0);
+        cache.v[l].resize(t_enc * v_stride, 0.0);
     }
 
-    if use_encoder_parallel(t_enc) && !active_layers.is_empty() {
+    if use_encoder_parallel(t_enc) {
         let group_size = model.cross_attn_blocks[0].k_proj.group_size;
         let quants: Vec<QuantizedActivation> = ws
             .cross_mem
@@ -242,12 +289,13 @@ pub(crate) fn prepare_cross_attention_for_layers(
 
         check_cancelled(cancel)?;
 
-        k_layers
+        cache
+            .k
             .par_iter_mut()
-            .zip(v_layers.par_iter_mut())
+            .zip(cache.v.par_iter_mut())
             .enumerate()
             .try_for_each(|(l, (k_layer, v_layer))| -> Result<()> {
-                if k_layer.is_empty() {
+                if !layer_active[l] {
                     return Ok(());
                 }
                 let ca = &model.cross_attn_blocks[l];
@@ -281,10 +329,10 @@ pub(crate) fn prepare_cross_attention_for_layers(
             ws.quant
                 .set(mem_t, model.cross_attn_blocks[0].k_proj.group_size);
 
-            for &l in active_layers {
+            for &l in additional_layers {
                 let ca = &model.cross_attn_blocks[l];
-                let ck = &mut k_layers[l][t * k_stride..(t + 1) * k_stride];
-                let cv = &mut v_layers[l][t * v_stride..(t + 1) * v_stride];
+                let ck = &mut cache.k[l][t * k_stride..(t + 1) * k_stride];
+                let cv = &mut cache.v[l][t * v_stride..(t + 1) * v_stride];
 
                 qmat_vec_serial(mmap, &ca.k_proj, &ws.quant, ck);
                 qmat_vec_serial(mmap, &ca.v_proj, &ws.quant, cv);
@@ -301,16 +349,18 @@ pub(crate) fn prepare_cross_attention_for_layers(
         }
     }
 
-    Ok(CrossAttentionCache {
-        frames: t_enc,
-        k: k_layers,
-        v: v_layers,
-    })
+    Ok(())
 }
 
 /// Runs the 3-stage convolutional stem and writes `[t_enc, d_model]` into `ws.u`.
 #[allow(clippy::too_many_lines)]
-fn run_stem(model: &CactModel, mel: &[f32], mel_frames: usize, ws: &mut EncoderWorkspace) -> usize {
+fn run_stem(
+    model: &CactModel,
+    mel: &[f32],
+    mel_frames: usize,
+    ws: &mut EncoderWorkspace,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize> {
     let mmap = model.raw_bytes();
     let sw = model.manifest.stem_width; // 128
     let d_model = model.header.d_model; // 512
@@ -348,12 +398,22 @@ fn run_stem(model: &CactModel, mel: &[f32], mel_frames: usize, ws: &mut EncoderW
         ws.stem_a
             .par_chunks_exact_mut(f1 * sw)
             .enumerate()
-            .for_each(|(ot, out_frame)| run_stage0_frame(ot, out_frame));
+            .try_for_each(|(ot, out_frame)| -> Result<()> {
+                if ot % 16 == 0 {
+                    check_cancelled(cancel)?;
+                }
+                run_stage0_frame(ot, out_frame);
+                Ok(())
+            })?;
     } else {
         for (ot, out_frame) in ws.stem_a.chunks_exact_mut(f1 * sw).enumerate() {
+            if ot % 16 == 0 {
+                check_cancelled(cancel)?;
+            }
             run_stage0_frame(ot, out_frame);
         }
     }
+    check_cancelled(cancel)?;
 
     // Stage 1: depthwise conv3s2(128, dw_1) -> pw_1 (CQ2) -> SiLU -> [t2, 20, 128]
     let t2 = t1.div_ceil(2);
@@ -368,7 +428,9 @@ fn run_stem(model: &CactModel, mel: &[f32], mel_frames: usize, ws: &mut EncoderW
         sw,
         &mut ws.stem_b,
         &mut ws.quant,
-    );
+        cancel,
+    )?;
+    check_cancelled(cancel)?;
 
     // Stage 2: depthwise conv3s2(128, dw_2) -> pw_2 (CQ2) -> SiLU -> [t3, 10, 128]
     let t3 = t2.div_ceil(2);
@@ -383,7 +445,9 @@ fn run_stem(model: &CactModel, mel: &[f32], mel_frames: usize, ws: &mut EncoderW
         sw,
         &mut ws.stem_a,
         &mut ws.quant,
-    );
+        cancel,
+    )?;
+    check_cancelled(cancel)?;
 
     // Flatten channel-major: flat[f3 * c + f] = x[t, f, c] -> out (CQ2 [512, 1280])
     let flat_dim = sw * f3; // 1280
@@ -393,9 +457,12 @@ fn run_stem(model: &CactModel, mel: &[f32], mel_frames: usize, ws: &mut EncoderW
         let stem_a = &ws.stem_a;
         ws.u.par_chunks_exact_mut(d_model)
             .enumerate()
-            .for_each_init(
+            .try_for_each_init(
                 || (vec![0.0f32; flat_dim], QuantizedActivation::default()),
-                |(stem_flat, quant), (t, dst)| {
+                |(stem_flat, quant), (t, dst)| -> Result<()> {
+                    if t % 16 == 0 {
+                        check_cancelled(cancel)?;
+                    }
                     let frame_base = t * f3 * sw;
                     for f in 0..f3 {
                         let src = &stem_a[frame_base + f * sw..frame_base + (f + 1) * sw];
@@ -405,10 +472,14 @@ fn run_stem(model: &CactModel, mel: &[f32], mel_frames: usize, ws: &mut EncoderW
                     }
                     quant.set(stem_flat, model.stem.out.group_size);
                     qmat_vec_serial(mmap, &model.stem.out, quant, dst);
+                    Ok(())
                 },
-            );
+            )?;
     } else {
         for t in 0..t3 {
+            if t % 16 == 0 {
+                check_cancelled(cancel)?;
+            }
             let frame_base = t * f3 * sw;
             for f in 0..f3 {
                 let src = &ws.stem_a[frame_base + f * sw..frame_base + (f + 1) * sw];
@@ -422,7 +493,7 @@ fn run_stem(model: &CactModel, mel: &[f32], mel_frames: usize, ws: &mut EncoderW
         }
     }
 
-    t3
+    Ok(t3)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,7 +507,8 @@ fn run_stem_dw_pw(
     channels: usize,
     output: &mut Vec<f32>,
     quant: &mut QuantizedActivation,
-) {
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let out_t = in_t.div_ceil(2);
     let out_f = in_f.div_ceil(2);
     output.resize(out_t * out_f * channels, 0.0);
@@ -477,16 +549,26 @@ fn run_stem_dw_pw(
         output
             .par_chunks_exact_mut(out_f * channels)
             .enumerate()
-            .for_each_init(
+            .try_for_each_init(
                 || (vec![0.0f32; channels], QuantizedActivation::default()),
-                |(dw_buf, q), (ot, out_frame)| run_frame(ot, out_frame, dw_buf, q),
-            );
+                |(dw_buf, q), (ot, out_frame)| -> Result<()> {
+                    if ot % 16 == 0 {
+                        check_cancelled(cancel)?;
+                    }
+                    run_frame(ot, out_frame, dw_buf, q);
+                    Ok(())
+                },
+            )?;
     } else {
         let mut dw_buf = vec![0.0f32; channels];
         for (ot, out_frame) in output.chunks_exact_mut(out_f * channels).enumerate() {
+            if ot % 16 == 0 {
+                check_cancelled(cancel)?;
+            }
             run_frame(ot, out_frame, &mut dw_buf, quant);
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -560,7 +642,7 @@ fn run_encoder_blocks(
             )
                 .into_par_iter()
                 .enumerate()
-                .for_each_init(
+                .try_for_each_init(
                     || {
                         (
                             vec![0.0f32; lanes * d_model],
@@ -570,7 +652,12 @@ fn run_encoder_blocks(
                             HadaMlpScratch::default(),
                         )
                     },
-                    |(nx, norm_buf, mlp_out, quant, hada_scratch), (t, (u_t, h_t, step_t))| {
+                    |(nx, norm_buf, mlp_out, quant, hada_scratch),
+                     (t, (u_t, h_t, step_t))|
+                     -> Result<()> {
+                        if t % 8 == 0 {
+                            check_cancelled(cancel)?;
+                        }
                         let stream_t = &stream[t * lanes * d_model..(t + 1) * lanes * d_model];
                         *step_t = mhc_begin(
                             mmap,
@@ -594,10 +681,14 @@ fn run_encoder_blocks(
                             mlp_out,
                         );
                         axpy_f32(h_t, mlp_out, 0.5);
+                        Ok(())
                     },
-                );
+                )?;
         } else {
             for t in 0..t_enc {
+                if t % 8 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 let stream_t = &ws.stream[t * lanes * d_model..(t + 1) * lanes * d_model];
                 let u_t = &mut ws.u[t * d_model..(t + 1) * d_model];
                 ws.steps[t] = mhc_begin(
@@ -627,6 +718,7 @@ fn run_encoder_blocks(
         }
 
         // 3. Bidirectional GQA Self-Attention (8q:2kv, qk=48, v=64)
+        check_cancelled(cancel)?;
         if parallel {
             let h_all = &ws.h;
             let rope_cos = &ws.rope_cos;
@@ -639,9 +731,12 @@ fn run_encoder_blocks(
             )
                 .into_par_iter()
                 .enumerate()
-                .for_each_init(
+                .try_for_each_init(
                     || (vec![0.0f32; d_model], QuantizedActivation::default()),
-                    |(norm_buf, quant), (t, (q_t, k_t, v_t, g_t))| {
+                    |(norm_buf, quant), (t, (q_t, k_t, v_t, g_t))| -> Result<()> {
+                        if t % 8 == 0 {
+                            check_cancelled(cancel)?;
+                        }
                         let h_t = &h_all[t * d_model..(t + 1) * d_model];
                         zc_rms_norm(h_t, &blk.norm_0, norm_buf);
                         quant.set(norm_buf, blk.q_proj.group_size);
@@ -668,10 +763,14 @@ fn run_encoder_blocks(
                             let v_slice = &mut v_t[kh * v_dim..(kh + 1) * v_dim];
                             fake_quant8(v_slice);
                         }
+                        Ok(())
                     },
-                );
+                )?;
         } else {
             for t in 0..t_enc {
+                if t % 8 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 let h_t = &ws.h[t * d_model..(t + 1) * d_model];
                 zc_rms_norm(h_t, &blk.norm_0, &mut ws.norm_buf);
                 ws.quant.set(&ws.norm_buf, blk.q_proj.group_size);
@@ -706,6 +805,7 @@ fn run_encoder_blocks(
             }
         }
 
+        check_cancelled(cancel)?;
         let attn_gate = sigmoid(blk.attn_gate);
         if parallel {
             let q_all = &ws.q;
@@ -714,7 +814,7 @@ fn run_encoder_blocks(
             let gate_all = &ws.gate;
             ws.h.par_chunks_exact_mut(d_model)
                 .enumerate()
-                .for_each_init(
+                .try_for_each_init(
                     || {
                         (
                             vec![0.0f32; t_enc],
@@ -723,7 +823,10 @@ fn run_encoder_blocks(
                             QuantizedActivation::default(),
                         )
                     },
-                    |(scores, attn_out, proj_out, quant), (t, h_t)| {
+                    |(scores, attn_out, proj_out, quant), (t, h_t)| -> Result<()> {
+                        if t % 8 == 0 {
+                            check_cancelled(cancel)?;
+                        }
                         attn_out.fill(0.0);
                         for qh in 0..num_heads {
                             let kh = qh / group_rep;
@@ -754,10 +857,14 @@ fn run_encoder_blocks(
                         zc_rms_norm_inplace(proj_out, &blk.post_attn_norm);
 
                         axpy_f32(h_t, proj_out, attn_gate);
+                        Ok(())
                     },
-                );
+                )?;
         } else {
             for t in 0..t_enc {
+                if t % 8 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 ws.attn_out.fill(0.0);
                 for qh in 0..num_heads {
                     let kh = qh / group_rep;
@@ -799,7 +906,7 @@ fn run_encoder_blocks(
             ws.glu
                 .par_chunks_exact_mut(d_model)
                 .enumerate()
-                .for_each_init(
+                .try_for_each_init(
                     || {
                         (
                             vec![0.0f32; d_model],
@@ -807,7 +914,10 @@ fn run_encoder_blocks(
                             QuantizedActivation::default(),
                         )
                     },
-                    |(norm_buf, pw1_out, quant), (t, glu_t)| {
+                    |(norm_buf, pw1_out, quant), (t, glu_t)| -> Result<()> {
+                        if t % 8 == 0 {
+                            check_cancelled(cancel)?;
+                        }
                         let h_t = &h_all[t * d_model..(t + 1) * d_model];
                         zc_rms_norm(h_t, &blk.conv_norm, norm_buf);
                         quant.set(norm_buf, blk.pw1.group_size);
@@ -816,10 +926,14 @@ fn run_encoder_blocks(
                         for c in 0..d_model {
                             glu_t[c] = pw1_out[c] * sigmoid(pw1_out[d_model + c]);
                         }
+                        Ok(())
                     },
-                );
+                )?;
         } else {
             for t in 0..t_enc {
+                if t % 8 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 let h_t = &ws.h[t * d_model..(t + 1) * d_model];
                 zc_rms_norm(h_t, &blk.conv_norm, &mut ws.norm_buf);
                 ws.quant.set(&ws.norm_buf, blk.pw1.group_size);
@@ -832,11 +946,12 @@ fn run_encoder_blocks(
             }
         }
 
+        check_cancelled(cancel)?;
         if parallel {
             let glu_all = &ws.glu;
             ws.h.par_chunks_exact_mut(d_model)
                 .enumerate()
-                .for_each_init(
+                .try_for_each_init(
                     || {
                         (
                             vec![0.0f32; d_model],
@@ -844,7 +959,10 @@ fn run_encoder_blocks(
                             QuantizedActivation::default(),
                         )
                     },
-                    |(cv_buf, proj_out, quant), (t, h_t)| {
+                    |(cv_buf, proj_out, quant), (t, h_t)| -> Result<()> {
+                        if t % 8 == 0 {
+                            check_cancelled(cancel)?;
+                        }
                         cv_buf.fill(0.0);
                         for kx in 0..conv_k {
                             let idx_pad = t + kx;
@@ -866,10 +984,14 @@ fn run_encoder_blocks(
                         for (hv, &yv) in h_t.iter_mut().zip(proj_out.iter()) {
                             *hv += yv;
                         }
+                        Ok(())
                     },
-                );
+                )?;
         } else {
             for t in 0..t_enc {
+                if t % 8 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 ws.cv_buf.fill(0.0);
                 for kx in 0..conv_k {
                     let idx_pad = t + kx;
@@ -896,6 +1018,7 @@ fn run_encoder_blocks(
         }
 
         // 5. Second half-step Hadamard MLP + 6. mhc.finish
+        check_cancelled(cancel)?;
         if parallel {
             let u_all = &ws.u;
             let steps = &ws.steps;
@@ -905,7 +1028,7 @@ fn run_encoder_blocks(
             )
                 .into_par_iter()
                 .enumerate()
-                .for_each_init(
+                .try_for_each_init(
                     || {
                         (
                             vec![0.0f32; d_model],
@@ -913,7 +1036,10 @@ fn run_encoder_blocks(
                             HadaMlpScratch::default(),
                         )
                     },
-                    |(norm_buf, mlp_out, hada_scratch), (t, (h_t, stream_t))| {
+                    |(norm_buf, mlp_out, hada_scratch), (t, (h_t, stream_t))| -> Result<()> {
+                        if t % 8 == 0 {
+                            check_cancelled(cancel)?;
+                        }
                         zc_rms_norm(h_t, &blk.pre_hada_norm, norm_buf);
                         hada_mlp(
                             norm_buf,
@@ -927,10 +1053,14 @@ fn run_encoder_blocks(
 
                         let u_t = &u_all[t * d_model..(t + 1) * d_model];
                         mhc_finish(stream_t, h_t, u_t, &steps[t], d_model);
+                        Ok(())
                     },
-                );
+                )?;
         } else {
             for t in 0..t_enc {
+                if t % 8 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 let h_t = &mut ws.h[t * d_model..(t + 1) * d_model];
                 zc_rms_norm(h_t, &blk.pre_hada_norm, &mut ws.norm_buf);
                 hada_mlp(

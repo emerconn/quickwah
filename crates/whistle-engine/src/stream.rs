@@ -8,11 +8,13 @@
 //!   `window_overlap_ms` tail retention and 1..=3 word boundary deduplication
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::audio;
 use crate::beam;
+use crate::decoder;
+use crate::encoder;
 use crate::{
     InferenceWorkspace, Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, Result,
     TranscribeOptions, Transcript, WhistleError, WhistleModel,
@@ -147,6 +149,38 @@ impl StreamDelta {
     }
 }
 
+/// Cached encoder output and partially projected cross-attention K/V cache
+/// from the most recent interim pass on `window_buf`, enabling zero-re-encode
+/// promotion to full quality in [`StreamSession::finish_with_workspace`] when
+/// no new audio arrives after the interim pass.
+#[derive(Debug)]
+struct CachedEncoderState {
+    window_samples: usize,
+    is_silence: bool,
+    enc_out: Vec<f32>,
+    t_enc: usize,
+    cross: encoder::CrossAttentionCache,
+    projected_layers_mask: u8,
+}
+
+fn layers_to_mask(layers: &[usize]) -> u8 {
+    let mut mask = 0u8;
+    for &l in layers {
+        if l < 8 {
+            mask |= 1u8 << l;
+        }
+    }
+    mask
+}
+
+fn missing_layers(required: &[usize], projected_mask: u8) -> Vec<usize> {
+    required
+        .iter()
+        .copied()
+        .filter(|&l| l >= 8 || (projected_mask & (1u8 << l)) == 0)
+        .collect()
+}
+
 /// Stateful incremental transcription session for 16 kHz mono PCM audio.
 #[derive(Debug)]
 pub struct StreamSession {
@@ -173,6 +207,7 @@ pub struct StreamSession {
     agreement: AgreementState,
     last_pass_text: String,
     last_pass_tokens: Vec<u32>,
+    cached_encoder: Option<CachedEncoderState>,
 }
 
 impl StreamSession {
@@ -224,12 +259,13 @@ impl StreamSession {
             agreement: AgreementState::default(),
             last_pass_text: String::new(),
             last_pass_tokens: Vec::new(),
+            cached_encoder: None,
         })
     }
 
     /// Appends 16 kHz mono `i16` PCM samples and runs any due decode passes or window rolls.
     pub fn push_pcm_i16(&mut self, samples: &[i16]) -> Vec<StreamDelta> {
-        self.push_pcm_i16_inner(samples, None)
+        self.push_pcm_i16_inner(samples, None, None)
             .expect("uncancellable push_pcm_i16 cannot be cancelled")
     }
 
@@ -244,13 +280,30 @@ impl StreamSession {
         samples: &[i16],
         cancel: &AtomicBool,
     ) -> Result<Vec<StreamDelta>> {
-        self.push_pcm_i16_inner(samples, Some(cancel))
+        self.push_pcm_i16_inner(samples, Some(cancel), None)
+    }
+
+    /// Appends 16 kHz mono `i16` PCM samples and runs any due decode passes or window rolls,
+    /// supporting both cooperative cancellation (`cancel`) and in-flight promotion to a
+    /// full-quality final decode (`upgrade_to_final`).
+    ///
+    /// When `upgrade_to_final` becomes `true` while an interim pass is encoding or running
+    /// greedy decode (and `cancel` is `false`), the pass finishes encoding, skips or aborts
+    /// greedy decode, projects only the remaining cross-attention layers, and runs full
+    /// 5-beam decode directly so [`Self::finish_with_workspace`] returns immediately.
+    pub fn push_pcm_i16_with_signals(
+        &mut self,
+        samples: &[i16],
+        cancel: &AtomicBool,
+        upgrade_to_final: &AtomicBool,
+    ) -> Result<Vec<StreamDelta>> {
+        self.push_pcm_i16_inner(samples, Some(cancel), Some(upgrade_to_final))
     }
 
     /// Appends 16 kHz mono `f32` PCM samples (in `[-1.0, 1.0]`) and runs any due decode passes
     /// or window rolls.
     pub fn push_pcm_f32(&mut self, samples: &[f32]) -> Vec<StreamDelta> {
-        self.push_pcm_f32_inner(samples, None)
+        self.push_pcm_f32_inner(samples, None, None)
             .expect("uncancellable push_pcm_f32 cannot be cancelled")
     }
 
@@ -266,7 +319,34 @@ impl StreamSession {
         samples: &[f32],
         cancel: &AtomicBool,
     ) -> Result<Vec<StreamDelta>> {
-        self.push_pcm_f32_inner(samples, Some(cancel))
+        self.push_pcm_f32_inner(samples, Some(cancel), None)
+    }
+
+    /// Appends 16 kHz mono `f32` PCM samples (in `[-1.0, 1.0]`) and runs any due decode passes
+    /// or window rolls, supporting both cooperative cancellation (`cancel`) and in-flight
+    /// promotion to a full-quality final decode (`upgrade_to_final`).
+    ///
+    /// When `upgrade_to_final` becomes `true` while an interim pass is encoding or running
+    /// greedy decode (and `cancel` is `false`), the pass finishes encoding, skips or aborts
+    /// greedy decode, projects only the remaining cross-attention layers, and runs full
+    /// 5-beam decode directly so [`Self::finish_with_workspace`] returns immediately.
+    pub fn push_pcm_f32_with_signals(
+        &mut self,
+        samples: &[f32],
+        cancel: &AtomicBool,
+        upgrade_to_final: &AtomicBool,
+    ) -> Result<Vec<StreamDelta>> {
+        self.push_pcm_f32_inner(samples, Some(cancel), Some(upgrade_to_final))
+    }
+
+    /// Returns `true` when the current window already holds a full-quality decode with
+    /// no un-decoded audio since that pass (for example, after an upgraded interim pass),
+    /// meaning [`Self::finish_with_workspace`] will return immediately without running inference.
+    #[must_use]
+    pub fn is_final_ready(&self) -> bool {
+        self.overflow_buf.is_empty()
+            && self.samples_since_last_pass == 0
+            && self.last_pass_was_full_quality
     }
 
     /// Buffers 16 kHz mono `i16` PCM samples without running interim passes.
@@ -293,6 +373,7 @@ impl StreamSession {
                 self.samples_since_last_pass += take;
                 self.total_samples_pushed += take as u64;
                 self.last_pass_was_full_quality = false;
+                self.cached_encoder = None;
             }
             offset += take;
         }
@@ -319,6 +400,7 @@ impl StreamSession {
                 self.samples_since_last_pass += take;
                 self.total_samples_pushed += take as u64;
                 self.last_pass_was_full_quality = false;
+                self.cached_encoder = None;
             }
             offset += take;
         }
@@ -362,6 +444,7 @@ impl StreamSession {
                 self.samples_since_last_pass += take;
                 self.total_samples_pushed += take as u64;
                 self.last_pass_was_full_quality = false;
+                self.cached_encoder = None;
             }
             offset += take;
         }
@@ -373,6 +456,7 @@ impl StreamSession {
         &mut self,
         samples: &[i16],
         cancel: Option<&AtomicBool>,
+        upgrade_to_final: Option<&AtomicBool>,
     ) -> Result<Vec<StreamDelta>> {
         let mut deltas = Vec::new();
         if let Err(err) = self.flush_overflow_into_window(Some(&mut deltas), cancel) {
@@ -398,10 +482,16 @@ impl StreamSession {
                 self.samples_since_last_pass += take;
                 self.total_samples_pushed += take as u64;
                 self.last_pass_was_full_quality = false;
+                self.cached_encoder = None;
             }
             offset += take;
 
-            if let Err(err) = self.maybe_step_or_roll(&mut deltas, cancel) {
+            let pass_upgrade = if offset == samples.len() {
+                upgrade_to_final
+            } else {
+                None
+            };
+            if let Err(err) = self.maybe_step_or_roll(&mut deltas, cancel, pass_upgrade) {
                 if matches!(err, WhistleError::Cancelled) && offset < samples.len() {
                     self.overflow_buf
                         .extend(samples[offset..].iter().map(|&s| f32::from(s) / 32768.0));
@@ -417,6 +507,7 @@ impl StreamSession {
         &mut self,
         samples: &[f32],
         cancel: Option<&AtomicBool>,
+        upgrade_to_final: Option<&AtomicBool>,
     ) -> Result<Vec<StreamDelta>> {
         let mut deltas = Vec::new();
         if let Err(err) = self.flush_overflow_into_window(Some(&mut deltas), cancel) {
@@ -438,10 +529,16 @@ impl StreamSession {
                 self.samples_since_last_pass += take;
                 self.total_samples_pushed += take as u64;
                 self.last_pass_was_full_quality = false;
+                self.cached_encoder = None;
             }
             offset += take;
 
-            if let Err(err) = self.maybe_step_or_roll(&mut deltas, cancel) {
+            let pass_upgrade = if offset == samples.len() {
+                upgrade_to_final
+            } else {
+                None
+            };
+            if let Err(err) = self.maybe_step_or_roll(&mut deltas, cancel, pass_upgrade) {
                 if matches!(err, WhistleError::Cancelled) && offset < samples.len() {
                     self.overflow_buf.extend_from_slice(&samples[offset..]);
                 }
@@ -518,9 +615,17 @@ impl StreamSession {
 
         let (final_text, final_tokens) =
             if self.samples_since_last_pass > 0 || !self.last_pass_was_full_quality {
-                let transcript =
+                let transcript = if self.samples_since_last_pass == 0
+                    && let Some(cache) = self
+                        .cached_encoder
+                        .take()
+                        .filter(|c| c.window_samples == self.window_buf.len())
+                {
+                    self.decode_final_from_cache(cache)?
+                } else {
                     self.model
-                        .transcribe(&self.window_buf, &self.opts, &mut self.ws)?;
+                        .transcribe(&self.window_buf, &self.opts, &mut self.ws)?
+                };
                 if !transcript.text.trim().is_empty() && self.detected_language.is_none() {
                     self.detected_language = Some(transcript.language);
                     self.opts.language = Some(transcript.language);
@@ -563,6 +668,55 @@ impl StreamSession {
         ))
     }
 
+    fn decode_final_from_cache(&mut self, mut cache: CachedEncoderState) -> Result<Transcript> {
+        if cache.is_silence {
+            return Ok(Transcript {
+                text: String::new(),
+                language: self.opts.language.unwrap_or(Language::En),
+                tokens: Vec::new(),
+            });
+        }
+        self.promote_cross_and_decode(
+            &cache.enc_out,
+            cache.t_enc,
+            &mut cache.cross,
+            cache.projected_layers_mask,
+            None,
+        )
+    }
+
+    fn promote_cross_and_decode(
+        &mut self,
+        enc_out: &[f32],
+        t_enc: usize,
+        cross: &mut encoder::CrossAttentionCache,
+        projected_mask: u8,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Transcript> {
+        let cact = self.model.cact();
+        let final_layers = decoder::active_layers_for_depth(self.opts.layers);
+        let extra = missing_layers(&final_layers, projected_mask);
+        encoder::extend_cross_attention_for_layers(
+            cact,
+            enc_out,
+            t_enc,
+            &extra,
+            cross,
+            &mut self.ws.encoder,
+            cancel,
+        )?;
+        beam::beam_search_with_config(
+            cact,
+            cross,
+            self.opts.language,
+            self.opts.layers,
+            beam::BEAM_WIDTH,
+            self.opts.keywords.as_deref(),
+            &mut self.ws.decoder,
+            cancel,
+        )
+    }
+
     /// Consumes the session without finalizing and returns its reusable [`InferenceWorkspace`].
     #[must_use]
     pub fn into_workspace(self) -> InferenceWorkspace {
@@ -573,6 +727,7 @@ impl StreamSession {
         &mut self,
         deltas: &mut Vec<StreamDelta>,
         cancel: Option<&AtomicBool>,
+        upgrade_to_final: Option<&AtomicBool>,
     ) -> Result<()> {
         if self.window_buf.len() >= self.max_window_samples {
             if let Some(delta) = self.roll_full_window(cancel)? {
@@ -590,7 +745,9 @@ impl StreamSession {
             self.window_buf.len() >= self.min_audio_samples
         };
 
-        if should_decode && let Some(delta) = self.run_pass(false, false, cancel)? {
+        if should_decode
+            && let Some(delta) = self.run_pass(false, false, cancel, upgrade_to_final)?
+        {
             deltas.push(delta);
         }
         Ok(())
@@ -598,7 +755,7 @@ impl StreamSession {
 
     fn roll_full_window(&mut self, cancel: Option<&AtomicBool>) -> Result<Option<StreamDelta>> {
         let delta = if self.samples_since_last_pass > 0 || !self.last_pass_was_full_quality {
-            self.run_pass(true, true, cancel)?
+            self.run_pass(true, true, cancel, None)?
         } else {
             let committed = self.agreement.commit_pending();
             if committed.is_empty() {
@@ -617,41 +774,165 @@ impl StreamSession {
         Ok(delta)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_pass(
         &mut self,
         commit_all: bool,
         full_quality: bool,
         cancel: Option<&AtomicBool>,
+        upgrade_to_final: Option<&AtomicBool>,
     ) -> Result<Option<StreamDelta>> {
-        let (pass_layers, pass_beam_size) = if full_quality {
-            (self.opts.layers, beam::BEAM_WIDTH)
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        if is_cancelled() {
+            return Err(WhistleError::Cancelled);
+        }
+        if self.window_buf.len() > audio::MAX_AUDIO_SAMPLES {
+            return Ok(None);
+        }
+
+        let mut is_full = full_quality
+            || (self.interim_layers == self.opts.layers
+                && self.interim_beam_size == beam::BEAM_WIDTH);
+        let start = Instant::now();
+        let cact = self.model.cact();
+
+        let features = self.model.frontend().extract_cancellable(
+            &self.window_buf,
+            &cact.mel_filterbank,
+            cancel,
+        )?;
+
+        let transcript = if features.is_silence {
+            // Silence produces the exact same empty transcript for both interim and final.
+            is_full = true;
+            self.cached_encoder = None;
+            Transcript {
+                text: String::new(),
+                language: self.opts.language.unwrap_or(Language::En),
+                tokens: Vec::new(),
+            }
         } else {
-            (self.interim_layers, self.interim_beam_size)
-        };
-        let pass_opts = TranscribeOptions {
-            language: self.opts.language,
-            layers: pass_layers,
-            keywords: self.opts.keywords.clone(),
+            let (enc_out, t_enc) = encoder::encode_mel_cancellable(
+                cact,
+                &features.mel,
+                features.frames,
+                &mut self.ws.encoder,
+                cancel,
+            )?;
+
+            if !is_full && upgrade_to_final.is_some_and(|u| u.load(Ordering::Relaxed)) {
+                is_full = true;
+            }
+
+            if is_full {
+                let final_layers = decoder::active_layers_for_depth(self.opts.layers);
+                let cross = encoder::prepare_cross_attention_for_layers(
+                    cact,
+                    &enc_out,
+                    t_enc,
+                    &final_layers,
+                    &mut self.ws.encoder,
+                    cancel,
+                )?;
+                let t = beam::beam_search_with_config(
+                    cact,
+                    &cross,
+                    self.opts.language,
+                    self.opts.layers,
+                    beam::BEAM_WIDTH,
+                    self.opts.keywords.as_deref(),
+                    &mut self.ws.decoder,
+                    cancel,
+                )?;
+                self.cached_encoder = None;
+                t
+            } else {
+                let interim_layers = decoder::active_layers_for_depth(self.interim_layers);
+                let mut cross = encoder::prepare_cross_attention_for_layers(
+                    cact,
+                    &enc_out,
+                    t_enc,
+                    &interim_layers,
+                    &mut self.ws.encoder,
+                    cancel,
+                )?;
+                let projected_mask = layers_to_mask(&interim_layers);
+
+                if upgrade_to_final.is_some_and(|u| u.load(Ordering::Relaxed)) {
+                    is_full = true;
+                    let t = self.promote_cross_and_decode(
+                        &enc_out,
+                        t_enc,
+                        &mut cross,
+                        projected_mask,
+                        cancel,
+                    )?;
+                    self.cached_encoder = None;
+                    t
+                } else {
+                    match beam::beam_search_with_signals(
+                        cact,
+                        &cross,
+                        self.opts.language,
+                        self.interim_layers,
+                        self.interim_beam_size,
+                        self.opts.keywords.as_deref(),
+                        &mut self.ws.decoder,
+                        cancel,
+                        upgrade_to_final,
+                    ) {
+                        Ok(t) => {
+                            if upgrade_to_final.is_some_and(|u| u.load(Ordering::Relaxed)) {
+                                is_full = true;
+                                let final_t = self.promote_cross_and_decode(
+                                    &enc_out,
+                                    t_enc,
+                                    &mut cross,
+                                    projected_mask,
+                                    cancel,
+                                )?;
+                                self.cached_encoder = None;
+                                final_t
+                            } else {
+                                self.cached_encoder = Some(CachedEncoderState {
+                                    window_samples: self.window_buf.len(),
+                                    is_silence: false,
+                                    enc_out,
+                                    t_enc,
+                                    cross,
+                                    projected_layers_mask: projected_mask,
+                                });
+                                t
+                            }
+                        }
+                        Err(WhistleError::Cancelled) => {
+                            if is_cancelled() {
+                                return Err(WhistleError::Cancelled);
+                            }
+                            // Interrupted mid-greedy-decode by `upgrade_to_final`:
+                            // promote directly to full-quality final decode.
+                            is_full = true;
+                            let final_t = self.promote_cross_and_decode(
+                                &enc_out,
+                                t_enc,
+                                &mut cross,
+                                projected_mask,
+                                cancel,
+                            )?;
+                            self.cached_encoder = None;
+                            final_t
+                        }
+                        Err(_) => return Ok(None),
+                    }
+                }
+            }
         };
 
-        let start = Instant::now();
-        let transcript = match self.model.transcribe_internal(
-            &self.window_buf,
-            &pass_opts,
-            pass_beam_size,
-            &mut self.ws,
-            cancel,
-        ) {
-            Ok(t) => t,
-            Err(WhistleError::Cancelled) => return Err(WhistleError::Cancelled),
-            Err(_) => return Ok(None),
-        };
         let pass_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         self.samples_since_last_pass = 0;
         self.has_decoded_in_window = true;
-        self.last_pass_was_full_quality =
-            pass_layers == self.opts.layers && pass_beam_size == beam::BEAM_WIDTH;
+        self.last_pass_was_full_quality = is_full;
 
         if !transcript.text.trim().is_empty() && self.detected_language.is_none() {
             self.detected_language = Some(transcript.language);
@@ -687,6 +968,7 @@ impl StreamSession {
         self.last_pass_was_full_quality = false;
         self.last_pass_text.clear();
         self.last_pass_tokens.clear();
+        self.cached_encoder = None;
         self.has_rolled = true;
     }
 }
