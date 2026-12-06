@@ -4,7 +4,7 @@ Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server 
 
 - **Tiny `FROM scratch` image**: ~20 MB multi-arch with `whistle.cact` baked in.
 - **Runtime SIMD**: AVX2+FMA, SSSE3/SSE4.1 (non-AVX CPUs like Celeron J4125), and ARM64 NEON/dotprod.
-- **Live streaming**: Flicker-free 2-pass word commitment, >30 s sliding window, and `--no-streaming` batch mode.
+- **Live streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, and `--no-streaming` batch mode.
 - **Keyword biasing**: Optional Home Assistant WebSocket entity sync + custom keywords.
 
 ## Quick Start
