@@ -2,14 +2,14 @@
 
 Lean & fast [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text server for Home Assistant using [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle).
 
-*Named after a Western quickdraw + the classic desert "wah-wah-wah" whistle by Ennio Morricone from **The Good, the Bad and the Ugly**.*
-
 **Compared to `faster-whisper`**: **2–10× faster** on low-power CPUs, **~10× less memory**, **~40× smaller image**, and **5–40× less CPU per command**—with live-streaming and Home Assistant keyword biasing built in. ([Benchmarks](#benchmarks))
 
 - **Tiny image**: `FROM scratch` ~20 MB multi-arch with `whistle.cact` baked in.
 - **Runtime SIMD**: AVX2+FMA, SSSE3/SSE4.1 (non-AVX CPUs like Celeron J4125), and ARM64 NEON/dotprod.
 - **Live-streaming**: Flicker-free 2-pass word commitment, >30 second sliding window, and `--no-streaming` batch mode.
 - **Keyword biasing**: Optional Home Assistant WebSocket entity sync + custom keywords.
+
+*Named after a Western quickdraw + the classic desert "wah-wah-wah" whistle by Ennio Morricone from **The Good, the Bad and the Ugly**.*
 
 ## Quick Start
 
