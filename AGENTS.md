@@ -23,7 +23,7 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 - **100% pure Rust**: zero Python, zero C/C++ FFI, zero OpenSSL (`rustls` / pure-Rust deps only). Keep `crates/whistle-engine` sync and network-free.
 - **Baseline x86-64 + runtime SIMD**: never add `-C target-cpu=native` or global AVX flags; binaries must run on non-AVX CPUs (e.g. Intel Celeron J4125) and use runtime SIMD dispatch (`AVX2+FMA`, `SSSE3/SSE4.1`, `ARM64 NEON/dotprod`).
 - **Lints**: workspace sets `unsafe_code = "warn"`, `clippy::all = "warn"`, and `clippy::pedantic = "warn"`; CI enforces `-D warnings`.
-- **Supply chain & secrets**: `cargo deny check` (`deny.toml`) and `gitleaks` CI must stay green. Never commit secrets or log `HA_TOKEN`.
+- **Supply chain & secrets**: `cargo deny check` (`.cargo/deny.toml`) and `gitleaks` CI must stay green. Never commit secrets or log `HA_TOKEN`.
 
 ## Commands
 
@@ -33,7 +33,7 @@ Pure-Rust [Wyoming Protocol](https://github.com/rhasspy/wyoming) speech-to-text 
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Test | `cargo test --workspace` |
 | Dependency / license audit | `cargo deny check` |
-| Secret scan | `gitleaks git --redact .` |
+| Secret scan | `gitleaks git --redact -c .github/gitleaks.toml .` |
 | Static musl build (`amd64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin wyoming-whistle --target x86_64-unknown-linux-musl` |
 | Static musl build (`arm64`) | `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin wyoming-whistle --target aarch64-unknown-linux-musl` |
 | Release | Push an annotated/lightweight `vX.Y.Z` tag (`.github/workflows/release.yaml` builds musl tarballs + `SHA256SUMS`, pushes multi-arch GHCR images after smoke-testing, and publishes the GitHub Release) |
