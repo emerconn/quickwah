@@ -53,7 +53,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All
 | --- | ---: | ---: |
 | Image size | 184.1 MB | **19.8 MB** (9.3× smaller) |
 | Startup (`docker run` → `describe`) | 1,572 ms | **515 ms** (3.1× faster) |
-| RSS (idle / post-request) | 48.0 / 64.1 MiB | **29.2 / 45.9 MiB** |
+| Memory (idle / post-request) | 48.0 / 64.1 MiB | **29.2 / 45.9 MiB** |
 | `silence.wav` (1s, silence gate) | 6.94 ms | **3.09 ms** (2.2× faster) |
 | `jfk_short.wav` (3.75s, burst, `L=8`) | 2,148 ms (1.7× RT) | **714 ms** (5.3× RT, 3.0× faster) |
 | `jfk_short.wav` (3.75s, burst, `L=6` / `4`) | *not supported* | **618 / 557 ms** (6.1–6.7× RT) |
@@ -68,7 +68,7 @@ Measured end-to-end over Wyoming TCP (`WHISTLE_LANGUAGE=en`, default `L=8`). All
 | --- | ---: | ---: |
 | Image size *(Docker 29 unpacked)* | 268.0 MB | **37.2 MB** (7.2× smaller) |
 | Startup (`docker run` → `describe`) | 601 ms | **196 ms** (3.1× faster) |
-| RSS (idle / post-request) | 51.1 / 67.6 MiB | **33.6 / 51.8 MiB** |
+| Memory (idle / post-request) | 51.1 / 67.6 MiB | **33.6 / 51.8 MiB** |
 | `silence.wav` (1s, silence gate) | 2.18 ms | **1.14 ms** (1.9× faster) |
 | `jfk_short.wav` (3.75s, burst, `L=8`) | **75 ms** (49.8× RT) | 170 ms (22.0× RT) |
 | `jfk_short.wav` (3.75s, burst, `L=6` / `4`) | *not supported* | **182 / 166 ms** (20.6–22.6× RT) |
