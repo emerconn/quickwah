@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.7.0](https://github.com/emerconn/quickwah/compare/v0.6.0...v0.7.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** standardize all CLI flags and environment variable names ([#135](https://github.com/emerconn/quickwah/issues/135))
+
+### Features
+
+* **cli:** standardize all CLI flags and environment variable names ([#135](https://github.com/emerconn/quickwah/issues/135)) ([4e65ca2](https://github.com/emerconn/quickwah/commit/4e65ca21298c9dc95d97da5c3c501e5a11c31ecd)), closes [#132](https://github.com/emerconn/quickwah/issues/132)
+
+
+### Bug Fixes
+
+* **agent:** eliminate 100% single-core hang and RAM spike on live HA Assist prompts ([#133](https://github.com/emerconn/quickwah/issues/133)) ([efe6d05](https://github.com/emerconn/quickwah/commit/efe6d053116c85c718dc90f899267af808180239))
+
+
+### CI
+
+* **release:** parallelize image builds and match CI build path ([#130](https://github.com/emerconn/quickwah/issues/130)) ([62fd06f](https://github.com/emerconn/quickwah/commit/62fd06ff47822a8ffd76078b658a9a9d2f3a6fd8))
+
+
+### Chores
+
+* **bench:** rename NAS benchmark scripts for component uniformity ([#136](https://github.com/emerconn/quickwah/issues/136)) ([7253bee](https://github.com/emerconn/quickwah/commit/7253bee19df87ae92b94f350eef2f939bf6dc9ba))
+
 ## [0.6.0](https://github.com/emerconn/quickwah/compare/v0.5.0...v0.6.0) (2026-12-07)
 
 
