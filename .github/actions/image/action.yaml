@@ -24,10 +24,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Set up Docker Buildx
+    - name: Set up Buildx
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-    - name: Build local image for smoke test
+    - name: Build image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
       with:
         context: .
@@ -39,7 +39,7 @@ runs:
         cache-from: type=gha,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
         cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
 
-    - name: Smoke test container (Wyoming describe -> info)
+    - name: Smoke test container
       shell: bash
       env:
         IMAGE_TAG: quickwah:smoke-${{ inputs.arch }}

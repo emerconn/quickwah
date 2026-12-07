@@ -37,11 +37,12 @@ jobs:
             label: ARM64
             platform: linux/arm64
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Determine release version and image name
+      - name: Set metadata
         id: meta
         shell: bash
         run: |
@@ -60,11 +61,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build static musl binary
+      - name: Build static binary
         shell: bash
         env:
           # Baseline x86-64 on amd64 (no -C target-cpu=native or global AVX flags)
@@ -83,14 +85,14 @@ jobs:
           file dist/quickwah | grep -qiE "statically linked|static-pie linked"
           tar -C dist -czf "release-assets/quickwah-${VERSION}-linux-${ARCH}.tar.gz" quickwah
 
-      - name: Upload release tarball artifact
+      - name: Upload tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-tarball-${{ matrix.arch }}
           path: release-assets/quickwah-*-linux-${{ matrix.arch }}.tar.gz
           retention-days: 1
 
-      - name: Build and smoke test local image
+      - name: Build & smoke test image
         uses: $/.github/actions/image
         with:
           arch: ${{ matrix.arch }}
@@ -106,7 +108,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push per-arch image by digest
+      - name: Push image
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
@@ -120,7 +122,7 @@ jobs:
           provenance: true
           cache-from: type=gha,scope=${{ matrix.arch }}
 
-      - name: Export image digest
+      - name: Export digest
         shell: bash
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
@@ -129,7 +131,7 @@ jobs:
           mkdir -p /tmp/digests
           touch "/tmp/digests/${DIGEST#sha256:}"
 
-      - name: Upload digest artifact
+      - name: Upload digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digest-${{ matrix.arch }}
@@ -144,14 +146,14 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Download digest artifacts
+      - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
 
-      - name: Set up Docker Buildx
+      - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GHCR
@@ -161,7 +163,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create and push multi-arch manifest list
+      - name: Push manifest list
         shell: bash
         run: |
           set -euo pipefail
@@ -194,26 +196,27 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Download release tarballs
+      - name: Download tarballs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release-assets
           pattern: release-tarball-*
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Generate checksums
         working-directory: release-assets
         run: |
           set -euo pipefail
           sha256sum quickwah-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Upload assets to GitHub Release
+      - name: Upload release assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
