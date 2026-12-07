@@ -99,7 +99,7 @@ jobs:
           build_variant stt quickwah-stt quickwah-stt
           build_variant agent quickwah-agent quickwah-agent
           build_variant tts quickwah-tts quickwah-tts
-          build_variant all quickwah-all quickwah-all
+          build_variant all quickwah quickwah
 
       - name: Upload tarballs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -145,7 +145,7 @@ jobs:
           platform: ${{ matrix.platform }}
           variant: all
           target: ci-all
-          prebuilt-bin: dist/quickwah-all
+          prebuilt-bin: dist/quickwah
           cache-scope: release-all-${{ matrix.arch }}
 
       - name: Log in to GHCR
@@ -205,8 +205,8 @@ jobs:
           target: ci-all
           platforms: ${{ matrix.platform }}
           build-args: |
-            PREBUILT_BIN=dist/quickwah-all
-          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-all,push-by-digest=true,name-canonical=true,push=true
+            PREBUILT_BIN=dist/quickwah
+          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
           cache-from: type=gha,scope=release-all-${{ matrix.arch }}
@@ -275,7 +275,11 @@ jobs:
           fi
 
           for VARIANT in stt agent tts all; do
-            VARIANT_IMAGE="${IMAGE_PREFIX}-${VARIANT}"
+            if [[ "${VARIANT}" == "all" ]]; then
+              VARIANT_IMAGE="${IMAGE_PREFIX}"
+            else
+              VARIANT_IMAGE="${IMAGE_PREFIX}-${VARIANT}"
+            fi
             TAGS=(-t "${VARIANT_IMAGE}:sha-${SHORT_SHA}")
             if [[ "${IS_SEMVER_TAG}" == "true" ]]; then
               TAGS+=(
