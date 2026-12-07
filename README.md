@@ -33,7 +33,14 @@ Typical CPU-only performance on low-power hardware for a ~3.75s voice command:
 | `faster-whisper`<br>`tiny-int8` | ~0.8–1.5s<br>(7–13× slower) | ~0.8–1.5&nbsp;GB | ~2–5 | ~200–350&nbsp;MiB | ❌ | ❌ |
 | `faster-whisper`<br>`small-int8` | ~3–8s<br>(27–71× slower) | ~0.8–1.5&nbsp;GB | ~10–25 | ~500–800&nbsp;MiB | ❌ | ❌ |
 
-See full benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
+**Conversation Agent (`quickwah-agent` / Needle 3)** — 6-tool Home Assistant prompt (`ha_assist_multi`, 438 tokens) with prefix KV caching (`PrefixKvCache`), byte-level JSON Schema grammar constraints (`ToolCallGrammar`), and probe heads (`cactus_embed` / `confidence_head`):
+
+| Hardware | Cold E2E (`L=12` / `L=20`) | Cached-Prefix E2E (`L=12` / `L=20`) | Grammar Overhead (`L=12`–`L=20`) | Probe Embed (7 tok, `L=12`) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **NAS** — Celeron J4125 (no AVX) | 3.66s / 6.00s | **0.84s / 1.27s** (4.3–4.7× faster) | **+0.4% to +3.2%** | **32.2 ms** | 94.3&nbsp;MiB |
+| **Desktop** — Ryzen 9 5950X (AVX2) | 0.70s / 1.11s | **0.16s / 0.22s** (4.4–5.0× faster) | **-0.4% to +1.7%** | **5.1 ms** | 97.9&nbsp;MiB |
+
+See full STT and Needle 3 benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
 
 ## Quick Start
 
