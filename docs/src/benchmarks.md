@@ -1,5 +1,67 @@
 # Benchmarks
 
+## End-to-End & Multi-Target Containers (`quickwah` / `quickwah-{stt,agent,tts}`)
+
+> Measured container-to-container over Wyoming TCP (`10300` STT, `10200` TTS) and HTTP `/v1/chat/completions` (`8080` Agent) using `scripts/bench-e2e-nas.sh` and `scripts/bench_e2e_client.py` (`jfk_short.wav` 3.75s, 6-tool `ha_assist_multi` / 438 prompt tokens, KittenTTS 2 Pico `eleanor` 3.08s reply; median of 3 runs on NAS and 5 runs on Desktop).
+
+### Container Image Sizes (`linux/amd64`, `FROM scratch`, static musl, non-root)
+
+| Target | GHCR Package | Binary | Baked Models | Unpacked | Compressed (Pull) |
+| --- | --- | ---: | --- | ---: | ---: |
+| `stt` | `ghcr.io/emerconn/quickwah-stt` | 3.01 MB | `whistle.cact` (16.9 MB) | **20.1 MB** | **17.5 MB** |
+| `agent` | `ghcr.io/emerconn/quickwah-agent` | 2.95 MB | `needle3.cact` (35.3 MB) | **38.4 MB** | **35.1 MB** |
+| `tts` | `ghcr.io/emerconn/quickwah-tts` | 14.0 MB | `kitten-tts-2-pico` (31.1 MB) | **45.1 MB** | **34.9 MB** |
+| `all` | `ghcr.io/emerconn/quickwah` | 15.9 MB | All 3 models (83.3 MB) | **99.4 MB** | **85.4 MB** |
+
+### Standalone Containers
+
+| Host | Container | Metric | Median Latency (ms) | Idle / Peak RSS (MiB) | CPU-s / req |
+| --- | --- | --- | ---: | ---: | ---: |
+| **NAS** — Celeron J4125 (no AVX) | `quickwah-stt` (`L=8`) | burst / live | **115.8 / 114.2** | 42.5 / 58.4 | 0.33 |
+| **NAS** — Celeron J4125 (no AVX) | `quickwah-agent` (`L=12`) | cold / cached (54 tok, 12.2 tok/s) | **7,735.4 / 4,425.6** | 23.7 / 112.2 | 5.75 |
+| **NAS** — Celeron J4125 (no AVX) | `quickwah-tts` (Pico) | 3.08s reply (RTF **0.276**) | **848.0** | 111.6 / 141.7 | 2.23 |
+| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-stt` (`L=8`) | burst / live | **13.3 / 12.1** | 43.0 / 58.7 | 0.07 |
+| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-agent` (`L=12`) | cold / cached (54 tok, 60.4 tok/s) | **1,613.3 / 893.4** | 24.8 / 110.7 | 1.11 |
+| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-tts` (Pico) | 3.08s reply (RTF **0.055**) | **169.2** | 111.9 / 141.9 | 0.61 |
+
+### All-in-One Container (`ghcr.io/emerconn/quickwah`) — End-to-End Pipeline
+
+Full `STT (L=8) → Agent (L=4..20) → TTS (Pico)` turn measured against the single all-in-one container. Running `quickwah` all-in-one saves **14–60 MiB peak RSS** compared to running the three standalone containers separately (`252.7–298.3 MiB` vs `312.3 MiB` on NAS; `250.7–296.7 MiB` vs `311.3 MiB` on Desktop) while sharing one `rayon` thread pool and one Home Assistant WebSocket connection.
+
+> **Note:** Container-to-container `quickwah-agent` timings include the full `ConversationAgent` pipeline (`PrefixKvCache`, byte-level JSON grammar constraints, `confidence_head` probe scoring, and HTTP JSON serialization), unlike the raw `bench_needle` engine microbenchmark below.
+
+#### NAS — Intel Celeron J4125 (4-core, SSE4.1 / no AVX, median of 3 runs)
+
+| Depth | Cold Agent (ms) | Cached Agent (ms) | Cached tok/s | STT (ms) | TTS (ms) | Cold E2E (ms) | Cached E2E (ms) | Idle / Peak RSS (MiB) | CPU-s / turn |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `L=4` | 2,768.2 | 1,533.9 | 39.8 | 113.2 | 819.9 | 3,771.7 | **2,471.7** | 173.8 / 252.7 | 4.58 |
+| `L=8` | 5,295.4 | 2,970.8 | 19.2 | 152.1 | 828.2 | 6,208.7 | **3,976.5** | 174.1 / 265.8 | 6.61 |
+| `L=12` | 7,771.7 | 4,409.4 | 12.2 | 111.9 | 829.5 | 8,734.5 | **5,361.0** | 173.7 / 279.5 | 8.68 |
+| `L=16` | 10,595.5 | 6,034.5 | 9.6 | 126.7 | 826.6 | 11,624.7 | **6,999.4** | 173.8 / 290.1 | 10.92 |
+| `L=20` | 12,791.6 | 7,246.7 | 6.9 | 118.8 | 836.8 | 13,752.4 | **8,303.4** | 173.9 / 298.3 | 12.67 |
+
+#### Desktop — AMD Ryzen 9 5950X (16-core, AVX2+FMA, median of 5 runs)
+
+| Depth | Cold Agent (ms) | Cached Agent (ms) | Cached tok/s | STT (ms) | TTS (ms) | Cold E2E (ms) | Cached E2E (ms) | Idle / Peak RSS (MiB) | CPU-s / turn |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `L=4` | 579.6 | 304.3 | 200.5 | 13.7 | 161.6 | 768.8 | **479.2** | 175.5 / 250.7 | 1.04 |
+| `L=8` | 1,081.8 | 597.1 | 95.5 | 14.4 | 164.5 | 1,274.4 | **772.3** | 175.1 / 263.6 | 1.42 |
+| `L=12` | 1,572.7 | 880.6 | 61.3 | 13.3 | 159.8 | 1,756.3 | **1,051.7** | 175.2 / 277.2 | 1.77 |
+| `L=16` | 2,108.9 | 1,196.8 | 48.5 | 14.1 | 167.6 | 2,297.1 | **1,390.6** | 174.8 / 288.1 | 2.20 |
+| `L=20` | 2,570.2 | 1,397.6 | 31.5 | 13.9 | 165.9 | 2,759.2 | **1,589.3** | 176.0 / 296.7 | 2.48 |
+
+### Reproducing End-to-End Container Benchmarks
+
+```bash
+# Local Desktop (builds all 4 targets, prints image sizes, runs standalone + all-in-one E2E sweep)
+./scripts/bench-e2e-nas.sh --target desktop --runs 5
+
+# Remote NAS (uploads built images, runs standalone + all-in-one E2E sweep, restores production container)
+./scripts/bench-e2e-nas.sh --target nas --skip-build --runs 3
+```
+
+---
+
 ## STT (`quickwah-stt` / Whistle)
 
 > Measured end-to-end over Wyoming TCP (`QUICKWAH_LANGUAGE=en`, `L=8`) on pure-Rust `emerconn/quickwah:v0.5.0` (`FROM scratch`, **19.9 MB** image with `whistle.cact` baked in).
@@ -70,7 +132,7 @@ The repository includes a zero-dependency Wyoming benchmark client (`scripts/ben
 
 > **Engine & Agent Benchmarks (`crates/needle-engine` / `quickwah-agent`)**: Measured with the standalone `bench_needle` release binary (`models/needle3.cact`, 33.70 MiB, warmup=1, median of 5 runs, `max_tokens=128`).
 >
-> Includes cold uncached baselines (`L=2..20`), **cached-prefix** (`PrefixKvCache`) utterance latency, **byte-level JSON Schema grammar-constrained decoding** (`ToolCallGrammar` / `TokenGrammarMask` / `generate_constrained`) overhead, and **probe-head** (`probe_pool`, `cactus_embed`, `confidence_head`) latency across `L=8, 12, 16, 20`. Container-to-container benchmarks will be added once the `quickwah-agent` / `quickwah-all` `FROM scratch` images ship ([#118](https://github.com/emerconn/quickwah/issues/118)).
+> Includes cold uncached baselines (`L=2..20`), **cached-prefix** (`PrefixKvCache`) utterance latency, **byte-level JSON Schema grammar-constrained decoding** (`ToolCallGrammar` / `TokenGrammarMask` / `generate_constrained`) overhead, and **probe-head** (`probe_pool`, `cactus_embed`, `confidence_head`) latency across `L=8, 12, 16, 20`. See [End-to-End & Multi-Target Containers](#end-to-end--multi-target-containers-quickwah--quickwah-sttagenttts) above for full container-to-container HTTP benchmarks.
 
 ### Hardware & Memory Summary
 
