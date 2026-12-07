@@ -6,6 +6,7 @@ members = [
     "crates/needle-engine",
     "crates/ha-client",
     "crates/quickwah",
+    "crates/quickwah-agent",
 ]
 
 [workspace.package]
