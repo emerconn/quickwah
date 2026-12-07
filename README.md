@@ -8,7 +8,7 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 - **7–70× faster** transcription (`0.08–0.11s` for a typical 3.75s voice command)
 - **~6–15× less memory** (`32–53 MiB` RAM)
-- **~40× smaller container image** (`19.9 MB` `FROM scratch` with `whistle.cact` baked in)
+- **~40× smaller container image** (`20MB` with model baked in)
 - **6–75× less CPU per command** (`0.24–0.33 CPU-s`)
 
 ## Key Features
