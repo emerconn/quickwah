@@ -8,7 +8,8 @@ on:
     types:
       - edited
   schedule:
-    - cron: "17 6 * * *"
+    # 6:00 AM CST (UTC-6) / 7:00 AM CDT (UTC-5)
+    - cron: "0 12 * * *"
   workflow_dispatch:
     inputs:
       log_level:
