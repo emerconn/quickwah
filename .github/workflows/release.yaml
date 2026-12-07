@@ -10,13 +10,12 @@ permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
   REGISTRY: ghcr.io
 
 jobs:
   build-and-push:
-    name: Build & Push [${{ matrix.label }}]
-    runs-on: ${{ matrix.os }}
+    name: Build & Push [${{ matrix.variant }} / ${{ matrix.runner.label }}]
+    runs-on: ${{ matrix.runner.os }}
     permissions:
       contents: read
       packages: write
@@ -25,14 +24,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
+        variant: [stt, agent, tts, all]
+        runner:
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
             arch: amd64
             label: AMD64
             platform: linux/amd64
           - os: ubuntu-26.04-arm
-            target: aarch64-unknown-linux-musl
             arch: arm64
             label: ARM64
             platform: linux/arm64
@@ -45,6 +43,9 @@ jobs:
       - name: Set metadata
         id: meta
         shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+          ARCH: ${{ matrix.runner.arch }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
@@ -53,100 +54,53 @@ jobs:
             VERSION="v0.0.0-${GITHUB_SHA::7}"
           fi
           IMAGE_PREFIX="${REGISTRY}/${GITHUB_REPOSITORY,,}"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "image_prefix=${IMAGE_PREFIX}" >> "${GITHUB_OUTPUT}"
+          if [[ "${VARIANT}" == "all" ]]; then
+            IMAGE_NAME="${IMAGE_PREFIX}"
+            BIN_NAME="quickwah"
+          else
+            IMAGE_NAME="${IMAGE_PREFIX}-${VARIANT}"
+            BIN_NAME="quickwah-${VARIANT}"
+          fi
+          SMOKE_TAG="${BIN_NAME}:smoke-${ARCH}"
+          {
+            echo "version=${VERSION}"
+            echo "image_name=${IMAGE_NAME}"
+            echo "bin_name=${BIN_NAME}"
+            echo "smoke_tag=${SMOKE_TAG}"
+          } >> "${GITHUB_OUTPUT}"
 
-      - name: Install musl-tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Build & smoke test image
+        uses: $/.github/actions/image
         with:
-          targets: ${{ matrix.target }}
+          arch: ${{ matrix.runner.arch }}
+          platform: ${{ matrix.runner.platform }}
+          variant: ${{ matrix.variant }}
+          target: ${{ matrix.variant }}
 
-      - name: Build static binaries
+      - name: Extract static binary tarball
         shell: bash
         env:
-          # Baseline x86-64 on amd64 (no -C target-cpu=native or global AVX flags)
-          # so binaries run on Celeron J4125 while using runtime SIMD dispatch.
-          RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
-          RUST_TARGET: ${{ matrix.target }}
+          SMOKE_TAG: ${{ steps.meta.outputs.smoke_tag }}
+          BIN_NAME: ${{ steps.meta.outputs.bin_name }}
           VERSION: ${{ steps.meta.outputs.version }}
-          ARCH: ${{ matrix.arch }}
+          ARCH: ${{ matrix.runner.arch }}
         run: |
           set -euo pipefail
           mkdir -p dist release-assets
+          cid="$(docker create "${SMOKE_TAG}")"
+          trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+          docker cp "${cid}:/${BIN_NAME}" "dist/${BIN_NAME}"
+          chmod 0755 "dist/${BIN_NAME}"
+          file "dist/${BIN_NAME}"
+          file "dist/${BIN_NAME}" | grep -qiE "statically linked|static-pie linked"
+          tar -C dist -czf "release-assets/${BIN_NAME}-${VERSION}-linux-${ARCH}.tar.gz" "${BIN_NAME}"
 
-          build_variant() {
-            local features="$1"
-            local bin_name="$2"
-            local tarball_prefix="$3"
-
-            cargo build --release --locked -p quickwah \
-              --no-default-features --features "${features}" \
-              --bin "${bin_name}" \
-              --target "${RUST_TARGET}"
-
-            cp "target/${RUST_TARGET}/release/${bin_name}" "dist/${bin_name}"
-            chmod 0755 "dist/${bin_name}"
-            file "dist/${bin_name}"
-            file "dist/${bin_name}" | grep -qiE "statically linked|static-pie linked"
-            tar -C dist -czf "release-assets/${tarball_prefix}-${VERSION}-linux-${ARCH}.tar.gz" "${bin_name}"
-          }
-
-          build_variant stt quickwah-stt quickwah-stt
-          build_variant agent quickwah-agent quickwah-agent
-          build_variant tts quickwah-tts quickwah-tts
-          build_variant all quickwah quickwah
-
-      - name: Upload tarballs
+      - name: Upload tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: release-tarball-${{ matrix.arch }}
-          path: release-assets/quickwah*-linux-${{ matrix.arch }}.tar.gz
+          name: release-tarball-${{ matrix.variant }}-${{ matrix.runner.arch }}
+          path: release-assets/${{ steps.meta.outputs.bin_name }}-${{ steps.meta.outputs.version }}-linux-${{ matrix.runner.arch }}.tar.gz
           retention-days: 1
-
-      - name: Build & smoke test STT image
-        uses: $/.github/actions/image
-        with:
-          arch: ${{ matrix.arch }}
-          platform: ${{ matrix.platform }}
-          variant: stt
-          target: ci-stt
-          prebuilt-bin: dist/quickwah-stt
-          cache-scope: release-stt-${{ matrix.arch }}
-
-      - name: Build & smoke test Agent image
-        uses: $/.github/actions/image
-        with:
-          arch: ${{ matrix.arch }}
-          platform: ${{ matrix.platform }}
-          variant: agent
-          target: ci-agent
-          prebuilt-bin: dist/quickwah-agent
-          cache-scope: release-agent-${{ matrix.arch }}
-
-      - name: Build & smoke test TTS image
-        uses: $/.github/actions/image
-        with:
-          arch: ${{ matrix.arch }}
-          platform: ${{ matrix.platform }}
-          variant: tts
-          target: ci-tts
-          prebuilt-bin: dist/quickwah-tts
-          cache-scope: release-tts-${{ matrix.arch }}
-
-      - name: Build & smoke test All-in-one image
-        uses: $/.github/actions/image
-        with:
-          arch: ${{ matrix.arch }}
-          platform: ${{ matrix.platform }}
-          variant: all
-          target: ci-all
-          prebuilt-bin: dist/quickwah
-          cache-scope: release-all-${{ matrix.arch }}
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -155,97 +109,52 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push STT image
-        id: push-stt
+      - name: Push image
+        id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          target: ci-stt
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PREBUILT_BIN=dist/quickwah-stt
-          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-stt,push-by-digest=true,name-canonical=true,push=true
+          target: ${{ matrix.variant }}
+          platforms: ${{ matrix.runner.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
-          cache-from: type=gha,scope=release-stt-${{ matrix.arch }}
+          cache-from: type=gha,scope=ci-docker-${{ matrix.variant }}-${{ matrix.runner.arch }}
 
-      - name: Push Agent image
-        id: push-agent
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          target: ci-agent
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PREBUILT_BIN=dist/quickwah-agent
-          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-agent,push-by-digest=true,name-canonical=true,push=true
-          sbom: true
-          provenance: true
-          cache-from: type=gha,scope=release-agent-${{ matrix.arch }}
-
-      - name: Push TTS image
-        id: push-tts
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          target: ci-tts
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PREBUILT_BIN=dist/quickwah-tts
-          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-tts,push-by-digest=true,name-canonical=true,push=true
-          sbom: true
-          provenance: true
-          cache-from: type=gha,scope=release-tts-${{ matrix.arch }}
-
-      - name: Push All-in-one image
-        id: push-all
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          target: ci-all
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            PREBUILT_BIN=dist/quickwah
-          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }},push-by-digest=true,name-canonical=true,push=true
-          sbom: true
-          provenance: true
-          cache-from: type=gha,scope=release-all-${{ matrix.arch }}
-
-      - name: Export digests
+      - name: Export digest
         shell: bash
         env:
-          DIGEST_STT: ${{ steps.push-stt.outputs.digest }}
-          DIGEST_AGENT: ${{ steps.push-agent.outputs.digest }}
-          DIGEST_TTS: ${{ steps.push-tts.outputs.digest }}
-          DIGEST_ALL: ${{ steps.push-all.outputs.digest }}
+          VARIANT: ${{ matrix.variant }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/digests/stt /tmp/digests/agent /tmp/digests/tts /tmp/digests/all
-          touch "/tmp/digests/stt/${DIGEST_STT#sha256:}"
-          touch "/tmp/digests/agent/${DIGEST_AGENT#sha256:}"
-          touch "/tmp/digests/tts/${DIGEST_TTS#sha256:}"
-          touch "/tmp/digests/all/${DIGEST_ALL#sha256:}"
+          mkdir -p "/tmp/digests/${VARIANT}"
+          touch "/tmp/digests/${VARIANT}/${DIGEST#sha256:}"
 
-      - name: Upload digests
+      - name: Upload digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: digest-${{ matrix.arch }}
+          name: digest-${{ matrix.variant }}-${{ matrix.runner.arch }}
           path: /tmp/digests
           retention-days: 1
 
   merge-manifest:
-    name: Merge Multi-Arch Manifests
+    name: Merge Multi-Arch Manifest [${{ matrix.variant }}]
     needs: [build-and-push]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [stt, agent, tts, all]
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests
-          pattern: digest-*
+          pattern: digest-${{ matrix.variant }}-*
           merge-multiple: true
 
       - name: Set up Buildx
@@ -258,8 +167,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push manifest lists
+      - name: Push manifest list
         shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           IMAGE_PREFIX="${REGISTRY}/${GITHUB_REPOSITORY,,}"
@@ -274,29 +185,27 @@ jobs:
             MINOR="${BASH_REMATCH[2]}"
           fi
 
-          for VARIANT in stt agent tts all; do
-            if [[ "${VARIANT}" == "all" ]]; then
-              VARIANT_IMAGE="${IMAGE_PREFIX}"
-            else
-              VARIANT_IMAGE="${IMAGE_PREFIX}-${VARIANT}"
-            fi
-            TAGS=(-t "${VARIANT_IMAGE}:sha-${SHORT_SHA}")
-            if [[ "${IS_SEMVER_TAG}" == "true" ]]; then
-              TAGS+=(
-                -t "${VARIANT_IMAGE}:${GITHUB_REF_NAME}"
-                -t "${VARIANT_IMAGE}:v${MAJOR}.${MINOR}"
-                -t "${VARIANT_IMAGE}:latest"
-              )
-            fi
+          if [[ "${VARIANT}" == "all" ]]; then
+            VARIANT_IMAGE="${IMAGE_PREFIX}"
+          else
+            VARIANT_IMAGE="${IMAGE_PREFIX}-${VARIANT}"
+          fi
+          TAGS=(-t "${VARIANT_IMAGE}:sha-${SHORT_SHA}")
+          if [[ "${IS_SEMVER_TAG}" == "true" ]]; then
+            TAGS+=(
+              -t "${VARIANT_IMAGE}:${GITHUB_REF_NAME}"
+              -t "${VARIANT_IMAGE}:v${MAJOR}.${MINOR}"
+              -t "${VARIANT_IMAGE}:latest"
+            )
+          fi
 
-            SOURCES=()
-            for f in "/tmp/digests/${VARIANT}"/*; do
-              SOURCES+=("${VARIANT_IMAGE}@sha256:$(basename "${f}")")
-            done
-
-            docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
-            docker buildx imagetools inspect "${VARIANT_IMAGE}:sha-${SHORT_SHA}"
+          SOURCES=()
+          for f in "/tmp/digests/${VARIANT}"/*; do
+            SOURCES+=("${VARIANT_IMAGE}@sha256:$(basename "${f}")")
           done
+
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "${VARIANT_IMAGE}:sha-${SHORT_SHA}"
 
   github-release:
     name: Publish GitHub Release
