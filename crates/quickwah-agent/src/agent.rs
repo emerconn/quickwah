@@ -9,8 +9,8 @@
 //! - Natural reply formatting for query/state tool results
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use ha_client::HaRegistry;
@@ -34,6 +34,9 @@ use crate::shortlist::{
 };
 use crate::templates::{ExecutedToolCall, FollowupResolution, resolve_tool_followup};
 
+/// Maximum cached tool search-text embeddings retained in [`ConversationAgent`].
+const MAX_CACHED_TOOL_EMBEDDINGS: usize = 256;
+
 /// Orchestrates OpenAI-compatible `/v1/chat/completions` turns for Home Assistant Assist.
 pub struct ConversationAgent {
     backend: Arc<dyn AgentBackend>,
@@ -41,6 +44,7 @@ pub struct ConversationAgent {
     config: AgentConfig,
     entities: Vec<EntitySummary>,
     ha_registry: Option<Arc<ArcSwap<HaRegistry>>>,
+    tool_embed_cache: Mutex<HashMap<(String, usize), Vec<f32>>>,
     request_counter: AtomicU64,
 }
 
@@ -54,6 +58,7 @@ impl ConversationAgent {
             config,
             entities: Vec::new(),
             ha_registry: None,
+            tool_embed_cache: Mutex::new(HashMap::new()),
             request_counter: AtomicU64::new(1),
         }
     }
@@ -167,6 +172,7 @@ impl ConversationAgent {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_tool_calling_turn(
         &self,
         req: &ChatCompletionRequest,
@@ -174,16 +180,24 @@ impl ConversationAgent {
         completion_id: String,
         model_name: String,
     ) -> Result<ChatCompletionResponse, AgentError> {
-        // 3. Extract system prompt and latest user utterance.
+        // 3. Extract static system prompt and latest user utterance.
+        // Keep `system` static in `PrefixKey` so per-utterance `<context>` never busts the
+        // prefix KV cache; inject shortlisted entities into `turn_suffix` only when the
+        // incoming system prompt doesn't already carry Home Assistant's entity catalog.
         let utterance = extract_latest_user_utterance(&req.messages).ok_or_else(|| {
             AgentError::InvalidRequest("no user message found in messages".to_owned())
         })?;
+        let system = extract_system_prompt(&req.messages);
         let live_entities = self
             .ha_registry
             .as_ref()
             .map(|reg| EntitySummary::from_ha_registry(&reg.load()));
         let active_entities = live_entities.as_deref().unwrap_or(&self.entities);
-        let system = build_system_context(&req.messages, active_entities, &utterance, &self.config);
+        let entity_context = if system.as_deref().is_some_and(system_has_entity_context) {
+            None
+        } else {
+            format_entity_context(active_entities, &utterance, &self.config)
+        };
 
         // 4. Shortlist tools when count exceeds cap (<= 20–24) using lexical + optional probe embeddings.
         let shortlisted_tools = self.shortlist_request_tools(raw_tools, &utterance)?;
@@ -194,7 +208,10 @@ impl ConversationAgent {
         // 6. Format static prefix (`<s>...<tools>[...]</tools>`) and compute deterministic PrefixKey.
         let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
-        let turn_suffix = format_first_user_turn(&utterance);
+        let turn_suffix = match entity_context {
+            Some(ctx) => format!("\n{ctx}{}", format_first_user_turn(&utterance)),
+            None => format_first_user_turn(&utterance),
+        };
 
         let max_new_tokens = req
             .requested_max_tokens()
@@ -303,7 +320,7 @@ impl ConversationAgent {
             let mut vecs = Vec::with_capacity(raw_tools.len());
             for tool in raw_tools {
                 let text = extract_tool_search_text(tool);
-                if let Some(emb) = self.backend.embed(&text, self.config.depth)? {
+                if let Some(emb) = self.cached_tool_embed(&text, self.config.depth)? {
                     vecs.push(emb);
                 } else {
                     break;
@@ -341,13 +358,19 @@ impl ConversationAgent {
     ) -> Result<ChatCompletionResponse, AgentError> {
         let system = extract_system_prompt(&req.messages);
         let raw_tools = req.tools.as_deref().unwrap_or(&[]);
-        let normalized = normalize_openai_tools(raw_tools)?;
+        let utterance = extract_latest_user_utterance(&req.messages);
+        let active_tools = if let Some(ref utt) = utterance {
+            self.shortlist_request_tools(raw_tools, utt)?
+        } else {
+            raw_tools.to_vec()
+        };
+        let normalized = normalize_openai_tools(&active_tools)?;
         let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
 
         let mut turn_suffix = String::new();
-        if let Some(utterance) = extract_latest_user_utterance(&req.messages) {
-            turn_suffix.push_str(&format_first_user_turn(&utterance));
+        if let Some(ref utt) = utterance {
+            turn_suffix.push_str(&format_first_user_turn(utt));
         }
         for call in executed {
             turn_suffix.push_str(&format_tool_result_turn_raw(&call.result_raw));
@@ -389,6 +412,25 @@ impl ConversationAgent {
         ))
     }
 
+    fn cached_tool_embed(&self, text: &str, depth: usize) -> Result<Option<Vec<f32>>, AgentError> {
+        let key = (text.to_owned(), depth);
+        if let Ok(cache) = self.tool_embed_cache.lock() {
+            if let Some(emb) = cache.get(&key) {
+                return Ok(Some(emb.clone()));
+            }
+        }
+        let Some(emb) = self.backend.embed(text, depth)? else {
+            return Ok(None);
+        };
+        if let Ok(mut cache) = self.tool_embed_cache.lock() {
+            if cache.len() >= MAX_CACHED_TOOL_EMBEDDINGS {
+                cache.clear();
+            }
+            cache.insert(key, emb.clone());
+        }
+        Ok(Some(emb))
+    }
+
     fn next_completion_id(&self) -> String {
         let seq = self.request_counter.fetch_add(1, Ordering::Relaxed);
         format!("chatcmpl-needle-{seq}")
@@ -413,39 +455,45 @@ fn extract_system_prompt(messages: &[ChatMessage]) -> Option<String> {
     }
 }
 
-fn build_system_context(
-    messages: &[ChatMessage],
+/// Returns `true` if the incoming system prompt already carries Home Assistant's static/live
+/// entity catalog, avoiding duplicate `<context>` injection.
+fn system_has_entity_context(system: &str) -> bool {
+    system.contains("Static Context:")
+        || system.contains("Live Context:")
+        || system.contains("Available Devices:")
+        || system.contains("<context>")
+}
+
+fn format_entity_context(
     entities: &[EntitySummary],
     utterance: &str,
     config: &AgentConfig,
 ) -> Option<String> {
-    let mut base = extract_system_prompt(messages).unwrap_or_default();
-    if !entities.is_empty() {
-        let shortlist_cfg = ShortlistConfig {
-            max_items: config.effective_max_entities(),
-            ..ShortlistConfig::for_entities()
-        };
-        let selected = shortlist_entities(entities, utterance, None, None, &shortlist_cfg);
-        if !selected.is_empty() {
-            if !base.is_empty() {
-                base.push('\n');
-            }
-            base.push_str("<context>");
-            for (idx, ent) in selected.iter().enumerate() {
-                if idx > 0 {
-                    base.push_str("; ");
-                }
-                base.push_str(&ent.name);
-                if let Some(area) = &ent.area {
-                    base.push_str(" (");
-                    base.push_str(area);
-                    base.push(')');
-                }
-            }
-            base.push_str("</context>");
+    if entities.is_empty() {
+        return None;
+    }
+    let shortlist_cfg = ShortlistConfig {
+        max_items: config.effective_max_entities(),
+        ..ShortlistConfig::for_entities()
+    };
+    let selected = shortlist_entities(entities, utterance, None, None, &shortlist_cfg);
+    if selected.is_empty() {
+        return None;
+    }
+    let mut out = String::from("<context>");
+    for (idx, ent) in selected.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(&ent.name);
+        if let Some(area) = &ent.area {
+            out.push_str(" (");
+            out.push_str(area);
+            out.push(')');
         }
     }
-    if base.is_empty() { None } else { Some(base) }
+    out.push_str("</context>");
+    Some(out)
 }
 
 fn extract_latest_user_utterance(messages: &[ChatMessage]) -> Option<String> {

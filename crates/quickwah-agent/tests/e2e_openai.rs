@@ -577,6 +577,130 @@ async fn shortlists_large_tool_catalogs_and_supports_sse_and_models_endpoint() {
     let _ = shutdown.send(true);
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn entity_context_preserves_prefix_cache_and_caches_tool_embeddings() {
+    use quickwah_agent::EntitySummary;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEmbedBackend {
+        inner: MockBackend,
+        embed_calls: AtomicUsize,
+    }
+
+    impl AgentBackend for CountingEmbedBackend {
+        fn infer(&self, req: &InferenceRequest) -> Result<InferenceResult, AgentError> {
+            self.inner.infer(req)
+        }
+
+        fn embed(&self, text: &str, _depth: usize) -> Result<Option<Vec<f32>>, AgentError> {
+            self.embed_calls.fetch_add(1, Ordering::SeqCst);
+            let mut v = vec![0.0f32; 8];
+            for (i, b) in text.bytes().enumerate() {
+                v[i % 8] += f32::from(b) / 255.0;
+            }
+            Ok(Some(v))
+        }
+
+        fn prefix_cache_stats(&self) -> PrefixCacheStats {
+            self.inner.prefix_cache_stats()
+        }
+    }
+
+    let backend = Arc::new(CountingEmbedBackend {
+        inner: MockBackend::new(
+            "<think>No match.</think>\n<tool_call>[]</tool_call>",
+            Some(0.9),
+        ),
+        embed_calls: AtomicUsize::new(0),
+    });
+
+    // 32 entities (> 20 cap) + 12 tools (> max_tools = 6) mimics the NAS HA setup.
+    let entities: Vec<EntitySummary> = (0..32)
+        .map(|i| EntitySummary {
+            entity_id: format!("light.room_{i}"),
+            domain: "light".to_owned(),
+            name: format!("Room {i} Light"),
+            area: Some(format!("Room {i}")),
+            aliases: Vec::new(),
+        })
+        .collect();
+    let tools: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": format!("HassAction{i}"),
+                    "description": format!("Shared smart home action {i}"),
+                    "parameters": {"type": "object", "properties": {"name": {"type": "string"}}}
+                }
+            })
+        })
+        .collect();
+
+    let mut cfg = AgentConfig::default();
+    cfg.max_tools = 12; // keep tool set constant first to verify entity context doesn't bust prefix cache
+    let agent = Arc::new(ConversationAgent::new(backend.clone(), cfg).with_entities(entities));
+    let (addr, shutdown) = start_test_server(agent).await;
+
+    let body1 = json!({
+        "model": "needle3",
+        "messages": [
+            {"role": "system", "content": "You are a voice assistant."},
+            {"role": "user", "content": "turn on room 1 light"}
+        ],
+        "tools": tools
+    });
+    let body2 = json!({
+        "model": "needle3",
+        "messages": [
+            {"role": "system", "content": "You are a voice assistant."},
+            {"role": "user", "content": "turn off room 28 light"}
+        ],
+        "tools": tools
+    });
+
+    let (s1, _, _) = post_chat(addr, &body1, None).await;
+    let (s2, _, _) = post_chat(addr, &body2, None).await;
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 200);
+    // Different utterances shortlist different entities, yet static prefix_key must HIT!
+    assert_eq!(backend.prefix_cache_stats().misses, 1);
+    assert_eq!(backend.prefix_cache_stats().hits, 1);
+    assert!(
+        backend
+            .inner
+            .last_request()
+            .turn_suffix
+            .contains("<context>")
+    );
+    let _ = shutdown.send(true);
+
+    // Now verify tool embedding cache when raw_tools.len() > max_tools.
+    let backend2 = Arc::new(CountingEmbedBackend {
+        inner: MockBackend::new(
+            "<think>No match.</think>\n<tool_call>[]</tool_call>",
+            Some(0.9),
+        ),
+        embed_calls: AtomicUsize::new(0),
+    });
+    let mut cfg2 = AgentConfig::default();
+    cfg2.max_tools = 6;
+    let agent2 = Arc::new(ConversationAgent::new(backend2.clone(), cfg2));
+    let (addr2, shutdown2) = start_test_server(agent2).await;
+
+    let (s3, _, _) = post_chat(addr2, &body1, None).await;
+    assert_eq!(s3, 200);
+    // First turn embeds 1 query + 12 tools = 13 calls.
+    assert_eq!(backend2.embed_calls.load(Ordering::SeqCst), 13);
+
+    let (s4, _, _) = post_chat(addr2, &body2, None).await;
+    assert_eq!(s4, 200);
+    // Second turn only embeds the new query (all 12 tool embeddings are cached) = 14 calls total.
+    assert_eq!(backend2.embed_calls.load(Ordering::SeqCst), 14);
+    let _ = shutdown2.send(true);
+}
+
 #[derive(Clone, Default)]
 struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
 

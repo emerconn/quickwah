@@ -12,7 +12,10 @@ pub mod prompt;
 pub mod tokenizer;
 
 pub use decoder::{DecoderWorkspace, GenerateOptions, GenerateOutput, argmax};
-pub use grammar::{GrammarState, TokenGrammarMask, ToolCallGrammar, generate_constrained};
+pub use grammar::{
+    GrammarState, TokenGrammarMask, ToolCallGrammar, generate_constrained,
+    generate_constrained_with_probe,
+};
 pub use kv_cache::{KvCache, LayerKvCache};
 pub use model::{
     MAX_LAYERS, MIN_LAYERS, NEEDLE3_LADDER_ORDER, NeedleModel, active_layers,
@@ -20,8 +23,8 @@ pub use model::{
 };
 pub use prefix_cache::PrefixKvCache;
 pub use probe::{
-    PROBE_EMBED_DIM, ProbeOutput, cactus_embed, confidence_score, forward_with_probe, l2_normalize,
-    probe_pool, score_confidence,
+    PROBE_EMBED_DIM, ProbeAccumulator, ProbeOutput, cactus_embed, confidence_score,
+    forward_with_probe, l2_normalize, probe_pool, score_confidence,
 };
 pub use prompt::{
     NormalizedTools, ParsedResponse, PromptError, ToolAliasMap, ToolCall, format_first_user_turn,

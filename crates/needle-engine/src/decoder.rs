@@ -13,18 +13,27 @@
 use cact_core::hada_1024::{HadaMlp1024Scratch, hada_mlp_768_1024};
 use cact_core::kernels::{
     MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, engram_hash_row, fake_quant8,
-    fill_rope_trig, fma_slice_f32, mhc_begin, mhc_finish, mul_sigmoid_slice, qmat_mat_serial,
+    fill_rope_trig, fma_slice_f32, mhc_begin, mhc_finish, mul_sigmoid_slice, qmat_mat,
     qmat_mat_slice_serial, qmat_row_float, qmat_vec, qmat_vec_slice, rms_norm_unscaled,
     rope_inplace_with_trig, sigmoid, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
 };
+use rayon::prelude::*;
 
 use crate::kv_cache::{KvCache, axpy_f32_i8, dot_f32_i8};
 use crate::model::{MAX_LAYERS, NeedleModel};
+use crate::probe::ProbeAccumulator;
 use crate::tokenizer::{STOP_TOKEN_IDS, THINK_OPEN_ID};
 use crate::{NeedleError, Result};
 
 /// Maximum batch width for `mHC` `qmat_mat_slice_serial` calls during prefill.
 const PREFILL_MHC_BATCH: usize = 8;
+
+/// Maximum tokens processed per prefill chunk, keeping [`PrefillScratch`] bounded to ~12 MiB
+/// regardless of total prompt length.
+const PREFILL_CHUNK_TOKENS: usize = 128;
+
+/// Minimum attention window length to parallelize query heads across Rayon threads during prefill.
+const PARALLEL_ATTN_WINDOW_THRESHOLD: usize = 128;
 
 /// Configuration for greedy autoregressive generation.
 #[derive(Debug, Clone)]
@@ -249,6 +258,28 @@ pub fn decode_step<'ws>(
     decode_step_inner(model, active_layers, cache, token, compute_logits, None, ws)
 }
 
+/// Runs a single autoregressive decoder step for `token`, optionally updating a streaming
+/// [`ProbeAccumulator`] inline with zero extra forward passes.
+pub fn decode_step_with_probe<'ws>(
+    model: &NeedleModel,
+    active_layers: &[usize],
+    cache: &mut KvCache,
+    token: u32,
+    compute_logits: bool,
+    probe_acc: Option<&mut ProbeAccumulator>,
+    ws: &'ws mut DecoderWorkspace,
+) -> Result<Option<&'ws [f32]>> {
+    decode_step_inner(
+        model,
+        active_layers,
+        cache,
+        token,
+        compute_logits,
+        probe_acc,
+        ws,
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 fn decode_step_inner<'ws>(
     model: &NeedleModel,
@@ -256,7 +287,7 @@ fn decode_step_inner<'ws>(
     cache: &mut KvCache,
     token: u32,
     compute_logits: bool,
-    mut cells_out: Option<&mut [f32]>,
+    mut probe_acc: Option<&mut ProbeAccumulator>,
     ws: &'ws mut DecoderWorkspace,
 ) -> Result<Option<&'ws [f32]>> {
     let archive = model.archive();
@@ -310,8 +341,8 @@ fn decode_step_inner<'ws>(
     for lane in 0..lanes {
         ws.stream[lane * d_model..(lane + 1) * d_model].copy_from_slice(&ws.x);
     }
-    if let Some(cells) = cells_out.as_deref_mut() {
-        cells[..d_model].copy_from_slice(&ws.x);
+    if let Some(acc) = probe_acc.as_deref_mut() {
+        acc.update_row(0, &ws.x);
     }
 
     // 2. Engram pre-computation for active engram sites only.
@@ -513,9 +544,9 @@ fn decode_step_inner<'ws>(
 
         // 3d. mHC residual finish.
         mhc_finish(&mut ws.stream, &ws.x, &ws.u, &mhc_step, d_model);
-        if let Some(cells) = cells_out.as_deref_mut() {
-            let dst = &mut cells[(l + 1) * d_model..(l + 2) * d_model];
-            lane_mean(&ws.stream, lanes, d_model, dst);
+        if let Some(acc) = probe_acc.as_deref_mut() {
+            lane_mean(&ws.stream, lanes, d_model, &mut ws.h_norm);
+            acc.update_row(l + 1, &ws.h_norm);
         }
     }
 
@@ -557,7 +588,7 @@ pub fn prefill_inner<'ws>(
     compute_logits: bool,
     ws: &'ws mut DecoderWorkspace,
 ) -> Result<Option<&'ws [f32]>> {
-    prefill_inner_with_cells(
+    prefill_inner_with_probe(
         model,
         active_layers,
         cache,
@@ -568,40 +599,22 @@ pub fn prefill_inner<'ws>(
     )
 }
 
-/// Runs batched prompt prefill for `tokens` starting at `cache.seq_len()`, optionally capturing
-/// per-token residual cells of shape `[tokens.len(), num_layers + 1, d_model]` into `cells_out`.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn prefill_inner_with_cells<'ws>(
+/// Runs chunked, Rayon-parallel prompt prefill for `tokens` starting at `cache.seq_len()`,
+/// optionally streaming per-token residual cells into `probe_acc` in constant `O(1)` memory.
+pub(crate) fn prefill_inner_with_probe<'ws>(
     model: &NeedleModel,
     active_layers: &[usize],
     cache: &mut KvCache,
     tokens: &[u32],
     compute_logits: bool,
-    mut cells_out: Option<&mut [f32]>,
+    mut probe_acc: Option<&mut ProbeAccumulator>,
     ws: &'ws mut DecoderWorkspace,
 ) -> Result<Option<&'ws [f32]>> {
     if tokens.is_empty() {
         return Err(NeedleError::EmptyPrompt);
     }
-    if tokens.len() == 1 {
-        return decode_step_inner(
-            model,
-            active_layers,
-            cache,
-            tokens[0],
-            compute_logits,
-            cells_out,
-            ws,
-        );
-    }
-
-    let archive = model.archive();
-    let mmap = model.raw_bytes();
     let h = model.header();
-    let t_len = tokens.len();
-    let start_pos = cache.seq_len;
-    let end_pos = start_pos + t_len;
-
+    let end_pos = cache.seq_len + tokens.len();
     if end_pos > cache.max_seq_len() {
         return Err(NeedleError::ContextLengthExceeded {
             requested: end_pos,
@@ -616,6 +629,65 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
             });
         }
     }
+
+    let mut offset = 0usize;
+    while offset + PREFILL_CHUNK_TOKENS < tokens.len() {
+        let chunk = &tokens[offset..offset + PREFILL_CHUNK_TOKENS];
+        prefill_chunk(
+            model,
+            active_layers,
+            cache,
+            chunk,
+            false,
+            probe_acc.as_deref_mut(),
+            ws,
+        )?;
+        offset += PREFILL_CHUNK_TOKENS;
+    }
+
+    let last_chunk = &tokens[offset..];
+    prefill_chunk(
+        model,
+        active_layers,
+        cache,
+        last_chunk,
+        compute_logits,
+        probe_acc,
+        ws,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn prefill_chunk<'ws>(
+    model: &NeedleModel,
+    active_layers: &[usize],
+    cache: &mut KvCache,
+    tokens: &[u32],
+    compute_logits: bool,
+    mut probe_acc: Option<&mut ProbeAccumulator>,
+    ws: &'ws mut DecoderWorkspace,
+) -> Result<Option<&'ws [f32]>> {
+    if tokens.is_empty() {
+        return Err(NeedleError::EmptyPrompt);
+    }
+    if tokens.len() == 1 {
+        return decode_step_inner(
+            model,
+            active_layers,
+            cache,
+            tokens[0],
+            compute_logits,
+            probe_acc,
+            ws,
+        );
+    }
+
+    let archive = model.archive();
+    let mmap = model.raw_bytes();
+    let h = model.header();
+    let t_len = tokens.len();
+    let start_pos = cache.seq_len;
+    let end_pos = start_pos + t_len;
 
     ws.ensure_sized(model);
 
@@ -643,7 +715,6 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
     ws.prefill.ensure_sized(model, t_len);
 
     // 1. Token embeddings scaled by sqrt(d_model), broadcast across all 4 mHC lanes.
-    let num_rows = h.num_layers + 1;
     let emb_scale = (d_model as f32).sqrt();
     for (ti, &tok) in tokens.iter().enumerate() {
         qmat_row_float(mmap, &archive.embedding, tok as usize, &mut ws.x);
@@ -655,9 +726,8 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
             ws.prefill.streams[s_base + lane * d_model..s_base + (lane + 1) * d_model]
                 .copy_from_slice(&ws.x);
         }
-        if let Some(cells) = cells_out.as_deref_mut() {
-            let row0_base = ti * num_rows * d_model;
-            cells[row0_base..row0_base + d_model].copy_from_slice(&ws.x);
+        if let Some(acc) = probe_acc.as_deref_mut() {
+            acc.update_row(0, &ws.x);
         }
     }
 
@@ -702,13 +772,13 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
                 ws.prefill.acts[ti].set(&ws.engram_embed, site.key_proj.group_size);
             }
 
-            qmat_mat_serial(
+            qmat_mat(
                 mmap,
                 &site.key_proj,
                 &ws.prefill.acts[..t_len],
                 &mut ws.prefill.engram_keys[site_idx],
             );
-            qmat_mat_serial(
+            qmat_mat(
                 mmap,
                 &site.value_proj,
                 &ws.prefill.acts[..t_len],
@@ -787,31 +857,31 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
             }
         }
 
-        // 3c. Batched Q, K, V, gate projections via qmat_mat_serial.
+        // 3c. Batched Q, K, V, gate projections via Rayon-parallel qmat_mat.
         for ti in 0..t_len {
             let x_t = &ws.prefill.x[ti * d_model..(ti + 1) * d_model];
             zc_rms_norm(x_t, &blk.norm_in, &mut ws.prefill.h_norm);
             ws.prefill.acts[ti].set(&ws.prefill.h_norm, blk.q_proj.group_size);
         }
-        qmat_mat_serial(
+        qmat_mat(
             mmap,
             &blk.q_proj,
             &ws.prefill.acts[..t_len],
             &mut ws.prefill.raw_q[..t_len * q_stride],
         );
-        qmat_mat_serial(
+        qmat_mat(
             mmap,
             &blk.k_proj,
             &ws.prefill.acts[..t_len],
             &mut ws.prefill.raw_k[..t_len * k_stride],
         );
-        qmat_mat_serial(
+        qmat_mat(
             mmap,
             &blk.v_proj,
             &ws.prefill.acts[..t_len],
             &mut ws.prefill.raw_v[..t_len * v_stride],
         );
-        qmat_mat_serial(
+        qmat_mat(
             mmap,
             &blk.gate_proj,
             &ws.prefill.acts[..t_len],
@@ -882,20 +952,43 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
 
             let attn_out_t = &mut ws.prefill.attn_out[ti * d_model..(ti + 1) * d_model];
             attn_out_t.fill(0.0);
-            for qh in 0..num_heads {
-                let kh = qh / group_rep;
-                let q_head = &ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
-                for (idx, t) in win_range.clone().enumerate() {
-                    let slot = lcache.slot_for(t);
-                    let (k_q, k_scale) = lcache.k_head(slot, kh);
-                    ws.scores[idx] = dot_f32_i8(q_head, k_q, k_scale) * attn_scale;
-                }
-                softmax_inplace(&mut ws.scores[..win_len]);
-                let out_head = &mut attn_out_t[qh * v_dim..(qh + 1) * v_dim];
-                for (idx, t) in win_range.clone().enumerate() {
-                    let slot = lcache.slot_for(t);
-                    let (v_q, v_scale) = lcache.v_head(slot, kh);
-                    axpy_f32_i8(out_head, v_q, ws.scores[idx] * v_scale);
+            if win_len >= PARALLEL_ATTN_WINDOW_THRESHOLD && rayon::current_num_threads() > 1 {
+                let qv = &ws.qv;
+                let lcache_ref: &crate::kv_cache::LayerKvCache = lcache;
+                attn_out_t.par_chunks_mut(v_dim).enumerate().for_each_init(
+                    || vec![0.0f32; win_len],
+                    |scores, (qh, out_head)| {
+                        let kh = qh / group_rep;
+                        let q_head = &qv[qh * qk_dim..(qh + 1) * qk_dim];
+                        for (idx, t) in win_range.clone().enumerate() {
+                            let slot = lcache_ref.slot_for(t);
+                            let (k_q, k_scale) = lcache_ref.k_head(slot, kh);
+                            scores[idx] = dot_f32_i8(q_head, k_q, k_scale) * attn_scale;
+                        }
+                        softmax_inplace(&mut scores[..win_len]);
+                        for (idx, t) in win_range.clone().enumerate() {
+                            let slot = lcache_ref.slot_for(t);
+                            let (v_q, v_scale) = lcache_ref.v_head(slot, kh);
+                            axpy_f32_i8(out_head, v_q, scores[idx] * v_scale);
+                        }
+                    },
+                );
+            } else {
+                for qh in 0..num_heads {
+                    let kh = qh / group_rep;
+                    let q_head = &ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
+                    for (idx, t) in win_range.clone().enumerate() {
+                        let slot = lcache.slot_for(t);
+                        let (k_q, k_scale) = lcache.k_head(slot, kh);
+                        ws.scores[idx] = dot_f32_i8(q_head, k_q, k_scale) * attn_scale;
+                    }
+                    softmax_inplace(&mut ws.scores[..win_len]);
+                    let out_head = &mut attn_out_t[qh * v_dim..(qh + 1) * v_dim];
+                    for (idx, t) in win_range.clone().enumerate() {
+                        let slot = lcache.slot_for(t);
+                        let (v_q, v_scale) = lcache.v_head(slot, kh);
+                        axpy_f32_i8(out_head, v_q, ws.scores[idx] * v_scale);
+                    }
                 }
             }
 
@@ -905,7 +998,7 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
         }
 
         // 3e. Batched out_proj, post_norm + attn_gate residual, Hadamard MLP, mHC finish.
-        qmat_mat_serial(
+        qmat_mat(
             mmap,
             &blk.out_proj,
             &ws.prefill.acts[..t_len],
@@ -913,37 +1006,73 @@ pub(crate) fn prefill_inner_with_cells<'ws>(
         );
 
         let self_gate = sigmoid(blk.attn_gate);
-        for ti in 0..t_len {
-            let proj_t = &mut ws.prefill.proj_out[ti * d_model..(ti + 1) * d_model];
-            zc_rms_norm_inplace(proj_t, &blk.post_norm);
+        if t_len >= 8 && rayon::current_num_threads() > 1 {
+            ws.prefill.proj_out[..t_len * d_model]
+                .par_chunks_mut(d_model)
+                .zip(ws.prefill.x[..t_len * d_model].par_chunks_mut(d_model))
+                .zip(ws.prefill.u[..t_len * d_model].par_chunks(d_model))
+                .zip(ws.prefill.streams[..t_len * stream_dim].par_chunks_mut(stream_dim))
+                .zip(ws.prefill.mhc_steps[..t_len].par_iter())
+                .for_each_init(
+                    || {
+                        (
+                            HadaMlp1024Scratch::default(),
+                            vec![0.0f32; d_model],
+                            vec![0.0f32; d_model],
+                        )
+                    },
+                    |(hada_scratch, h_norm, mlp_out),
+                     ((((proj_t, x_t), u_t), stream_t), mhc_step)| {
+                        zc_rms_norm_inplace(proj_t, &blk.post_norm);
+                        axpy_f32(x_t, proj_t, self_gate);
 
-            let x_t = &mut ws.prefill.x[ti * d_model..(ti + 1) * d_model];
-            axpy_f32(x_t, proj_t, self_gate);
+                        zc_rms_norm(x_t, &blk.pre_hada, h_norm);
+                        hada_mlp_768_1024(
+                            h_norm,
+                            &blk.hada,
+                            &archive.hada_p1,
+                            &archive.hada_p2,
+                            hada_scratch,
+                            mlp_out,
+                        );
+                        for (xv, &mv) in x_t.iter_mut().zip(mlp_out.iter()) {
+                            *xv += mv;
+                        }
 
-            zc_rms_norm(x_t, &blk.pre_hada, &mut ws.prefill.h_norm);
-            hada_mlp_768_1024(
-                &ws.prefill.h_norm,
-                &blk.hada,
-                &archive.hada_p1,
-                &archive.hada_p2,
-                &mut ws.hada_scratch,
-                &mut ws.mlp_out,
-            );
-            for (xv, &mv) in x_t.iter_mut().zip(ws.mlp_out.iter()) {
-                *xv += mv;
-            }
-
-            let u_t = &ws.prefill.u[ti * d_model..(ti + 1) * d_model];
-            let stream_t = &mut ws.prefill.streams[ti * stream_dim..(ti + 1) * stream_dim];
-            mhc_finish(stream_t, x_t, u_t, &ws.prefill.mhc_steps[ti], d_model);
-            if let Some(cells) = cells_out.as_deref_mut() {
-                let cell_base = (ti * num_rows + l + 1) * d_model;
-                lane_mean(
-                    stream_t,
-                    lanes,
-                    d_model,
-                    &mut cells[cell_base..cell_base + d_model],
+                        mhc_finish(stream_t, x_t, u_t, mhc_step, d_model);
+                    },
                 );
+        } else {
+            for ti in 0..t_len {
+                let proj_t = &mut ws.prefill.proj_out[ti * d_model..(ti + 1) * d_model];
+                zc_rms_norm_inplace(proj_t, &blk.post_norm);
+
+                let x_t = &mut ws.prefill.x[ti * d_model..(ti + 1) * d_model];
+                axpy_f32(x_t, proj_t, self_gate);
+
+                zc_rms_norm(x_t, &blk.pre_hada, &mut ws.prefill.h_norm);
+                hada_mlp_768_1024(
+                    &ws.prefill.h_norm,
+                    &blk.hada,
+                    &archive.hada_p1,
+                    &archive.hada_p2,
+                    &mut ws.hada_scratch,
+                    &mut ws.mlp_out,
+                );
+                for (xv, &mv) in x_t.iter_mut().zip(ws.mlp_out.iter()) {
+                    *xv += mv;
+                }
+
+                let u_t = &ws.prefill.u[ti * d_model..(ti + 1) * d_model];
+                let stream_t = &mut ws.prefill.streams[ti * stream_dim..(ti + 1) * stream_dim];
+                mhc_finish(stream_t, x_t, u_t, &ws.prefill.mhc_steps[ti], d_model);
+            }
+        }
+        if let Some(acc) = probe_acc.as_deref_mut() {
+            for ti in 0..t_len {
+                let stream_t = &ws.prefill.streams[ti * stream_dim..(ti + 1) * stream_dim];
+                lane_mean(stream_t, lanes, d_model, &mut ws.h_norm);
+                acc.update_row(l + 1, &ws.h_norm);
             }
         }
     }

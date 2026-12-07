@@ -19,10 +19,12 @@ use cact_core::cact::PieceType;
 use serde_json::Value;
 
 use crate::decoder::{
-    DecoderWorkspace, GenerateOptions, GenerateOutput, argmax, decode_step, prefill,
+    DecoderWorkspace, GenerateOptions, GenerateOutput, argmax, decode_step_with_probe,
+    prefill_inner_with_probe,
 };
 use crate::kv_cache::KvCache;
 use crate::model::NeedleModel;
+use crate::probe::ProbeAccumulator;
 use crate::prompt::PromptError;
 use crate::tokenizer::{NeedleTokenizer, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID};
 use crate::{NeedleError, Result};
@@ -2034,11 +2036,34 @@ pub fn generate_constrained(
     cache: &mut KvCache,
     ws: &mut DecoderWorkspace,
 ) -> Result<GenerateOutput> {
+    generate_constrained_with_probe(model, prompt_tokens, opts, grammar, cache, None, ws)
+}
+
+/// Runs batched prompt prefill followed by grammar-constrained greedy decoding, optionally
+/// updating a streaming [`ProbeAccumulator`] inline across suffix prefill and every decoded token.
+#[allow(clippy::too_many_lines)]
+pub fn generate_constrained_with_probe(
+    model: &NeedleModel,
+    prompt_tokens: &[u32],
+    opts: &GenerateOptions,
+    grammar: Option<&TokenGrammarMask>,
+    cache: &mut KvCache,
+    mut probe_acc: Option<&mut ProbeAccumulator>,
+    ws: &mut DecoderWorkspace,
+) -> Result<GenerateOutput> {
     let active_layers = model.active_layers(opts.depth)?;
 
     if opts.max_new_tokens == 0 {
         if !prompt_tokens.is_empty() {
-            prefill(model, &active_layers, cache, prompt_tokens, ws)?;
+            prefill_inner_with_probe(
+                model,
+                &active_layers,
+                cache,
+                prompt_tokens,
+                false,
+                probe_acc,
+                ws,
+            )?;
         }
         return Ok(GenerateOutput {
             tokens: Vec::new(),
@@ -2082,7 +2107,15 @@ pub fn generate_constrained(
 
     let mut next_token = if let Some(first) = opts.forced_first_token {
         if !prompt_tokens.is_empty() {
-            prefill(model, &active_layers, cache, prompt_tokens, ws)?;
+            prefill_inner_with_probe(
+                model,
+                &active_layers,
+                cache,
+                prompt_tokens,
+                false,
+                probe_acc.as_deref_mut(),
+                ws,
+            )?;
         } else if cache.seq_len() == 0 {
             return Err(NeedleError::EmptyPrompt);
         }
@@ -2100,11 +2133,28 @@ pub fn generate_constrained(
                 stop_token: None,
             });
         }
-        let logits = decode_step(model, &active_layers, cache, first, true, ws)?
-            .ok_or(NeedleError::EmptyPrompt)?;
+        let logits = decode_step_with_probe(
+            model,
+            &active_layers,
+            cache,
+            first,
+            true,
+            probe_acc.as_deref_mut(),
+            ws,
+        )?
+        .ok_or(NeedleError::EmptyPrompt)?;
         select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits)
     } else {
-        let logits = prefill(model, &active_layers, cache, prompt_tokens, ws)?;
+        let logits = prefill_inner_with_probe(
+            model,
+            &active_layers,
+            cache,
+            prompt_tokens,
+            true,
+            probe_acc.as_deref_mut(),
+            ws,
+        )?
+        .ok_or(NeedleError::EmptyPrompt)?;
         select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits)
     };
 
@@ -2123,8 +2173,16 @@ pub fn generate_constrained(
                 stop_token: None,
             });
         }
-        let logits = decode_step(model, &active_layers, cache, next_token, true, ws)?
-            .ok_or(NeedleError::EmptyPrompt)?;
+        let logits = decode_step_with_probe(
+            model,
+            &active_layers,
+            cache,
+            next_token,
+            true,
+            probe_acc.as_deref_mut(),
+            ws,
+        )?
+        .ok_or(NeedleError::EmptyPrompt)?;
         next_token = select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits);
     }
 }
