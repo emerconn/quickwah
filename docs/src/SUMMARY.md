@@ -10,4 +10,5 @@
 
 - [Whistle Specification](whistle-spec.md)
 - [Needle 3 Specification](needle-spec.md)
+- [TTS Specification](tts-spec.md)
 - [Changelog](changelog.md)

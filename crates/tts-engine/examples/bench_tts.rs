@@ -1,0 +1,197 @@
+//! Release benchmark harness for `KittenTTS` 2 (`nano` & `pico`) pure-Rust TTS synthesis.
+//!
+//! Usage:
+//! ```text
+//! cargo run --release --example bench_tts -- \
+//!   --model-dir /tmp/kitten_ref/pico [--voice eleanor] [--runs 5] [--warmup 1] [--speed 1.0]
+//! ```
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process;
+use std::time::Instant;
+
+use tts_engine::TtsEngine;
+
+const DEFAULT_RUNS: usize = 5;
+const DEFAULT_WARMUP: usize = 1;
+const DEFAULT_SPEED: f32 = 1.0;
+
+const BENCH_PHRASES: &[(&str, &str)] = &[
+    ("short_confirm", "Done."),
+    ("light_on", "Turned on the kitchen lights."),
+    (
+        "thermostat",
+        "The living room thermostat is set to seventy two degrees.",
+    ),
+    (
+        "timer_multi",
+        "Timer set for fifteen minutes. I will let you know when it finishes.",
+    ),
+];
+
+struct Config {
+    model_dir: PathBuf,
+    voice: Option<String>,
+    runs: usize,
+    warmup: usize,
+    speed: f32,
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut voice: Option<String> = None;
+    let mut runs = DEFAULT_RUNS;
+    let mut warmup = DEFAULT_WARMUP;
+    let mut speed = DEFAULT_SPEED;
+
+    // Benchmark CLI flags only; argv[0] is skipped and never used for security decisions.
+    // nosemgrep
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model-dir" => {
+                let val = args.next().ok_or("--model-dir requires a path")?;
+                model_dir = Some(PathBuf::from(val));
+            }
+            "--voice" => {
+                voice = Some(args.next().ok_or("--voice requires a name")?);
+            }
+            "--runs" => {
+                let val = args.next().ok_or("--runs requires a positive integer")?;
+                runs = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --runs: {val}"))?;
+                if runs == 0 {
+                    return Err("--runs must be >= 1".to_owned());
+                }
+            }
+            "--warmup" => {
+                let val = args.next().ok_or("--warmup requires an integer")?;
+                warmup = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --warmup: {val}"))?;
+            }
+            "--speed" => {
+                let val = args.next().ok_or("--speed requires a float")?;
+                speed = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --speed: {val}"))?;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: bench_tts --model-dir <DIR> [--voice <NAME>] [--runs N] [--warmup N] [--speed F]"
+                );
+                process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    let model_dir = model_dir.ok_or("--model-dir is required")?;
+    Ok(Config {
+        model_dir,
+        voice,
+        runs,
+        warmup,
+        speed,
+    })
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        f64::midpoint(values[mid - 1], values[mid])
+    }
+}
+
+fn read_vm_hwm_mib() -> Option<f64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024.0);
+        }
+    }
+    None
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(2);
+        }
+    };
+
+    let t_load = Instant::now();
+    let engine = TtsEngine::load_from_dir(&cfg.model_dir).unwrap_or_else(|e| {
+        eprintln!("failed to load model from {}: {e}", cfg.model_dir.display());
+        process::exit(1);
+    });
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let voice_key = engine
+        .resolve_voice_key(cfg.voice.as_deref())
+        .unwrap_or_else(|e| {
+            eprintln!("invalid voice: {e}");
+            process::exit(1);
+        })
+        .to_owned();
+
+    println!(
+        "Model: {} | voice: {} | sr: {} Hz | load: {:.1} ms | runs: {} (warmup: {})",
+        engine.model_name(),
+        voice_key,
+        engine.sample_rate(),
+        load_ms,
+        cfg.runs,
+        cfg.warmup
+    );
+    println!(
+        "{:<14} {:>9} {:>9} {:>8}  Text",
+        "Phrase", "Median ms", "Audio s", "RTF"
+    );
+
+    let mut all_rtfs = Vec::with_capacity(BENCH_PHRASES.len());
+    let mut all_latencies = Vec::with_capacity(BENCH_PHRASES.len());
+
+    for &(name, text) in BENCH_PHRASES {
+        for _ in 0..cfg.warmup {
+            let _ = engine
+                .synthesize(text, Some(&voice_key), cfg.speed)
+                .expect("warmup synthesis");
+        }
+        let mut times_ms = Vec::with_capacity(cfg.runs);
+        let mut audio_secs = 0.0f64;
+        for _ in 0..cfg.runs {
+            let t0 = Instant::now();
+            let out = engine
+                .synthesize(text, Some(&voice_key), cfg.speed)
+                .expect("synthesis");
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            audio_secs = f64::from(out.duration_secs());
+        }
+        let med_ms = median(&mut times_ms);
+        let rtf = if audio_secs > 0.0 {
+            (med_ms / 1000.0) / audio_secs
+        } else {
+            0.0
+        };
+        all_latencies.push(med_ms);
+        all_rtfs.push(rtf);
+        println!("{name:<14} {med_ms:>9.1} {audio_secs:>9.2} {rtf:>8.3}  \"{text}\"");
+    }
+
+    let overall_med_ms = median(&mut all_latencies);
+    let overall_med_rtf = median(&mut all_rtfs);
+    let rss = read_vm_hwm_mib().map_or_else(|| "n/a".to_owned(), |m| format!("{m:.1} MiB"));
+    println!("---");
+    println!(
+        "Summary: median_latency={overall_med_ms:.1} ms | median_RTF={overall_med_rtf:.3} | peak_RSS={rss}"
+    );
+}

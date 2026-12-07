@@ -34,7 +34,7 @@ The long-term goal of `quickwah` is a **100% locally-hosted, end-to-end voice as
 | **1. Hardware / Audio** | Mic capture, wake-word detection ([`microWakeWord`](https://github.com/kahrendt/microWakeWord) / [`openWakeWord`](https://github.com/dscripka/openWakeWord)), VAD | ESPHome / Wyoming | Existing satellite hardware |
 | **2. STT** | Live-streaming speech-to-text on CPU | Wyoming TCP | **Built** (`quickwah` / [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle)) |
 | **3. Conversation Agent** | Fast-path `hassil` intent matching with [Cactus Needle](https://cactuscompute.com/needle) fallback for natural-language tool calling | HA Assist API | **Built** (`quickwah-agent` / [Cactus Needle](https://cactuscompute.com/needle)) |
-| **4. TTS** | Text-to-speech synthesis on CPU | Wyoming TCP | **Future** ([`Piper`](https://github.com/rhasspy/piper) / [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)) |
+| **4. TTS** | Text-to-speech synthesis on CPU | Wyoming TCP | **In Progress** ([`KittenTTS 2`](https://github.com/KittenML/KittenTTS) Nano / Pico; evaluated vs [`Piper`](https://github.com/OHF-Voice/piper1-gpl)) |
 | **5. Hardware / Speaker** | Plays synthesized audio response | ESPHome / Wyoming | Existing satellite hardware |
 
 ### 1. Hardware / Audio (Satellite & Wake Word)
@@ -62,12 +62,14 @@ A two-tier design keeps common commands instant while unlocking natural language
 
 See the [Needle 3 Technical Specification](needle-spec.md) for byte-level container details, wire prompt format, confidence-head math, and the full implementation plan.
 
-### 4. TTS ([`Piper`](https://github.com/rhasspy/piper) / [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)) — Future
+### 4. TTS ([`KittenTTS 2`](https://github.com/KittenML/KittenTTS) Nano & Pico) — In Progress
 
 Converts the Conversation Agent's reply text into spoken audio over Wyoming TCP:
 
-- **Primary choice — [`Piper`](https://github.com/rhasspy/piper) (VITS)**: Faster than real-time on a Raspberry Pi (~100–300 ms for a typical Home Assistant reply), 30–70 MB voice models, broad language support, and native Wyoming integration (`wyoming-piper`). Longer term, a pure-Rust VITS/Piper runner can replace the Python + ONNX Runtime stack with a tiny `FROM scratch` container.
-- **Ultra-lightweight alternative — [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)**: ~15M parameters (~25 MB) designed for fast CPU-only edge synthesis, worth evaluating for minimal-footprint English deployments.
+- **Selected engine — [`KittenTTS 2`](https://github.com/KittenML/KittenTTS) (`kitten-tts-2-nano` 17M / `kitten-tts-2-pico` 7.2M)**: Shared StyleTTS 2 / `istftnet_mini_2` 24 kHz architecture in 100% Apache-2.0 (code, weights, voices, and English G2P), with **espeak-free English G2P** (`Misaki` + `CMUdict` + 0.75M-param BART), ultra-compact weight-only INT8/INT4 footprints (**4.0–17.4 MB**), ~25–45 MiB pure-Rust RSS, and official PyTorch `safetensors` reference for layer-by-layer golden parity.
+- **Evaluated alternative — [`Piper`](https://github.com/OHF-Voice/piper1-gpl) (VITS)**: Proven Home Assistant default with broad multilingual coverage (35+ languages), but GPL-3.0 (`espeak-ng` C FFI dependency) and larger FP32 models (~63 MB) make KittenTTS 2 a cleaner fit for a pure-Rust, `FROM scratch`, `.cargo/deny.toml`-compliant engine.
+
+See `docs/TTS_SPEC.md` for the full Piper vs. KittenTTS 2 evaluation, `istftnet_mini_2` architecture, G2P strategy, and Wyoming TTS wire contract.
 
 ### 5. Hardware / Speaker
 
@@ -86,7 +88,7 @@ crates/
 ├── cact-core/             # Shared .cact mmap loader, BPE tokenizer, runtime-dispatched SIMD kernels
 ├── whistle-engine/        # Pure-Rust Whistle STT engine (sync, network-free)
 ├── needle-engine/         # Pure-Rust Needle 3 tool-calling engine (sync, network-free)
-├── tts-engine/            # (Future) Pure-Rust Piper / KittenTTS Nano runner
+├── tts-engine/            # Pure-Rust KittenTTS 2 (Nano / Pico) TTS engine (sync, network-free)
 ├── wyoming/               # Shared pure-Rust Wyoming TCP protocol & server
 ├── ha-client/             # Shared HA WebSocket client (entity/area/alias cache)
 └── quickwah/              # Feature-gated binary targets (`stt`, `agent`, future `tts`)
@@ -112,7 +114,7 @@ All targets build from one multi-stage `Dockerfile` (`--target stt|agent|tts|all
 | --- | --- | --- | --- |
 | `quickwah-stt` | `stt` | Standalone Wyoming STT server (~20 MB with `whistle.cact`) | Built (`ghcr.io/emerconn/quickwah` kept compatible) |
 | `quickwah-agent` | `agent` | Standalone HA Conversation Agent (`hassil` fast-path + Needle 3 fallback) | Built (binary; container image in [#118](https://github.com/emerconn/quickwah/issues/118)) |
-| `quickwah-tts` | `tts` | Standalone Wyoming TTS server (`Piper` / `KittenTTS Nano`) | Future |
+| `quickwah-tts` | `tts` | Standalone Wyoming TTS server (`KittenTTS 2` Nano / Pico) | In Progress |
 | `quickwah-all` | `stt,agent` (+ `tts`) | All-in-one voice suite in a single static binary & container | Planned |
 
 While Home Assistant's per-stage local hops only add ~0.5–2 ms, **`quickwah-all`** saves RAM (shared binary pages and one in-memory HA entity cache), avoids CPU thread contention (one shared `rayon` thread pool), keeps a single HA WebSocket connection, and deploys as one Docker Compose service—while standalone images let users adopt individual components alongside existing tools.
@@ -125,7 +127,7 @@ Progress is tracked in the [End-to-End Voice Assistant Roadmap (#120)](https://g
 2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Done ([#114](https://github.com/emerconn/quickwah/pull/114)). Extracted shared `.cact` loader, probe head parsing, and SIMD kernels with zero regression on Whistle benchmarks.
 3. **Needle 3 engine (`needle-engine`)** — Done ([#115](https://github.com/emerconn/quickwah/issues/115) / [#122](https://github.com/emerconn/quickwah/pull/122)). Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
 4. **HA Conversation Agent (`quickwah-agent`)** — Done ([#116](https://github.com/emerconn/quickwah/issues/116) / [#124](https://github.com/emerconn/quickwah/pull/124)). Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
-5. **TTS (`tts-engine` / `quickwah-tts`)** ([#117](https://github.com/emerconn/quickwah/issues/117)) — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
+5. **TTS (`tts-engine` / `quickwah-tts`)** ([#117](https://github.com/emerconn/quickwah/issues/117)) — In progress: selected pure-Rust `KittenTTS 2` (Nano & Pico) over Wyoming TCP (`docs/TTS_SPEC.md`).
 6. **Multi-target packaging (`quickwah-all` & standalone images)** ([#118](https://github.com/emerconn/quickwah/issues/118)) — Ship `quickwah-stt`, `quickwah-agent`, `quickwah-tts`, and `quickwah-all` `FROM scratch` images from one multi-target `Dockerfile` while keeping existing `ghcr.io/emerconn/quickwah` STT deployments backwards-compatible.
 
 ## Potential Future Optimizations

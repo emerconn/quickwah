@@ -40,7 +40,16 @@ Typical CPU-only performance on low-power hardware for a ~3.75s voice command:
 | **NAS** — Celeron J4125 (no AVX) | 3.66s / 6.00s | **0.84s / 1.27s** (4.3–4.7× faster) | **+0.4% to +3.2%** | **32.2 ms** | 94.3&nbsp;MiB |
 | **Desktop** — Ryzen 9 5950X (AVX2) | 0.70s / 1.11s | **0.16s / 0.22s** (4.4–5.0× faster) | **-0.4% to +1.7%** | **5.1 ms** | 97.9&nbsp;MiB |
 
-See full STT and Needle 3 benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
+**Text-to-Speech (`quickwah-tts` / KittenTTS 2)** — pure-Rust 24 kHz synthesis (FP32, voice `eleanor`, 4 Home Assistant utterances from `"Done."` to a 13-word timer confirmation):
+
+| Hardware | Model | Short Reply (`~1.7–2.0s`) | Overall Median | Median RTF | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **NAS** — Celeron J4125 (no AVX) | **Pico** (`7.2M`, 29.0&nbsp;MB) | **433 ms** | **635 ms** | **0.261** (3.8× RT) | 140.9&nbsp;MiB |
+| **NAS** — Celeron J4125 (no AVX) | **Nano** (`17M`, 67.9&nbsp;MB) | **1,055 ms** | **1,790 ms** | **0.570** (1.8× RT) | 219.2&nbsp;MiB |
+| **Desktop** — Ryzen 9 5950X (AVX2) | **Pico** (`7.2M`, 29.0&nbsp;MB) | **66 ms** | **90 ms** | **0.037** (27× RT) | 149.4&nbsp;MiB |
+| **Desktop** — Ryzen 9 5950X (AVX2) | **Nano** (`17M`, 67.9&nbsp;MB) | **121 ms** | **175 ms** | **0.058** (17× RT) | 224.4&nbsp;MiB |
+
+See full STT, Needle 3, and KittenTTS 2 benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html) and in [docs/TTS_SPEC.md](docs/TTS_SPEC.md).
 
 ## Quick Start
 
