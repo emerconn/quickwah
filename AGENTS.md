@@ -6,7 +6,9 @@ Pure-Rust Wyoming STT server powered by Cactus Whistle (`whistle.cact`), shippin
 - `crates/cact-core`: Shared `.cact` loader, probe head weights, and SIMD kernels (sync, network-free, no FFI).
 - `crates/whistle-engine`: Pure-Rust Whistle STT inference engine (sync, network-free, no FFI).
 - `crates/needle-engine`: Pure-Rust Needle 3 tool-calling inference engine (sync, network-free, no FFI).
+- `crates/ha-client`: Shared Home Assistant WebSocket registry client (`rustls` only) and hybrid lexical/embedding shortlisting.
 - `crates/quickwah`: Wyoming TCP STT server, live streaming, optional Home Assistant WebSocket keyword biasing.
+- `crates/quickwah-agent`: OpenAI-compatible `/v1/chat/completions` HA Conversation Agent powered by `needle-engine` and `ha-client`.
 - `docs/WHISTLE_SPEC.md`: Source of truth for `.cact` format, quantization, streaming, golden fixtures, and upstream model/blog references.
 - `docs/NEEDLE_SPEC.md`: Source of truth for Needle 3 container layout, sliding-window KV cache, 20-layer ladder, probe heads, and wire prompt contract.
 
@@ -25,4 +27,4 @@ Pure-Rust Wyoming STT server powered by Cactus Whistle (`whistle.cact`), shippin
 - **Rust LSP**: Prefer `agent-lsp` MCP tools over raw grep/scans for Rust navigation, `blast_radius`, `get_diagnostics`, and `safe_apply_edit` (call `start_lsp` with workspace `root_dir` if uninitialized).
 - **NAS benchmarks**:
   - STT (`whistle-engine` / `quickwah`): Run via `./scripts/bench-nas.sh` (reads `../homelab/devices/nas` or `~/.config/quickwah/nas.env`). Stop the production `quickwah` container on the NAS beforehand so only one STT container runs at a time, then bring it back up after. Once `./scripts/bench-nas.sh` finishes its local build/upload phase (`cargo build`/`docker build`/`docker save`), desktop benchmarks can run in parallel with the remote NAS run without skewing timings. Don't re-run baseline benchmarks already recorded in `README.md` unless requested.
-  - Needle 3 (`needle-engine`): Run via `./scripts/bench-needle-nas.sh` (same NAS config lookup). Production `quickwah` does **not** need to be stopped (it is idle and does not conflict). Currently runs the static musl `bench_needle` binary directly on the NAS; this will transition to container-to-container benchmarks once the `quickwah-agent` / `quickwah-all` containers exist (#116 / #118).
+  - Needle 3 (`needle-engine`): Run via `./scripts/bench-needle-nas.sh` (same NAS config lookup). Production `quickwah` does **not** need to be stopped (it is idle and does not conflict). Currently runs the static musl `bench_needle` binary directly on the NAS; this will transition to container-to-container benchmarks once the `quickwah-agent` / `quickwah-all` containers exist (#118).
