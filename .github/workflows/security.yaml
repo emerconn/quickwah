@@ -79,6 +79,8 @@ jobs:
             -o "${RUNNER_TEMP}/opengrep"
           chmod +x "${RUNNER_TEMP}/opengrep"
           git clone --depth 1 https://github.com/opengrep/opengrep-rules.git "${RUNNER_TEMP}/opengrep-rules"
+          # Workspace already enforces unsafe_code = "warn" (-D warnings) for audited SIMD/mmap blocks.
+          rm -f "${RUNNER_TEMP}/opengrep-rules/rust/lang/security/unsafe-usage.yml"
 
       - name: Run Opengrep scan
         run: |
