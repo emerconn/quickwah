@@ -121,8 +121,8 @@ for L in $LAYERS; do
     echo ">> starting quickwah-bench (L=\$L)" >&2
     \$D rm -f quickwah-bench >/dev/null 2>&1 || true
     \$D run -d --name quickwah-bench --network host \
-        -e QUICKWAH_LANGUAGE=en \
-        -e QUICKWAH_LAYERS="\$L" \
+        -e QUICKWAH_STT_LANGUAGE=en \
+        -e QUICKWAH_STT_LAYERS="\$L" \
         "\$IMAGE" --uri "tcp://127.0.0.1:\$PORT" >/dev/null
     python3 scripts/bench_client.py --wait-ready "\$PORT" --timeout 30
 

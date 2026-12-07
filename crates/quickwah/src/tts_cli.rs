@@ -34,36 +34,36 @@ pub fn parse_speed(raw: &str) -> std::result::Result<f32, String> {
 #[command(name = "quickwah-tts", version, about)]
 pub struct TtsArgs {
     /// Wyoming server bind URI (e.g. `tcp://0.0.0.0:10200`).
-    #[arg(long, env = "WYOMING_URI", default_value = DEFAULT_WYOMING_URI)]
+    #[arg(long, env = "QUICKWAH_TTS_URI", default_value = DEFAULT_WYOMING_URI)]
     pub uri: String,
 
     /// Directory containing `KittenTTS` 2 model artifacts (`config.json`, `vocab.json`, `voices_en.npz`, `.safetensors`).
-    #[arg(long, env = "TTS_MODEL_DIR", default_value = DEFAULT_MODEL_DIR)]
+    #[arg(long, env = "QUICKWAH_TTS_MODEL_DIR", default_value = DEFAULT_MODEL_DIR)]
     pub model_dir: PathBuf,
 
     /// Optional default voice name or key when a request omits a voice.
-    #[arg(long, env = "TTS_VOICE")]
+    #[arg(long, env = "QUICKWAH_TTS_VOICE")]
     pub voice: Option<String>,
 
     /// Default speech speed multiplier (`> 0.0`, default `1.0`).
     #[arg(
         long,
-        env = "TTS_SPEED",
+        env = "QUICKWAH_TTS_SPEED",
         default_value_t = DEFAULT_SPEED,
         value_parser = parse_speed
     )]
     pub speed: f32,
 
     /// Number of mono PCM samples per streamed `audio-chunk` event (default `2400` = 100 ms @ 24 kHz).
-    #[arg(long, env = "TTS_CHUNK_SAMPLES", default_value_t = NonZeroUsize::new(DEFAULT_CHUNK_SAMPLES).expect("non-zero default chunk samples"))]
+    #[arg(long, env = "QUICKWAH_TTS_CHUNK_SAMPLES", default_value_t = NonZeroUsize::new(DEFAULT_CHUNK_SAMPLES).expect("non-zero default chunk samples"))]
     pub chunk_samples: NonZeroUsize,
 
     /// Maximum concurrent synthesis requests (default `2`).
-    #[arg(long, env = "TTS_MAX_CONCURRENT", default_value_t = NonZeroUsize::new(DEFAULT_MAX_CONCURRENT).expect("non-zero default max concurrent"))]
+    #[arg(long, env = "QUICKWAH_TTS_MAX_CONCURRENT", default_value_t = NonZeroUsize::new(DEFAULT_MAX_CONCURRENT).expect("non-zero default max concurrent"))]
     pub max_concurrent: NonZeroUsize,
 
     /// Optional Rayon worker thread count for inference (defaults to available CPUs, capped at 8).
-    #[arg(long, env = "TTS_THREADS")]
+    #[arg(long, env = "QUICKWAH_THREADS")]
     pub threads: Option<NonZeroUsize>,
 }
 
@@ -196,13 +196,13 @@ mod tests {
         // Verify env var names.
         let cmd = <TtsArgs as clap::CommandFactory>::command();
         let expected_envs = [
-            ("uri", "WYOMING_URI"),
-            ("model_dir", "TTS_MODEL_DIR"),
-            ("voice", "TTS_VOICE"),
-            ("speed", "TTS_SPEED"),
-            ("chunk_samples", "TTS_CHUNK_SAMPLES"),
-            ("max_concurrent", "TTS_MAX_CONCURRENT"),
-            ("threads", "TTS_THREADS"),
+            ("uri", "QUICKWAH_TTS_URI"),
+            ("model_dir", "QUICKWAH_TTS_MODEL_DIR"),
+            ("voice", "QUICKWAH_TTS_VOICE"),
+            ("speed", "QUICKWAH_TTS_SPEED"),
+            ("chunk_samples", "QUICKWAH_TTS_CHUNK_SAMPLES"),
+            ("max_concurrent", "QUICKWAH_TTS_MAX_CONCURRENT"),
+            ("threads", "QUICKWAH_THREADS"),
         ];
         for (id, env_name) in expected_envs {
             let arg = cmd

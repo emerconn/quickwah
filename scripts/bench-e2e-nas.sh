@@ -313,9 +313,9 @@ if [[ "\$SKIP_STANDALONE" != "1" ]]; then
     # 1a. quickwah-stt (L=8)
     \$D rm -f qw-bench-stt >/dev/null 2>&1 || true
     \$D run -d --name qw-bench-stt --network host \
-        -e QUICKWAH_LANGUAGE=en \
-        -e QUICKWAH_LAYERS=8 \
-        -e WYOMING_URI="tcp://127.0.0.1:\$STT_PORT" \
+        -e QUICKWAH_STT_LANGUAGE=en \
+        -e QUICKWAH_STT_LAYERS=8 \
+        -e QUICKWAH_STT_URI="tcp://127.0.0.1:\$STT_PORT" \
         "\$IMG_STT" >/dev/null
     ready_ms="\$(python3 scripts/bench_e2e_client.py wait-wyoming "\$STT_PORT" --timeout 30 | python3 -c 'import json,sys; print(json.load(sys.stdin)["ready_ms"])')"
     idle_mem="\$(container_mem_mib qw-bench-stt | cut -d/ -f1)"
@@ -354,8 +354,8 @@ if [[ "\$SKIP_STANDALONE" != "1" ]]; then
     # 1c. quickwah-tts (KittenTTS 2 Pico)
     \$D rm -f qw-bench-tts >/dev/null 2>&1 || true
     \$D run -d --name qw-bench-tts --network host \
-        -e WYOMING_URI="tcp://127.0.0.1:\$TTS_PORT" \
-        -e TTS_VOICE="\$TTS_VOICE" \
+        -e QUICKWAH_TTS_URI="tcp://127.0.0.1:\$TTS_PORT" \
+        -e QUICKWAH_TTS_VOICE="\$TTS_VOICE" \
         "\$IMG_TTS" >/dev/null
     ready_ms="\$(python3 scripts/bench_e2e_client.py wait-wyoming "\$TTS_PORT" --timeout 60 | python3 -c 'import json,sys; print(json.load(sys.stdin)["ready_ms"])')"
     idle_mem="\$(container_mem_mib qw-bench-tts | cut -d/ -f1)"
@@ -384,12 +384,12 @@ for L in \$DEPTHS; do
     \$D rm -f qw-bench-all >/dev/null 2>&1 || true
     \$D run -d --name qw-bench-all --network host \
         -e QUICKWAH_STT_URI="tcp://127.0.0.1:\$STT_PORT" \
-        -e QUICKWAH_LANGUAGE=en \
-        -e QUICKWAH_LAYERS=8 \
+        -e QUICKWAH_STT_LANGUAGE=en \
+        -e QUICKWAH_STT_LAYERS=8 \
         -e QUICKWAH_AGENT_BIND="127.0.0.1:\$AGENT_PORT" \
         -e QUICKWAH_AGENT_DEPTH="\$L" \
         -e QUICKWAH_TTS_URI="tcp://127.0.0.1:\$TTS_PORT" \
-        -e TTS_VOICE="\$TTS_VOICE" \
+        -e QUICKWAH_TTS_VOICE="\$TTS_VOICE" \
         "\$IMG_ALL" >/dev/null
 
     python3 scripts/bench_e2e_client.py wait-wyoming "\$STT_PORT" --timeout 60 >/dev/null

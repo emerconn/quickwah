@@ -34,7 +34,7 @@ pub struct AgentArgs {
         env = "QUICKWAH_AGENT_MODEL_PATH",
         default_value = "/models/needle3.cact"
     )]
-    pub model: PathBuf,
+    pub model_path: PathBuf,
 
     /// Active Needle 3 ladder depth (`2..=20`).
     #[arg(
@@ -87,15 +87,15 @@ pub struct AgentArgs {
     pub prefix_cache_capacity: usize,
 
     /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
-    #[arg(long, env = "HA_URL")]
+    #[arg(long, env = "QUICKWAH_HA_URL")]
     pub ha_url: Option<String>,
 
     /// Optional Home Assistant long-lived access token (never logged).
-    #[arg(long, env = "HA_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "QUICKWAH_HA_TOKEN", hide_env_values = true)]
     pub ha_token: Option<String>,
 
     /// Interval in seconds between Home Assistant registry refreshes.
-    #[arg(long, env = "QUICKWAH_REFRESH_SECS", default_value_t = 3600)]
+    #[arg(long, env = "QUICKWAH_HA_REFRESH_SECS", default_value_t = 3600)]
     pub ha_refresh_secs: u64,
 
     /// Optional bearer API key required on incoming `/v1/*` requests (never logged).
@@ -121,7 +121,7 @@ pub async fn run() -> Result<()> {
 
     info!(
         bind = %args.bind,
-        model = %args.model.display(),
+        model_path = %args.model_path.display(),
         depth = config.depth,
         threads = num_threads,
         max_concurrent = args.max_concurrent,
@@ -137,8 +137,8 @@ pub async fn run() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let model = Arc::new(
-        NeedleModel::from_file(&args.model)
-            .with_context(|| format!("failed to load model from {}", args.model.display()))?,
+        NeedleModel::from_file(&args.model_path)
+            .with_context(|| format!("failed to load model from {}", args.model_path.display()))?,
     );
     let backend = Arc::new(NeedleBackend::new(model, config.prefix_cache_capacity));
 
@@ -208,11 +208,42 @@ mod tests {
     fn cli_defaults_and_bounds() {
         let defaults = AgentArgs::try_parse_from(["quickwah-agent"]).unwrap();
         assert_eq!(defaults.bind, "0.0.0.0:8080");
-        assert_eq!(defaults.model, PathBuf::from("/models/needle3.cact"));
+        assert_eq!(defaults.model_path, PathBuf::from("/models/needle3.cact"));
         assert_eq!(defaults.depth, 20);
         assert_eq!(defaults.max_tools, DEFAULT_MAX_TOOLS as u8);
         assert_eq!(defaults.ha_refresh_secs, 3600);
         assert!(AgentArgs::try_parse_from(["quickwah-agent", "--depth", "1"]).is_err());
         assert!(AgentArgs::try_parse_from(["quickwah-agent", "--max-tools", "25"]).is_err());
+
+        let cmd = <AgentArgs as clap::CommandFactory>::command();
+        let expected_envs = [
+            ("bind", "QUICKWAH_AGENT_BIND"),
+            ("model_path", "QUICKWAH_AGENT_MODEL_PATH"),
+            ("depth", "QUICKWAH_AGENT_DEPTH"),
+            ("threads", "QUICKWAH_THREADS"),
+            ("max_concurrent", "QUICKWAH_AGENT_MAX_CONCURRENT"),
+            ("act_threshold", "QUICKWAH_AGENT_ACT_THRESHOLD"),
+            ("confirm_threshold", "QUICKWAH_AGENT_CONFIRM_THRESHOLD"),
+            ("max_tools", "QUICKWAH_AGENT_MAX_TOOLS"),
+            (
+                "prefix_cache_capacity",
+                "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
+            ),
+            ("ha_url", "QUICKWAH_HA_URL"),
+            ("ha_token", "QUICKWAH_HA_TOKEN"),
+            ("ha_refresh_secs", "QUICKWAH_HA_REFRESH_SECS"),
+            ("api_key", "QUICKWAH_AGENT_API_KEY"),
+        ];
+        for (id, env_name) in expected_envs {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("missing CLI arg '{id}'"));
+            assert_eq!(
+                arg.get_env().and_then(|s| s.to_str()),
+                Some(env_name),
+                "unexpected env var for '{id}'"
+            );
+        }
     }
 }
