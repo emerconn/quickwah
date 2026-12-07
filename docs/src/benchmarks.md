@@ -280,7 +280,7 @@ End-to-end `forward_with_probe` (backbone without `lm_head` + `probe_pool` + L2-
 cargo run --release --example bench_needle
 
 # Remote NAS (builds static musl binary, runs on NAS, cleans up temp dir)
-./scripts/bench-needle-nas.sh
+./scripts/bench-agent-nas.sh
 ```
 
 ---
