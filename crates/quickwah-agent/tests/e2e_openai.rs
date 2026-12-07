@@ -768,6 +768,106 @@ async fn ha_token_and_bearer_key_are_never_logged() {
 }
 
 #[tokio::test]
+async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache_and_log_at_info() {
+    let buf = SharedLogBuffer::default();
+    let writer_buf = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer_buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let backend = Arc::new(MockBackend::new(
+        r#"<think>Turn on vacuum.</think>
+<tool_call>[{"name":"hass_turn_on","arguments":{"name":"Living Room Vacuum"}}]</tool_call>"#,
+        Some(0.95),
+    ));
+    let entities = vec![
+        quickwah_agent::EntitySummary {
+            entity_id: "vacuum.roborock".to_owned(),
+            name: "Living Room Vacuum".to_owned(),
+            domain: "vacuum".to_owned(),
+            area: Some("Living Room".to_owned()),
+            aliases: vec!["vacuum".to_owned()],
+        },
+        quickwah_agent::EntitySummary {
+            entity_id: "light.kitchen".to_owned(),
+            name: "Kitchen Light".to_owned(),
+            domain: "light".to_owned(),
+            area: Some("Kitchen".to_owned()),
+            aliases: vec![],
+        },
+    ];
+    let agent = Arc::new(
+        ConversationAgent::new(
+            Arc::clone(&backend) as Arc<dyn AgentBackend>,
+            AgentConfig::default(),
+        )
+        .with_entities(entities),
+    );
+    let (addr, shutdown) = start_test_server(Arc::clone(&agent)).await;
+
+    let make_ha_system = |time: &str| {
+        format!(
+            "You are a voice assistant for Home Assistant.\n\
+             Answer in plain text.\n\
+             Current time is {time}. Today's date is 2026-12-07.\n\
+             Static Context: An overview of the areas and the devices in this smart home:\n\
+             - names: Kitchen Light\n  domain: light\n  areas: Kitchen\n\
+             - names: Living Room Vacuum\n  domain: vacuum\n  areas: Living Room"
+        )
+    };
+
+    let turn1 = json!({
+        "model": "needle3",
+        "messages": [
+            {"role": "system", "content": make_ha_system("17:13:20")},
+            {"role": "user", "content": "turn on the kitchen light"}
+        ],
+        "tools": ha_assist_tools()
+    });
+    let turn2 = json!({
+        "model": "needle3",
+        "messages": [
+            {"role": "system", "content": make_ha_system("17:14:05")},
+            {"role": "user", "content": "turn my vacuum on"}
+        ],
+        "tools": ha_assist_tools()
+    });
+
+    let (s1, _, _) = post_chat(addr, &turn1, None).await;
+    let (s2, _, _) = post_chat(addr, &turn2, None).await;
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 200);
+
+    // Different timestamps + full HA Static Context must still hit the prefix KV cache.
+    assert_eq!(backend.prefix_cache_stats().misses, 1);
+    assert_eq!(backend.prefix_cache_stats().hits, 1);
+
+    let last = backend.last_request();
+    assert!(!last.prefix_text.contains("Current time is"));
+    assert!(!last.prefix_text.contains("Static Context:"));
+    assert!(last.turn_suffix.contains("Current time is 17:14:05"));
+    assert!(last.turn_suffix.contains("<context>"));
+    assert!(last.turn_suffix.contains("Living Room Vacuum"));
+
+    // Invoke directly on the current thread so the thread-local INFO subscriber captures the log.
+    let direct_req: quickwah_agent::ChatCompletionRequest =
+        serde_json::from_value(turn2.clone()).unwrap();
+    let direct_resp = agent.handle_chat_completion(&direct_req).unwrap();
+    assert_eq!(direct_resp.choices[0].finish_reason, "tool_calls");
+
+    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("completed agent tool-calling turn"));
+    assert!(logs.contains("prefix_cache_hit=true"));
+    assert!(logs.contains("prompt_tokens="));
+    assert!(logs.contains("elapsed_ms="));
+
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
 async fn real_needle_model_end_to_end_when_weights_present() {
     let model_path = std::env::var("QUICKWAH_AGENT_TEST_MODEL")
         .map_or_else(|_| PathBuf::from("models/needle3.cact"), PathBuf::from);
