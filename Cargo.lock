@@ -135,7 +135,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cact-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "memmap2",
  "rayon",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "ha-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "needle-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cact-core",
  "rayon",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "quickwah"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "quickwah-agent"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "ha-client",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "quickwah-tts"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -1162,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "tts-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "loqui-g2p",
  "miniz_oxide",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "whistle-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cact-core",
  "criterion",
@@ -1409,7 +1409,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wyoming"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "serde",
