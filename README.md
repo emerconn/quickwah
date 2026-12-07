@@ -6,7 +6,6 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 `quickwah` runs **entirely on the CPU**—no GPU required. Compared to `faster-whisper` (OpenAI's Whisper), it runs much faster using far fewer resources, making it easy to host on low-end hardware:
 
-- **CPU-only** (no GPU, CUDA, or hardware accelerator passthrough needed)
 - **7–70× faster** transcription (`0.08–0.11s` for a typical 3.75s voice command)
 - **~6–15× less memory** (`32–53 MiB` RAM)
 - **~40× smaller container image** (`19.9 MB` `FROM scratch` with `whistle.cact` baked in)
@@ -14,7 +13,8 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 ## Key Features
 
-- **Tiny & self-contained**: ~20 MB Docker image with the model built in—no GPU required.
+- **Tiny & self-contained**: ~20 MB Docker image with the model built in.
+- **CPU-only**: No GPU, CUDA, or hardware accelerator passthrough needed.
 - **Runs on any CPU**: Fast on low-power NAS boxes, Raspberry Pis, and mini-PCs alike.
 - **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
 - **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
