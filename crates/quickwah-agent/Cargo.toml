@@ -14,7 +14,9 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+arc-swap = "1"
 clap = { version = "4", features = ["derive", "env"] }
+ha-client = { path = "../ha-client" }
 httparse = "1"
 needle-engine = { path = "../needle-engine" }
 rayon = "1"

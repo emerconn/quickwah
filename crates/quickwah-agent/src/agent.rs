@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arc_swap::ArcSwap;
+use ha_client::HaRegistry;
+
 use needle_engine::prompt::format_tool_result_turn_raw;
 use needle_engine::{format_first_user_turn, format_prefix, normalize_openai_tools};
 use serde_json::Value;
@@ -37,6 +40,7 @@ pub struct ConversationAgent {
     shortlister: Arc<dyn ToolShortlister>,
     config: AgentConfig,
     entities: Vec<EntitySummary>,
+    ha_registry: Option<Arc<ArcSwap<HaRegistry>>>,
     request_counter: AtomicU64,
 }
 
@@ -49,6 +53,7 @@ impl ConversationAgent {
             shortlister: Arc::new(HybridShortlister),
             config,
             entities: Vec::new(),
+            ha_registry: None,
             request_counter: AtomicU64::new(1),
         }
     }
@@ -64,6 +69,13 @@ impl ConversationAgent {
     #[must_use]
     pub fn with_entities(mut self, entities: Vec<EntitySummary>) -> Self {
         self.entities = entities;
+        self
+    }
+
+    /// Attaches a live hot-swapped [`ha_client::HaRegistry`] synced from Home Assistant WebSocket.
+    #[must_use]
+    pub fn with_ha_registry(mut self, registry: Arc<ArcSwap<HaRegistry>>) -> Self {
+        self.ha_registry = Some(registry);
         self
     }
 
@@ -166,7 +178,12 @@ impl ConversationAgent {
         let utterance = extract_latest_user_utterance(&req.messages).ok_or_else(|| {
             AgentError::InvalidRequest("no user message found in messages".to_owned())
         })?;
-        let system = build_system_context(&req.messages, &self.entities, &utterance, &self.config);
+        let live_entities = self
+            .ha_registry
+            .as_ref()
+            .map(|reg| EntitySummary::from_ha_registry(&reg.load()));
+        let active_entities = live_entities.as_deref().unwrap_or(&self.entities);
+        let system = build_system_context(&req.messages, active_entities, &utterance, &self.config);
 
         // 4. Shortlist tools when count exceeds cap (<= 20–24) using lexical + optional probe embeddings.
         let shortlisted_tools = self.shortlist_request_tools(raw_tools, &utterance)?;

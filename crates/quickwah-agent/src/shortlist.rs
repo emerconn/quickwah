@@ -62,6 +62,45 @@ pub struct EntitySummary {
     pub aliases: Vec<String>,
 }
 
+impl EntitySummary {
+    /// Converts a synced [`ha_client::HaRegistry`] snapshot into [`EntitySummary`] entries
+    /// with resolved area names for entity shortlisting.
+    #[must_use]
+    pub fn from_ha_registry(registry: &ha_client::HaRegistry) -> Vec<Self> {
+        let area_names: std::collections::HashMap<&str, &str> = registry
+            .areas
+            .iter()
+            .map(|a| (a.area_id.as_str(), a.name.as_str()))
+            .collect();
+
+        registry
+            .entities
+            .iter()
+            .map(|e| {
+                let name = e
+                    .name
+                    .as_deref()
+                    .or(e.friendly_name.as_deref())
+                    .or(e.original_name.as_deref())
+                    .unwrap_or(e.entity_id.as_str())
+                    .to_owned();
+                let area = e
+                    .area_id
+                    .as_deref()
+                    .and_then(|id| area_names.get(id).copied())
+                    .map(str::to_owned);
+                Self {
+                    entity_id: e.entity_id.clone(),
+                    domain: e.domain.clone(),
+                    name,
+                    area,
+                    aliases: e.aliases.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
 /// Trait for selecting a compact subset of `OpenAI` tool definitions for a user utterance.
 pub trait ToolShortlister: Send + Sync + 'static {
     /// Returns the indices of `tools` to retain (ordered by original position or relevance,

@@ -7,10 +7,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use needle_engine::decoder::generate_greedy;
 use needle_engine::tokenizer::THINK_OPEN_ID;
 use needle_engine::{
-    DecoderWorkspace, GenerateOptions, KvCache, NeedleModel, ParsedResponse, parse_response,
+    DecoderWorkspace, GenerateOptions, NeedleModel, ParsedResponse, PrefixKvCache,
+    TokenGrammarMask, ToolCallGrammar, cactus_embed, generate_constrained, parse_response,
+    score_confidence,
 };
 use serde_json::Value;
 
@@ -118,8 +119,8 @@ pub trait AgentBackend: Send + Sync + 'static {
 }
 
 struct CachedPrefix {
-    prefix_token_count: usize,
-    kv: KvCache,
+    prefix: PrefixKvCache,
+    grammar_mask: Option<Arc<TokenGrammarMask>>,
 }
 
 struct NeedleRuntimeState {
@@ -169,28 +170,31 @@ impl AgentBackend for NeedleBackend {
             .lock()
             .map_err(|_| AgentError::Internal("needle backend mutex poisoned".to_owned()))?;
 
-        // 1. Prefix KV cache lookup or cold prefix prefill.
-        // Integration hook (#116 @integrator): swap `CachedPrefix` for `needle_engine::PrefixKvCache::build`
-        // and `PrefixKvCache::clone_kv` / `prefill_from_prefix`.
-        let (mut kv, prefix_len, prefix_cache_hit) =
+        // 1. Prefix KV cache lookup or cold prefix prefill (with cached compiled grammar mask).
+        let (mut kv, prefix_len, grammar_mask, prefix_cache_hit) =
             if let Some(entry) = guard.prefix_caches.get(&req.prefix_key) {
-                let kv = entry.kv.clone();
-                let len = entry.prefix_token_count;
+                let kv = entry.prefix.clone_kv();
+                let len = entry.prefix.prefix_len();
+                let mask = entry.grammar_mask.clone();
                 guard.stats.hits += 1;
-                (kv, len, true)
+                (kv, len, mask, true)
             } else {
                 let prefix_tokens = tokenizer.encode_prompt(&req.prefix_text);
-                let prefix_len = prefix_tokens.len();
-                let mut prefix_kv = KvCache::new(&self.model, self.model.header().max_seq_len);
-                let active_layers = self.model.active_layers(req.depth)?;
-                needle_engine::decoder::prefill(
+                let prefix_cache = PrefixKvCache::build(
                     &self.model,
-                    &active_layers,
-                    &mut prefix_kv,
                     &prefix_tokens,
+                    req.depth,
+                    self.model.header().max_seq_len,
                     &mut guard.ws,
                 )?;
-                let kv_for_turn = prefix_kv.clone();
+                let prefix_len = prefix_cache.prefix_len();
+                let kv_for_turn = prefix_cache.clone_kv();
+                let compiled_mask = if req.normalized_tools.is_empty() {
+                    None
+                } else {
+                    let grammar = ToolCallGrammar::from_tools(&req.normalized_tools)?;
+                    Some(Arc::new(TokenGrammarMask::new(tokenizer, grammar)))
+                };
 
                 // Evict oldest prefix if cache is at capacity.
                 while guard.prefix_caches.len() >= self.max_cached_prefixes {
@@ -204,47 +208,85 @@ impl AgentBackend for NeedleBackend {
                 guard.prefix_caches.insert(
                     req.prefix_key.clone(),
                     CachedPrefix {
-                        prefix_token_count: prefix_len,
-                        kv: prefix_kv,
+                        prefix: prefix_cache,
+                        grammar_mask: compiled_mask.clone(),
                     },
                 );
                 guard.stats.misses += 1;
-                (kv_for_turn, prefix_len, false)
+                (kv_for_turn, prefix_len, compiled_mask, false)
             };
 
-        // 2. Generation options: force `<think>` (token 6) first.
+        // 2. Generation options: force `<think>` (token 6) first and mask `<tool_call>` JSON.
         let opts = GenerateOptions {
             depth: req.depth,
             max_new_tokens: req.max_new_tokens,
             forced_first_token: Some(THINK_OPEN_ID),
             ..GenerateOptions::default()
         };
+        let active_mask = if req.use_grammar {
+            grammar_mask.as_deref()
+        } else {
+            None
+        };
 
-        // Integration hook (#116 @integrator):
-        // - When `req.use_grammar && !req.normalized_tools.is_empty()`, compile
-        //   `ToolCallGrammar::from_tools(&req.normalized_tools)` + `TokenGrammarMask::new(tokenizer, grammar)`
-        //   and call `needle_engine::generate_constrained(&self.model, &suffix_tokens, &opts, Some(&mask), &mut kv, &mut guard.ws)`.
-        // - Compute confidence via `needle_engine::score_confidence` / `forward_with_probe`.
-        let generated =
-            generate_greedy(&self.model, &suffix_tokens, &opts, &mut kv, &mut guard.ws)?;
+        let generated = generate_constrained(
+            &self.model,
+            &suffix_tokens,
+            &opts,
+            active_mask,
+            &mut kv,
+            &mut guard.ws,
+        )?;
         let raw_output = tokenizer.decode(&generated.tokens);
         let parsed = parse_response(&raw_output)?;
+
+        // 3. Score confidence via `confidence_head` (`code = 2`) when present in the `.cact` archive.
+        let confidence = if self
+            .model
+            .probe_heads()
+            .and_then(|heads| heads.confidence.as_ref())
+            .is_some()
+        {
+            let full_tokens = kv.tokens();
+            if full_tokens.is_empty() {
+                None
+            } else {
+                Some(score_confidence(
+                    &self.model,
+                    full_tokens,
+                    req.depth,
+                    &mut guard.ws,
+                )?)
+            }
+        } else {
+            None
+        };
 
         Ok(InferenceResult {
             raw_output,
             parsed,
-            confidence: None,
+            confidence,
             prefix_cache_hit,
             prompt_tokens: prefix_len + suffix_tokens.len(),
             completion_tokens: generated.tokens.len(),
         })
     }
 
-    fn embed(&self, _text: &str, _depth: usize) -> Result<Option<Vec<f32>>, AgentError> {
-        // Integration hook (#116 @integrator):
-        // Call `needle_engine::cactus_embed(&self.model, &tokens, depth, &mut guard.ws)`
-        // when `confidence_head` is present in `self.model`.
-        Ok(None)
+    fn embed(&self, text: &str, depth: usize) -> Result<Option<Vec<f32>>, AgentError> {
+        let has_probe = self
+            .model
+            .probe_heads()
+            .is_some_and(|heads| heads.confidence.is_some() || heads.embedding.is_some());
+        if !has_probe || text.trim().is_empty() {
+            return Ok(None);
+        }
+        let tokens = self.model.tokenizer().encode_with_bos(text);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::Internal("needle backend mutex poisoned".to_owned()))?;
+        let emb = cactus_embed(&self.model, &tokens, depth, &mut guard.ws)?;
+        Ok(Some(emb))
     }
 
     fn prefix_cache_stats(&self) -> PrefixCacheStats {

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use clap::Parser;
+use ha_client::{HaClientConfig, HaRegistry, run_registry_sync_loop};
 use needle_engine::{MAX_LAYERS, MIN_LAYERS, NeedleModel};
 use quickwah_agent::{
     AgentConfig, ConfidenceThresholds, ConversationAgent, DEFAULT_ACT_THRESHOLD,
@@ -151,12 +153,41 @@ async fn main() -> Result<()> {
         "starting quickwah-agent"
     );
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let model = Arc::new(
         NeedleModel::from_file(&args.model)
             .with_context(|| format!("failed to load model from {}", args.model.display()))?,
     );
     let backend = Arc::new(NeedleBackend::new(model, config.prefix_cache_capacity));
-    let agent = Arc::new(ConversationAgent::new(backend, config));
+
+    let ha_registry = if let (Some(ha_url), Some(ha_token)) =
+        (config.ha_url.as_deref(), config.ha_token())
+    {
+        match HaClientConfig::new(ha_url, ha_token.to_owned(), 3600, Vec::new()) {
+            Ok(ha_cfg) => {
+                let registry = Arc::new(ArcSwap::from_pointee(HaRegistry::default()));
+                tokio::spawn(run_registry_sync_loop(
+                    ha_cfg,
+                    Arc::clone(&registry),
+                    shutdown_rx.clone(),
+                ));
+                Some(registry)
+            }
+            Err(err) => {
+                warn!(error = %err, "invalid Home Assistant URL/token config; continuing without HA registry sync");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut agent = ConversationAgent::new(backend, config);
+    if let Some(registry) = ha_registry {
+        agent = agent.with_ha_registry(registry);
+    }
+    let agent = Arc::new(agent);
     let state = Arc::new(HttpServerState::new(agent, args.max_concurrent.get()));
 
     let listener = TcpListener::bind(&args.bind)
@@ -165,7 +196,6 @@ async fn main() -> Result<()> {
     let local_addr = listener.local_addr()?;
     info!(address = %local_addr, "OpenAI-compatible conversation agent listening");
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
