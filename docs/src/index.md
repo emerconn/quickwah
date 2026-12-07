@@ -27,5 +27,5 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 - [Installation](installation.md) — Deploy with Docker Compose, Docker CLI, Kubernetes, or build a static binary from source.
 - [Usage & Configuration](usage.md) — Connect to Home Assistant and configure flags, streaming, and keyword biasing.
-- [Benchmarks](benchmarks.md) — Detailed latency, CPU, memory, and layer-scaling results on NAS and desktop CPUs.
+- [Benchmarks](benchmarks.md) — Detailed latency, CPU, memory, and layer-scaling results on low-end and high-end CPUs.
 - [Technical Specification](whistle-spec.md) — Byte-level `.cact` format, quantization, and inference details.
