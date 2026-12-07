@@ -361,4 +361,4 @@ Per [Porting Needle 3](https://cactuscompute.com/blog/porting-needle), validate 
    - Add fast templated confirmation replies after tool execution so simple commands skip a second autoregressive pass (falling back to natural reply formatting only for query/state intents).
 5. **Phase 5 — Packaging & low-end benchmarking**
    - Benchmark latency (prefill, cached-prefix turn, decode tok/s), CPU-s, and RSS on Celeron J4125 and Raspberry Pi across ladder depths (`L=4, 8, 12, 16, 20`).
-   - Add multi-target `Dockerfile` targets for standalone images (`stt`, `agent`) and the all-in-one suite image (all `FROM scratch`, non-root, baseline x86-64 + ARM64).
+   - Add feature-gated `[[bin]]` targets (`quickwah-stt`, `quickwah-agent`, `quickwah-all`) and multi-target `Dockerfile` stages (`stt`, `agent`, `all`) shipping `FROM scratch`, non-root, baseline x86-64 + ARM64 images.
