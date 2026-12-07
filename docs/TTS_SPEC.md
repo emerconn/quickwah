@@ -158,22 +158,42 @@ Currently `crates/quickwah/src/wyoming.rs` (2,262 lines) mixes generic Wyoming T
 
 ## 8. Benchmarks
 
-> **Pending implementation**: Populate this section after `crates/tts-engine` and `quickwah-tts` are implemented, using a dedicated `bench_tts` example (desktop) and `scripts/bench-tts-nas.sh` (following the `scripts/bench-needle-nas.sh` / `scripts/bench-nas.sh` static musl pattern on the Celeron J4125 NAS).
+Measured with `crates/tts-engine/examples/bench_tts.rs` (release build, `--warmup 1 --runs 5`, voice `eleanor`, speed `1.0`, 24 kHz output, FP32 `safetensors` weights) on Desktop and via `scripts/bench-tts-nas.sh` (static `x86_64-unknown-linux-musl` binary) on the NAS.
 
 ### 8.1 Test Utterances
-- Short HA confirmation (~1.5–2.0s): `"Turned on the kitchen lights."`
-- Medium HA status (~3.0–4.0s): `"The living room thermostat is set to seventy-two degrees and the front door is locked."`
+- `short_confirm`: `"Done."`
+- `light_on`: `"Turned on the kitchen lights."`
+- `thermostat`: `"The living room thermostat is set to seventy two degrees."`
+- `timer_multi`: `"Timer set for fifteen minutes. I will let you know when it finishes."`
 
-### 8.2 Desktop (AVX2+FMA) — *TBD*
+### 8.2 Desktop — AMD Ryzen 9 5950X (16c/32t, AVX2+FMA)
 
-| Model | Precision | Utterance | Audio (s) | Latency (ms) | RTF | Peak RSS (MiB) |
-|---|---|---|---:|---:|---:|---:|
-| `kitten-tts-2-pico` | FP32 / INT8 | Short | — | — | — | — |
-| `kitten-tts-2-nano` | FP32 / INT8 | Short | — | — | — | — |
+| Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
+|---|---|---:|---|---:|---:|---:|---:|
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 272.7 | `short_confirm` | 0.75 | **41.1** | **0.055** | 149.4 |
+| | | | `light_on` | 1.67 | **65.8** | **0.039** | |
+| | | | `thermostat` | 3.25 | **113.4** | **0.035** | |
+| | | | `timer_multi` | 3.65 | **128.4** | **0.035** | |
+| | | | *Overall median* | — | **89.6** | **0.037** | **149.4** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 317.5 | `short_confirm` | 1.00 | **61.6** | **0.062** | 224.4 |
+| | | | `light_on` | 2.00 | **120.8** | **0.060** | |
+| | | | `thermostat` | 4.12 | **229.0** | **0.056** | |
+| | | | `timer_multi` | 4.55 | **250.7** | **0.055** | |
+| | | | *Overall median* | — | **174.9** | **0.058** | **224.4** |
 
-### 8.3 NAS (Intel Celeron J4125, SSE4.1, 4 cores) — *TBD*
+### 8.3 NAS — Intel Celeron J4125 (4c, SSE4.1, no AVX)
 
-| Model | Precision | Utterance | Audio (s) | Latency (ms) | RTF | Peak RSS (MiB) |
-|---|---|---|---:|---:|---:|---:|
-| `kitten-tts-2-pico` | FP32 / INT8 | Short | — | — | — | — |
-| `kitten-tts-2-nano` | FP32 / INT8 | Short | — | — | — | — |
+| Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
+|---|---|---:|---|---:|---:|---:|---:|
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 764.5 | `short_confirm` | 0.75 | **206.2** | **0.275** | 140.9 |
+| | | | `light_on` | 1.67 | **433.0** | **0.258** | |
+| | | | `thermostat` | 3.25 | **836.4** | **0.257** | |
+| | | | `timer_multi` | 3.65 | **961.9** | **0.264** | |
+| | | | *Overall median* | — | **634.7** | **0.261** | **140.9** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 817.1 | `short_confirm` | 1.00 | **434.9** | **0.435** | 219.2 |
+| | | | `light_on` | 2.00 | **1055.2** | **0.528** | |
+| | | | `thermostat` | 4.12 | **2525.1** | **0.612** | |
+| | | | `timer_multi` | 4.55 | **2900.6** | **0.637** | |
+| | | | *Overall median* | — | **1790.1** | **0.570** | **219.2** |
+
+> **Notes**: Both models run well faster than real time (`RTF < 1.0`) even in FP32 on a non-AVX Celeron J4125 (`0.261` median RTF for Pico / ~3.8× realtime; `0.570` median RTF for Nano / ~1.8× realtime). Peak RSS reflects FP32 weights + G2P lexicon/BART assets + inference scratch buffers; weight-only INT8/INT4 quantization is tracked as a follow-up optimization to further reduce memory footprint and bandwidth on low-end CPUs.
