@@ -4,6 +4,7 @@
 - [Installation](installation.md)
 - [Usage & Configuration](usage.md)
 - [Benchmarks](benchmarks.md)
+- [Architecture & Roadmap](architecture.md)
 
 ---
 
