@@ -227,6 +227,8 @@ COPY --from=model-agent /models/needle3.cact /models/needle3.cact
 USER 10001:10001
 EXPOSE 8080
 
+# Separate multi-target FROM scratch stage; each target has its own ENTRYPOINT
+# nosemgrep
 ENTRYPOINT ["/quickwah-agent"]
 
 # agent-base is a local multi-stage build target, not a remote image
@@ -257,6 +259,8 @@ COPY --from=model-tts /models/kitten-tts /models/kitten-tts
 USER 10001:10001
 EXPOSE 10200
 
+# Separate multi-target FROM scratch stage; each target has its own ENTRYPOINT
+# nosemgrep
 ENTRYPOINT ["/quickwah-tts"]
 
 # tts-base is a local multi-stage build target, not a remote image
@@ -292,6 +296,8 @@ COPY --from=model-tts /models/kitten-tts /models/kitten-tts
 USER 10001:10001
 EXPOSE 10300 8080 10200
 
+# Separate multi-target FROM scratch stage; each target has its own ENTRYPOINT
+# nosemgrep
 ENTRYPOINT ["/quickwah"]
 
 # all-base is a local multi-stage build target, not a remote image
