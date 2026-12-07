@@ -31,15 +31,18 @@ The long-term goal of `quickwah` is a **100% locally-hosted, end-to-end voice as
 
 | Stage | Responsibility | Interface | Status |
 | --- | --- | --- | --- |
-| **1. Hardware / Audio** | Mic capture, wake-word detection (`microWakeWord` / `openWakeWord`), VAD | ESPHome / Wyoming | Existing satellite hardware |
+| **1. Hardware / Audio** | Mic capture, wake-word detection ([`microWakeWord`](https://github.com/kahrendt/microWakeWord) / [`openWakeWord`](https://github.com/dscripka/openWakeWord)), VAD | ESPHome / Wyoming | Existing satellite hardware |
 | **2. STT** | Live-streaming speech-to-text on CPU | Wyoming TCP | **Built** (`quickwah` / [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle)) |
 | **3. Conversation Agent** | Fast-path `hassil` intent matching with [Cactus Needle](https://cactuscompute.com/needle) fallback for natural-language tool calling | HA Assist API | **Planned** (tuned `hassil` → [Cactus Needle](https://cactuscompute.com/needle)) |
-| **4. TTS** | Text-to-speech synthesis on CPU | Wyoming TCP | **Future** (`wyoming-piper` today; pure-Rust CPU engine later) |
+| **4. TTS** | Text-to-speech synthesis on CPU | Wyoming TCP | **Future** ([`Piper`](https://github.com/rhasspy/piper) / [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)) |
 | **5. Hardware / Speaker** | Plays synthesized audio response | ESPHome / Wyoming | Existing satellite hardware |
 
-### 1. Hardware / Audio (Satellite)
+### 1. Hardware / Audio (Satellite & Wake Word)
 
-Captures always-on microphone audio, detects the wake word locally (e.g., `microWakeWord` on ESP32-S3 or `openWakeWord` on a Raspberry Pi running `wyoming-satellite`), and streams 16 kHz mono PCM audio to Home Assistant until end-of-speech silence is detected.
+Captures always-on microphone audio, detects the wake word locally, and streams 16 kHz mono PCM audio to Home Assistant until end-of-speech silence (VAD) is detected:
+
+- **On-device wake word (Recommended) — [`microWakeWord`](https://github.com/kahrendt/microWakeWord)**: Tiny int8 models (~50–200 KB) built for ESP32-S3 / Home Assistant Voice PE and Raspberry Pi satellites, keeping audio off the network until triggered.
+- **Server-side wake word (Optional) — [`openWakeWord`](https://github.com/dscripka/openWakeWord)**: Standard Wyoming wake-word engine (~2–5 MB models) for network microphones streaming continuous audio to a Pi/NAS.
 
 ### 2. STT (`quickwah`) — Built
 
@@ -57,9 +60,12 @@ A two-tier design keeps common commands instant while unlocking natural language
 - **Built-in tool retrieval & confidence gating**: Dynamically filters large Home Assistant entity/tool catalogs per turn so prompt prefill stays fast, and exposes calibrated confidence scores for fallback/escalation.
 - **Action & reply loop**: Emits structured Home Assistant Assist API tool calls (e.g., `HassTurnOn`, `HassLightSet`, `HassGetState`), lets Home Assistant execute the actions, and returns a concise confirmation/reply string for TTS.
 
-### 4. TTS — Future
+### 4. TTS ([`Piper`](https://github.com/rhasspy/piper) / [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)) — Future
 
-Converts the Conversation Agent's reply text into spoken audio over Wyoming TCP. Today, `wyoming-piper` fills this slot on CPU; longer term, a tiny pure-Rust, CPU-only Wyoming TTS server can bring the same ~20 MB / low-RAM footprint to voice output.
+Converts the Conversation Agent's reply text into spoken audio over Wyoming TCP:
+
+- **Primary choice — [`Piper`](https://github.com/rhasspy/piper) (VITS)**: Faster than real-time on a Raspberry Pi (~100–300 ms for a typical Home Assistant reply), 30–70 MB voice models, broad language support, and native Wyoming integration (`wyoming-piper`). Longer term, a pure-Rust VITS/Piper runner can replace the Python + ONNX Runtime stack with a tiny `FROM scratch` container.
+- **Ultra-lightweight alternative — [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)**: ~15M parameters (~25 MB) designed for fast CPU-only edge synthesis, worth evaluating for minimal-footprint English deployments.
 
 ### 5. Hardware / Speaker
 
