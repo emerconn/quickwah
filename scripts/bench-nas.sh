@@ -61,17 +61,18 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cd "$REPO"
 echo ">> building static x86_64 musl binary" >&2
-RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --bin quickwah \
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
+    -p quickwah --no-default-features --features stt --bin quickwah-stt \
     --target x86_64-unknown-linux-musl >&2
 
-cp target/x86_64-unknown-linux-musl/release/quickwah "$STAGE/quickwah"
+cp target/x86_64-unknown-linux-musl/release/quickwah-stt "$STAGE/quickwah-stt"
 cp models/whistle.cact "$STAGE/whistle.cact"
 cat >"$STAGE/Dockerfile" <<'EOF'
 FROM scratch
 COPY whistle.cact /models/whistle.cact
-COPY --chmod=0755 quickwah /quickwah
+COPY --chmod=0755 quickwah-stt /quickwah-stt
 USER 10001:10001
-ENTRYPOINT ["/quickwah"]
+ENTRYPOINT ["/quickwah-stt"]
 EOF
 
 echo ">> building throwaway scratch image ($IMAGE)" >&2
