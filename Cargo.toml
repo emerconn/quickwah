@@ -9,6 +9,7 @@ members = [
     "crates/wyoming",
     "crates/quickwah",
     "crates/quickwah-agent",
+    "crates/quickwah-tts",
 ]
 
 [workspace.package]

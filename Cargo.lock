@@ -711,6 +711,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "quickwah-tts"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rayon",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "tts-engine",
+ "wyoming",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
