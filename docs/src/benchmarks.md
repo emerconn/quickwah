@@ -220,3 +220,55 @@ cargo run --release --example bench_needle
 # Remote NAS (builds static musl binary, runs on NAS, cleans up temp dir)
 ./scripts/bench-needle-nas.sh
 ```
+
+---
+
+## KittenTTS 2 (`tts-engine` — Pico 7.2M & Nano 17M)
+
+Measured with `crates/tts-engine/examples/bench_tts.rs` (release build, `--warmup 1 --runs 5`, voice `eleanor`, speed `1.0`, 24 kHz output, FP32 `safetensors` weights) on Desktop and via `scripts/bench-tts-nas.sh` (static `x86_64-unknown-linux-musl` binary) on the NAS.
+
+Test utterances:
+- `short_confirm`: `"Done."`
+- `light_on`: `"Turned on the kitchen lights."`
+- `thermostat`: `"The living room thermostat is set to seventy two degrees."`
+- `timer_multi`: `"Timer set for fifteen minutes. I will let you know when it finishes."`
+
+### Desktop — AMD Ryzen 9 5950X (16c/32t, AVX2+FMA)
+
+| Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
+|---|---|---:|---|---:|---:|---:|---:|
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 272.7 | `short_confirm` | 0.75 | **41.1** | **0.055** | 149.4 |
+| | | | `light_on` | 1.67 | **65.8** | **0.039** | |
+| | | | `thermostat` | 3.25 | **113.4** | **0.035** | |
+| | | | `timer_multi` | 3.65 | **128.4** | **0.035** | |
+| | | | *Overall median* | — | **89.6** | **0.037** | **149.4** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 317.5 | `short_confirm` | 1.00 | **61.6** | **0.062** | 224.4 |
+| | | | `light_on` | 2.00 | **120.8** | **0.060** | |
+| | | | `thermostat` | 4.12 | **229.0** | **0.056** | |
+| | | | `timer_multi` | 4.55 | **250.7** | **0.055** | |
+| | | | *Overall median* | — | **174.9** | **0.058** | **224.4** |
+
+### NAS — Intel Celeron J4125 (4c, SSE4.1, no AVX)
+
+| Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
+|---|---|---:|---|---:|---:|---:|---:|
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 764.5 | `short_confirm` | 0.75 | **206.2** | **0.275** | 140.9 |
+| | | | `light_on` | 1.67 | **433.0** | **0.258** | |
+| | | | `thermostat` | 3.25 | **836.4** | **0.257** | |
+| | | | `timer_multi` | 3.65 | **961.9** | **0.264** | |
+| | | | *Overall median* | — | **634.7** | **0.261** | **140.9** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 817.1 | `short_confirm` | 1.00 | **434.9** | **0.435** | 219.2 |
+| | | | `light_on` | 2.00 | **1055.2** | **0.528** | |
+| | | | `thermostat` | 4.12 | **2525.1** | **0.612** | |
+| | | | `timer_multi` | 4.55 | **2900.6** | **0.637** | |
+| | | | *Overall median* | — | **1790.1** | **0.570** | **219.2** |
+
+### Reproducing KittenTTS 2 Benchmarks
+
+```bash
+# Local host (requires KittenTTS 2 Pico or Nano model directory)
+cargo run --release --package tts-engine --example bench_tts -- --model-dir /path/to/kitten-tts-2-pico
+
+# Remote NAS (builds static musl binary, runs on NAS, cleans up temp dir)
+./scripts/bench-tts-nas.sh /path/to/kitten-tts-2-pico
+```
