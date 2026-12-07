@@ -1,5 +1,5 @@
 name: Build and smoke-test container image
-description: Builds a local OCI image for a single architecture and verifies Wyoming describe -> info.
+description: Builds a local OCI image for a single architecture and variant, then verifies its runtime endpoints.
 
 inputs:
   arch:
@@ -8,12 +8,16 @@ inputs:
   platform:
     description: Docker Buildx platform (e.g. linux/amd64)
     required: true
-  target:
-    description: Dockerfile build target
+  variant:
+    description: Container variant to smoke-test (stt, agent, tts, or all)
     required: false
-    default: runtime
+    default: stt
+  target:
+    description: Dockerfile build target (defaults to variant, e.g. stt, agent, tts, all, ci-stt, ci-agent, ci-tts, ci-all)
+    required: false
+    default: ""
   prebuilt-bin:
-    description: Optional PREBUILT_BIN build-arg (used with target=ci)
+    description: Optional PREBUILT_BIN build-arg (used with target=ci-*)
     required: false
     default: ""
   cache-scope:
@@ -31,72 +35,137 @@ runs:
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
       with:
         context: .
-        target: ${{ inputs.target }}
+        target: ${{ inputs.target || inputs.variant }}
         platforms: ${{ inputs.platform }}
         build-args: ${{ inputs.prebuilt-bin != '' && format('PREBUILT_BIN={0}', inputs.prebuilt-bin) || '' }}
         load: true
-        tags: quickwah:smoke-${{ inputs.arch }}
-        cache-from: type=gha,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
-        cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope || format('ci-docker-{0}', inputs.arch) }}
+        tags: ${{ inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch) }}
+        cache-from: type=gha,scope=${{ inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch) }}
+        cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch) }}
 
     - name: Smoke test container
       shell: bash
       env:
-        IMAGE_TAG: quickwah:smoke-${{ inputs.arch }}
+        IMAGE_TAG: ${{ inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch) }}
+        VARIANT: ${{ inputs.variant }}
       run: |
         set -euo pipefail
+        CONTAINER_NAME="smoke-test-${VARIANT}"
         cleanup() {
-          docker logs smoke-test || true
-          docker rm -f smoke-test || true
+          docker logs "${CONTAINER_NAME}" || true
+          docker rm -f "${CONTAINER_NAME}" || true
         }
         trap cleanup EXIT
 
-        docker run -d --name smoke-test \
-          -p 127.0.0.1:10300:10300 \
-          "${IMAGE_TAG}"
+        PORT_ARGS=()
+        case "${VARIANT}" in
+          stt)
+            PORT_ARGS=(-p 127.0.0.1:10300:10300)
+            ;;
+          agent)
+            PORT_ARGS=(-p 127.0.0.1:8080:8080)
+            ;;
+          tts)
+            PORT_ARGS=(-p 127.0.0.1:10200:10200)
+            ;;
+          all)
+            PORT_ARGS=(-p 127.0.0.1:10300:10300 -p 127.0.0.1:8080:8080 -p 127.0.0.1:10200:10200)
+            ;;
+          *)
+            echo "Unsupported variant: ${VARIANT}" >&2
+            exit 1
+            ;;
+        esac
+
+        docker run -d --name "${CONTAINER_NAME}" "${PORT_ARGS[@]}" "${IMAGE_TAG}"
 
         python3 - <<'PY'
         import json
+        import os
         import socket
         import sys
         import time
+        import urllib.request
 
-        deadline = time.monotonic() + 30.0
+        variant = os.environ["VARIANT"]
+
+
+        def wyoming_describe(port: int):
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.settimeout(10.0)
+                sock.sendall(b'{"type":"describe"}\n')
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                header_line, rest = buf.split(b"\n", 1)
+                header = json.loads(header_line.decode("utf-8"))
+                data_len = int(header.get("data_length", 0))
+                while len(rest) < data_len:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    rest += chunk
+                if data_len > 0:
+                    data = json.loads(rest[:data_len].decode("utf-8"))
+                else:
+                    data = header.get("data", {})
+                assert header.get("type") == "info", f"Unexpected header on port {port}: {header}"
+                return header, data
+
+
+        def check_stt():
+            header, data = wyoming_describe(10300)
+            asr_programs = data.get("asr", [])
+            assert any(p.get("name") == "whistle" for p in asr_programs), (
+                f"Expected 'whistle' ASR program in info response: {data}"
+            )
+            return {"stt": {"header": header, "data": data}}
+
+
+        def check_agent():
+            with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=5.0) as resp:
+                assert resp.status == 200, f"Unexpected /healthz status: {resp.status}"
+                health = json.loads(resp.read().decode("utf-8"))
+                assert health.get("status") == "ok", f"Unexpected /healthz payload: {health}"
+            with urllib.request.urlopen("http://127.0.0.1:8080/v1/models", timeout=5.0) as resp:
+                assert resp.status == 200, f"Unexpected /v1/models status: {resp.status}"
+                models = json.loads(resp.read().decode("utf-8"))
+                assert models.get("object") == "list" and models.get("data"), (
+                    f"Unexpected /v1/models payload: {models}"
+                )
+            return {"agent": {"health": health, "models": models}}
+
+
+        def check_tts():
+            header, data = wyoming_describe(10200)
+            tts_programs = data.get("tts", [])
+            assert tts_programs, f"Expected non-empty TTS programs in info response: {data}"
+            return {"tts": {"header": header, "data": data}}
+
+
+        checks = {
+            "stt": [check_stt],
+            "agent": [check_agent],
+            "tts": [check_tts],
+            "all": [check_stt, check_agent, check_tts],
+        }[variant]
+
+        deadline = time.monotonic() + 45.0
         last_err = None
         while time.monotonic() < deadline:
             try:
-                with socket.create_connection(("127.0.0.1", 10300), timeout=5.0) as sock:
-                    sock.settimeout(10.0)
-                    sock.sendall(b'{"type":"describe"}\n')
-                    buf = b""
-                    while b"\n" not in buf:
-                        chunk = sock.recv(4096)
-                        if not chunk:
-                            break
-                        buf += chunk
-                    header_line, rest = buf.split(b"\n", 1)
-                    header = json.loads(header_line.decode("utf-8"))
-                    data_len = int(header.get("data_length", 0))
-                    while len(rest) < data_len:
-                        chunk = sock.recv(4096)
-                        if not chunk:
-                            break
-                        rest += chunk
-                    if data_len > 0:
-                        data = json.loads(rest[:data_len].decode("utf-8"))
-                    else:
-                        data = header.get("data", {})
-                    assert header.get("type") == "info", f"Unexpected header: {header}"
-                    asr_programs = data.get("asr", [])
-                    assert any(p.get("name") == "whistle" for p in asr_programs), (
-                        f"Expected 'whistle' ASR program in info response: {data}"
-                    )
-                    print("Smoke test passed:", json.dumps({"header": header, "data": data}))
-                    sys.exit(0)
+                results = {}
+                for fn in checks:
+                    results.update(fn())
+                print(f"Smoke test passed ({variant}):", json.dumps(results))
+                sys.exit(0)
             except Exception as exc:
                 last_err = exc
                 time.sleep(0.5)
 
-        print(f"Smoke test failed: {last_err}", file=sys.stderr)
+        print(f"Smoke test failed ({variant}): {last_err}", file=sys.stderr)
         sys.exit(1)
         PY

@@ -8,7 +8,7 @@ pub mod shortlist;
 pub use client::{
     HaClientConfig, HaSyncConfig, INITIAL_BACKOFF_SECS, MAX_BACKOFF_SECS, WS_OPERATION_TIMEOUT,
     fetch_keywords, fetch_registry, normalize_ha_ws_url, run_registry_sync_loop,
-    run_sync_with_backoff,
+    run_registry_sync_loop_with_hook, run_sync_with_backoff, sync_registry_once,
 };
 pub use registry::{HaArea, HaEntity, HaFloor, HaRegistry, clean_and_dedupe_keywords};
 pub use shortlist::{

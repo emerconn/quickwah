@@ -225,6 +225,29 @@ pub async fn run_sync_with_backoff<F, Fut>(
     }
 }
 
+/// Performs a single Home Assistant registry sync, hot-swapping `registry` and
+/// invoking `on_update` with the newly fetched [`HaRegistry`] before storing it.
+pub async fn sync_registry_once<F>(
+    config: &HaClientConfig,
+    registry: &ArcSwap<HaRegistry>,
+    mut on_update: F,
+) -> Result<Arc<HaRegistry>>
+where
+    F: FnMut(&HaRegistry),
+{
+    let next = Arc::new(fetch_registry(config).await?);
+    let entities = next.entities.len();
+    let areas = next.areas.len();
+    let floors = next.floors.len();
+    on_update(next.as_ref());
+    registry.store(Arc::clone(&next));
+    info!(
+        entities,
+        areas, floors, "updated Home Assistant registry snapshot"
+    );
+    Ok(next)
+}
+
 /// Runs a periodic Home Assistant registry refresh loop that hot-swaps the
 /// latest [`HaRegistry`] into `registry`, preserving the last known good
 /// snapshot across transient failures.
@@ -233,20 +256,28 @@ pub async fn run_registry_sync_loop(
     registry: Arc<ArcSwap<HaRegistry>>,
     shutdown: watch::Receiver<bool>,
 ) {
+    run_registry_sync_loop_with_hook(config, registry, shutdown, |_| {}).await;
+}
+
+/// Runs a periodic Home Assistant registry refresh loop that hot-swaps the
+/// latest [`HaRegistry`] into `registry` and invokes `on_update` on each
+/// successful refresh, preserving the last known good snapshot across
+/// transient failures.
+pub async fn run_registry_sync_loop_with_hook<F>(
+    config: HaClientConfig,
+    registry: Arc<ArcSwap<HaRegistry>>,
+    shutdown: watch::Receiver<bool>,
+    on_update: F,
+) where
+    F: Fn(&HaRegistry),
+{
     let refresh_interval = config.refresh_interval;
     run_sync_with_backoff(refresh_interval, shutdown, || {
         let cfg = &config;
         let reg = Arc::clone(&registry);
+        let hook = &on_update;
         async move {
-            let next = fetch_registry(cfg).await?;
-            let entities = next.entities.len();
-            let areas = next.areas.len();
-            let floors = next.floors.len();
-            reg.store(Arc::new(next));
-            info!(
-                entities,
-                areas, floors, "updated Home Assistant registry snapshot"
-            );
+            let _ = sync_registry_once(cfg, reg.as_ref(), hook).await?;
             Ok(())
         }
     })

@@ -1,4 +1,4 @@
-//! Pure-Rust Home Assistant OpenAI-compatible Conversation Agent binary (`quickwah-agent`).
+//! Standalone OpenAI-compatible Home Assistant Conversation Agent CLI (`quickwah-agent`).
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -17,33 +17,16 @@ use quickwah_agent::{
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 
-/// Maximum default Rayon worker threads when `--threads` / `QUICKWAH_THREADS` is unset.
-const MAX_DEFAULT_THREADS: usize = 8;
-
-const fn resolve_thread_count(explicit: Option<NonZeroUsize>, available: usize) -> usize {
-    match explicit {
-        Some(n) => n.get(),
-        None => {
-            if available == 0 {
-                1
-            } else if available > MAX_DEFAULT_THREADS {
-                MAX_DEFAULT_THREADS
-            } else {
-                available
-            }
-        }
-    }
-}
+use crate::runtime::{init_rayon, init_tracing, wait_for_shutdown_signal};
 
 /// Pure-Rust Home Assistant Conversation Agent powered by Cactus Needle 3.
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(name = "quickwah-agent", version, about)]
-struct Args {
+pub struct AgentArgs {
     /// HTTP bind address (e.g. `0.0.0.0:8080`).
     #[arg(long, env = "QUICKWAH_AGENT_BIND", default_value = "0.0.0.0:8080")]
-    bind: String,
+    pub bind: String,
 
     /// Path to the `needle3.cact` model weights file.
     #[arg(
@@ -51,7 +34,7 @@ struct Args {
         env = "QUICKWAH_AGENT_MODEL_PATH",
         default_value = "/models/needle3.cact"
     )]
-    model: PathBuf,
+    pub model: PathBuf,
 
     /// Active Needle 3 ladder depth (`2..=20`).
     #[arg(
@@ -60,15 +43,15 @@ struct Args {
         default_value_t = MAX_LAYERS as u8,
         value_parser = clap::value_parser!(u8).range(MIN_LAYERS as i64..=MAX_LAYERS as i64)
     )]
-    depth: u8,
+    pub depth: u8,
 
     /// Optional Rayon worker thread count (defaults to available CPUs, capped at 8).
     #[arg(long, env = "QUICKWAH_THREADS")]
-    threads: Option<NonZeroUsize>,
+    pub threads: Option<NonZeroUsize>,
 
     /// Maximum concurrent inference requests (defaults to 1 for low-power CPUs).
     #[arg(long, env = "QUICKWAH_AGENT_MAX_CONCURRENT", default_value = "1")]
-    max_concurrent: NonZeroUsize,
+    pub max_concurrent: NonZeroUsize,
 
     /// Confidence threshold to execute tool calls automatically (`0.0..=1.0`).
     #[arg(
@@ -76,7 +59,7 @@ struct Args {
         env = "QUICKWAH_AGENT_ACT_THRESHOLD",
         default_value_t = DEFAULT_ACT_THRESHOLD
     )]
-    act_threshold: f32,
+    pub act_threshold: f32,
 
     /// Confidence threshold to ask for confirmation (`0.0..=act_threshold`); lower refuses.
     #[arg(
@@ -84,7 +67,7 @@ struct Args {
         env = "QUICKWAH_AGENT_CONFIRM_THRESHOLD",
         default_value_t = DEFAULT_CONFIRM_THRESHOLD
     )]
-    confirm_threshold: f32,
+    pub confirm_threshold: f32,
 
     /// Maximum active tools retained after shortlisting (`1..=24`).
     #[arg(
@@ -93,7 +76,7 @@ struct Args {
         default_value_t = DEFAULT_MAX_TOOLS as u8,
         value_parser = clap::value_parser!(u8).range(1..=HARD_MAX_TOOLS as i64)
     )]
-    max_tools: u8,
+    pub max_tools: u8,
 
     /// Maximum number of prefilled tool prefixes retained in the KV cache.
     #[arg(
@@ -101,34 +84,31 @@ struct Args {
         env = "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
         default_value_t = DEFAULT_PREFIX_CACHE_CAPACITY
     )]
-    prefix_cache_capacity: usize,
+    pub prefix_cache_capacity: usize,
 
     /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
     #[arg(long, env = "HA_URL")]
-    ha_url: Option<String>,
+    pub ha_url: Option<String>,
 
     /// Optional Home Assistant long-lived access token (never logged).
     #[arg(long, env = "HA_TOKEN", hide_env_values = true)]
-    ha_token: Option<String>,
+    pub ha_token: Option<String>,
+
+    /// Interval in seconds between Home Assistant registry refreshes.
+    #[arg(long, env = "QUICKWAH_REFRESH_SECS", default_value_t = 3600)]
+    pub ha_refresh_secs: u64,
 
     /// Optional bearer API key required on incoming `/v1/*` requests (never logged).
     #[arg(long, env = "QUICKWAH_AGENT_API_KEY", hide_env_values = true)]
-    api_key: Option<String>,
+    pub api_key: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+/// Runs the standalone Home Assistant Conversation Agent server (`quickwah-agent`).
+pub async fn run() -> Result<()> {
+    let args = AgentArgs::parse();
 
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
-
-    let available_threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let num_threads = resolve_thread_count(args.threads, available_threads);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build_global()
-        .context("failed to configure Rayon global thread pool")?;
+    init_tracing();
+    let num_threads = init_rayon(args.threads)?;
 
     let mut config = AgentConfig::default()
         .with_ha_token(args.ha_token)
@@ -150,6 +130,7 @@ async fn main() -> Result<()> {
         max_tools = config.effective_max_tools(),
         prefix_cache_capacity = config.prefix_cache_capacity,
         ha_configured = config.ha_url.is_some() && config.has_ha_token(),
+        ha_refresh_secs = args.ha_refresh_secs,
         "starting quickwah-agent"
     );
 
@@ -161,26 +142,31 @@ async fn main() -> Result<()> {
     );
     let backend = Arc::new(NeedleBackend::new(model, config.prefix_cache_capacity));
 
-    let ha_registry = if let (Some(ha_url), Some(ha_token)) =
+    let (ha_registry, ha_task) = if let (Some(ha_url), Some(ha_token)) =
         (config.ha_url.as_deref(), config.ha_token())
     {
-        match HaClientConfig::new(ha_url, ha_token.to_owned(), 3600, Vec::new()) {
+        match HaClientConfig::new(
+            ha_url,
+            ha_token.to_owned(),
+            args.ha_refresh_secs,
+            Vec::new(),
+        ) {
             Ok(ha_cfg) => {
                 let registry = Arc::new(ArcSwap::from_pointee(HaRegistry::default()));
-                tokio::spawn(run_registry_sync_loop(
+                let task = tokio::spawn(run_registry_sync_loop(
                     ha_cfg,
                     Arc::clone(&registry),
                     shutdown_rx.clone(),
                 ));
-                Some(registry)
+                (Some(registry), Some(task))
             }
             Err(err) => {
                 warn!(error = %err, "invalid Home Assistant URL/token config; continuing without HA registry sync");
-                None
+                (None, None)
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     let mut agent = ConversationAgent::new(backend, config);
@@ -202,38 +188,16 @@ async fn main() -> Result<()> {
         let _ = signal_tx.send(true);
     });
 
-    run_http_server(listener, state, shutdown_rx)
+    let server_res = run_http_server(listener, state, shutdown_rx)
         .await
-        .context("HTTP server exited with error")
-}
+        .context("HTTP server exited with error");
 
-async fn wait_for_shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            warn!(error = %err, "failed to install Ctrl+C handler");
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => info!("received SIGINT"),
-        () = terminate => info!("received SIGTERM"),
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = ha_task {
+        let _ = handle.await;
     }
+
+    server_res
 }
 
 #[cfg(test)]
@@ -242,11 +206,13 @@ mod tests {
 
     #[test]
     fn cli_defaults_and_bounds() {
-        let defaults = Args::try_parse_from(["quickwah-agent"]).unwrap();
+        let defaults = AgentArgs::try_parse_from(["quickwah-agent"]).unwrap();
         assert_eq!(defaults.bind, "0.0.0.0:8080");
+        assert_eq!(defaults.model, PathBuf::from("/models/needle3.cact"));
         assert_eq!(defaults.depth, 20);
         assert_eq!(defaults.max_tools, DEFAULT_MAX_TOOLS as u8);
-        assert!(Args::try_parse_from(["quickwah-agent", "--depth", "1"]).is_err());
-        assert!(Args::try_parse_from(["quickwah-agent", "--max-tools", "25"]).is_err());
+        assert_eq!(defaults.ha_refresh_secs, 3600);
+        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--depth", "1"]).is_err());
+        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--max-tools", "25"]).is_err());
     }
 }

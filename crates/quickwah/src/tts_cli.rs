@@ -1,4 +1,4 @@
-//! Pure-Rust Wyoming Protocol text-to-speech server binary (`quickwah-tts`).
+//! Standalone Wyoming TTS CLI (`quickwah-tts`).
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -13,32 +13,13 @@ use quickwah_tts::{
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
 use tts_engine::TtsEngine;
-use wyoming::{parse_wyoming_uri, wait_for_shutdown_signal};
+use wyoming::parse_wyoming_uri;
 
-/// Maximum default Rayon worker threads when `--threads` / `TTS_THREADS` is unset.
-const MAX_DEFAULT_THREADS: usize = 8;
-
-/// Resolves the effective Rayon worker thread count from an optional user override
-/// and the detected host parallelism.
-const fn resolve_thread_count(explicit: Option<NonZeroUsize>, available: usize) -> usize {
-    match explicit {
-        Some(n) => n.get(),
-        None => {
-            if available == 0 {
-                1
-            } else if available > MAX_DEFAULT_THREADS {
-                MAX_DEFAULT_THREADS
-            } else {
-                available
-            }
-        }
-    }
-}
+use crate::runtime::{init_rayon, init_tracing, wait_for_shutdown_signal};
 
 /// Validates that a speed multiplier is finite and strictly positive.
-fn parse_speed(raw: &str) -> std::result::Result<f32, String> {
+pub fn parse_speed(raw: &str) -> std::result::Result<f32, String> {
     let value: f32 = raw
         .parse()
         .map_err(|err| format!("invalid speed '{raw}': {err}"))?;
@@ -49,20 +30,20 @@ fn parse_speed(raw: &str) -> std::result::Result<f32, String> {
 }
 
 /// Pure-Rust Wyoming TTS server powered by `KittenTTS` 2.
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(name = "quickwah-tts", version, about)]
-struct Args {
+pub struct TtsArgs {
     /// Wyoming server bind URI (e.g. `tcp://0.0.0.0:10200`).
     #[arg(long, env = "WYOMING_URI", default_value = DEFAULT_WYOMING_URI)]
-    uri: String,
+    pub uri: String,
 
     /// Directory containing `KittenTTS` 2 model artifacts (`config.json`, `vocab.json`, `voices_en.npz`, `.safetensors`).
     #[arg(long, env = "TTS_MODEL_DIR", default_value = DEFAULT_MODEL_DIR)]
-    model_dir: PathBuf,
+    pub model_dir: PathBuf,
 
     /// Optional default voice name or key when a request omits a voice.
     #[arg(long, env = "TTS_VOICE")]
-    voice: Option<String>,
+    pub voice: Option<String>,
 
     /// Default speech speed multiplier (`> 0.0`, default `1.0`).
     #[arg(
@@ -71,34 +52,27 @@ struct Args {
         default_value_t = DEFAULT_SPEED,
         value_parser = parse_speed
     )]
-    speed: f32,
+    pub speed: f32,
 
     /// Number of mono PCM samples per streamed `audio-chunk` event (default `2400` = 100 ms @ 24 kHz).
     #[arg(long, env = "TTS_CHUNK_SAMPLES", default_value_t = NonZeroUsize::new(DEFAULT_CHUNK_SAMPLES).expect("non-zero default chunk samples"))]
-    chunk_samples: NonZeroUsize,
+    pub chunk_samples: NonZeroUsize,
 
     /// Maximum concurrent synthesis requests (default `2`).
     #[arg(long, env = "TTS_MAX_CONCURRENT", default_value_t = NonZeroUsize::new(DEFAULT_MAX_CONCURRENT).expect("non-zero default max concurrent"))]
-    max_concurrent: NonZeroUsize,
+    pub max_concurrent: NonZeroUsize,
 
     /// Optional Rayon worker thread count for inference (defaults to available CPUs, capped at 8).
     #[arg(long, env = "TTS_THREADS")]
-    threads: Option<NonZeroUsize>,
+    pub threads: Option<NonZeroUsize>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+/// Runs the standalone Wyoming TTS server (`quickwah-tts`).
+pub async fn run() -> Result<()> {
+    let args = TtsArgs::parse();
 
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
-
-    let available_threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let num_threads = resolve_thread_count(args.threads, available_threads);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build_global()
-        .context("failed to configure Rayon global thread pool")?;
+    init_tracing();
+    let num_threads = init_rayon(args.threads)?;
 
     let bind_addr = parse_wyoming_uri(&args.uri)?;
 
@@ -176,7 +150,7 @@ mod tests {
 
     #[test]
     fn cli_defaults_and_env_bindings() {
-        let defaults = Args::try_parse_from(["quickwah-tts"]).unwrap();
+        let defaults = TtsArgs::try_parse_from(["quickwah-tts"]).unwrap();
         assert_eq!(defaults.uri, "tcp://0.0.0.0:10200");
         assert_eq!(defaults.model_dir, PathBuf::from("/models/kitten-tts"));
         assert!(defaults.voice.is_none());
@@ -185,7 +159,7 @@ mod tests {
         assert_eq!(defaults.max_concurrent.get(), 2);
         assert!(defaults.threads.is_none());
 
-        let custom = Args::try_parse_from([
+        let custom = TtsArgs::try_parse_from([
             "quickwah-tts",
             "--uri",
             "tcp://127.0.0.1:10250",
@@ -212,15 +186,15 @@ mod tests {
         assert_eq!(custom.threads.map(NonZeroUsize::get), Some(2));
 
         // Reject invalid speed and zero counts.
-        assert!(Args::try_parse_from(["quickwah-tts", "--speed", "0"]).is_err());
-        assert!(Args::try_parse_from(["quickwah-tts", "--speed", "-1.0"]).is_err());
-        assert!(Args::try_parse_from(["quickwah-tts", "--speed", "NaN"]).is_err());
-        assert!(Args::try_parse_from(["quickwah-tts", "--chunk-samples", "0"]).is_err());
-        assert!(Args::try_parse_from(["quickwah-tts", "--max-concurrent", "0"]).is_err());
-        assert!(Args::try_parse_from(["quickwah-tts", "--threads", "0"]).is_err());
+        assert!(TtsArgs::try_parse_from(["quickwah-tts", "--speed", "0"]).is_err());
+        assert!(TtsArgs::try_parse_from(["quickwah-tts", "--speed", "-1.0"]).is_err());
+        assert!(TtsArgs::try_parse_from(["quickwah-tts", "--speed", "NaN"]).is_err());
+        assert!(TtsArgs::try_parse_from(["quickwah-tts", "--chunk-samples", "0"]).is_err());
+        assert!(TtsArgs::try_parse_from(["quickwah-tts", "--max-concurrent", "0"]).is_err());
+        assert!(TtsArgs::try_parse_from(["quickwah-tts", "--threads", "0"]).is_err());
 
         // Verify env var names.
-        let cmd = <Args as clap::CommandFactory>::command();
+        let cmd = <TtsArgs as clap::CommandFactory>::command();
         let expected_envs = [
             ("uri", "WYOMING_URI"),
             ("model_dir", "TTS_MODEL_DIR"),
@@ -241,17 +215,5 @@ mod tests {
                 "unexpected env var for '{id}'"
             );
         }
-    }
-
-    #[test]
-    fn resolve_thread_count_caps_default_and_honors_override() {
-        assert_eq!(resolve_thread_count(None, 0), 1);
-        assert_eq!(resolve_thread_count(None, 1), 1);
-        assert_eq!(resolve_thread_count(None, 4), 4);
-        assert_eq!(resolve_thread_count(None, 8), 8);
-        assert_eq!(resolve_thread_count(None, 16), 8);
-
-        assert_eq!(resolve_thread_count(NonZeroUsize::new(1), 16), 1);
-        assert_eq!(resolve_thread_count(NonZeroUsize::new(12), 32), 12);
     }
 }

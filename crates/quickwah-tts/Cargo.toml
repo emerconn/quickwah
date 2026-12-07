@@ -14,11 +14,8 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive", "env"] }
-rayon = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tts-engine = { path = "../tts-engine" }
 wyoming = { path = "../wyoming" }
 

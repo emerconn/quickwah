@@ -1,6 +1,6 @@
 [package]
 name = "quickwah"
-description = "Pure-Rust Wyoming Protocol STT server powered by Cactus Whistle"
+description = "Pure-Rust local voice assistant suite (Wyoming STT, Conversation Agent, Wyoming TTS)"
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -12,18 +12,74 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["all"]
+stt = [
+    "dep:arc-swap",
+    "dep:ha-client",
+    "dep:serde_json",
+    "dep:whistle-engine",
+    "dep:wyoming",
+]
+agent = [
+    "dep:arc-swap",
+    "dep:ha-client",
+    "dep:needle-engine",
+    "dep:quickwah-agent",
+]
+tts = [
+    "dep:quickwah-tts",
+    "dep:tts-engine",
+    "dep:wyoming",
+]
+all = ["stt", "agent", "tts"]
+
+[[bin]]
+name = "quickwah-stt"
+path = "src/bin/quickwah-stt.rs"
+required-features = ["stt"]
+
+[[bin]]
+name = "quickwah-agent"
+path = "src/bin/quickwah-agent.rs"
+required-features = ["agent"]
+
+[[bin]]
+name = "quickwah-tts"
+path = "src/bin/quickwah-tts.rs"
+required-features = ["tts"]
+
+[[bin]]
+name = "quickwah"
+path = "src/bin/quickwah.rs"
+required-features = ["stt", "agent", "tts"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+required-features = ["stt"]
+
+[[test]]
+name = "all_in_one"
+path = "tests/all_in_one.rs"
+required-features = ["stt", "agent", "tts"]
+
 [dependencies]
 anyhow = "1"
-arc-swap = "1"
+arc-swap = { version = "1", optional = true }
 clap = { version = "4", features = ["derive", "env"] }
-ha-client = { path = "../ha-client" }
+ha-client = { path = "../ha-client", optional = true }
+needle-engine = { path = "../needle-engine", optional = true }
+quickwah-agent = { path = "../quickwah-agent", optional = true }
+quickwah-tts = { path = "../quickwah-tts", optional = true }
 rayon = "1"
-serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-whistle-engine = { path = "../whistle-engine" }
-wyoming = { path = "../wyoming" }
+tts-engine = { path = "../tts-engine", optional = true }
+whistle-engine = { path = "../whistle-engine", optional = true }
+wyoming = { path = "../wyoming", optional = true }
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }

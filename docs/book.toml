@@ -1,6 +1,6 @@
 [book]
 title = "quickwah"
-description = "The fastest & lightest Wyoming STT, powered by Cactus Whistle"
+description = "Ultra-lean, pure-Rust local voice assistant suite for Home Assistant (STT, Conversation Agent, TTS)"
 authors = ["Emerson Connelly"]
 language = "en"
 src = "src"
