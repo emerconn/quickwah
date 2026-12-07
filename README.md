@@ -4,18 +4,17 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 ## Why quickwah?
 
-`quickwah` runs **entirely on the CPU**—no GPU required. Compared to `faster-whisper` (OpenAI's Whisper), it runs much faster using far fewer resources, making it easy to host on low-end hardware:
+`quickwah` runs **entirely on CPU**, no GPU required. Compared to `faster-whisper` (OpenAI's Whisper), it runs much faster using far fewer resources, making it easy to host on low-end hardware:
 
-- **CPU-only** (no GPU, CUDA, or hardware accelerator passthrough needed)
-- **7–70× faster** transcription (`0.08–0.11s` for a typical 3.75s voice command)
-- **~6–15× less memory** (`32–53 MiB` RAM)
-- **~40× smaller container image** (`19.9 MB` `FROM scratch` with `whistle.cact` baked in)
+- **7–70× faster** transcription (`0.08–0.11s` for a 3.75s voice command)
+- **~40× smaller container image** (`20MB` with model baked in)
 - **6–75× less CPU per command** (`0.24–0.33 CPU-s`)
+- **~6–15× less memory** (`32–53 MiB` RAM)
 
 ## Key Features
 
-- **Tiny & self-contained**: ~20 MB Docker image with the model built in—no GPU required.
-- **Runs on any CPU**: Fast on low-power NAS boxes, Raspberry Pis, and mini-PCs alike.
+- **Tiny & self-contained**: 20MB Docker image with `whistle.cact` model included.
+- **CPU-only**: Fast on low-end devices—no GPU, CUDA, or hardware accelerator passthrough needed.
 - **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
 - **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
 - **7 languages**: English, German, French, Spanish, Italian, Dutch, and Polish.
@@ -24,12 +23,12 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 Typical CPU-only performance on low-power hardware for a ~3.75s voice command:
 
-| Server | Latency | CPU-s | Image | Memory | Stream | HA Bias |
+| Server | Latency | Image | CPU-s | Memory | Stream | HA Bias |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`quickwah`**<br>`v0.5.0` | **0.08–0.11s** | **0.24–0.33** | **19.9&nbsp;MB** | **32–53&nbsp;MiB** | ✅ | ✅ |
-| `arpena/whistle-wyoming`<br>`0.3.0` | 2.15s<br>(19× slower) | 6.43 | 184&nbsp;MB | 48–64&nbsp;MiB | ❌ | ✅ |
-| `faster-whisper`<br>`tiny-int8` | ~0.8–1.5s<br>(7–13× slower) | ~2–5 | ~0.8–1.5&nbsp;GB | ~200–350&nbsp;MiB | ❌ | ❌ |
-| `faster-whisper`<br>`small-int8` | ~3–8s<br>(27–71× slower) | ~10–25 | ~0.8–1.5&nbsp;GB | ~500–800&nbsp;MiB | ❌ | ❌ |
+| **`quickwah`**<br>`v0.5.0` | **0.08–0.11s** | **19.9&nbsp;MB** | **0.24–0.33** | **32–53&nbsp;MiB** | ✅ | ✅ |
+| `arpena/whistle-wyoming`<br>`0.3.0` | 2.15s<br>(19× slower) | 184&nbsp;MB | 6.43 | 48–64&nbsp;MiB | ❌ | ✅ |
+| `faster-whisper`<br>`tiny-int8` | ~0.8–1.5s<br>(7–13× slower) | ~0.8–1.5&nbsp;GB | ~2–5 | ~200–350&nbsp;MiB | ❌ | ❌ |
+| `faster-whisper`<br>`small-int8` | ~3–8s<br>(27–71× slower) | ~0.8–1.5&nbsp;GB | ~10–25 | ~500–800&nbsp;MiB | ❌ | ❌ |
 
 See full benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
 
@@ -57,6 +56,6 @@ Full documentation is published at **[emerconn.github.io/quickwah](https://emerc
 
 - [Installation](https://emerconn.github.io/quickwah/installation.html) — Deploy with Docker Compose, Docker CLI, Kubernetes, or build a static binary from source.
 - [Usage & Configuration](https://emerconn.github.io/quickwah/usage.html) — Connect to Home Assistant and configure flags, streaming, and keyword biasing.
-- [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Detailed latency, CPU, memory, and layer-scaling results on NAS and desktop CPUs.
+- [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Detailed latency, CPU, memory, and layer-scaling results on low-end and high-end CPUs.
 - [Technical Specification](https://emerconn.github.io/quickwah/whistle-spec.html) — Byte-level `.cact` format, quantization, and inference details.
 - [Changelog](https://emerconn.github.io/quickwah/changelog.html) — Release history.
