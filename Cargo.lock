@@ -681,12 +681,16 @@ dependencies = [
  "clap",
  "futures-util",
  "ha-client",
+ "needle-engine",
+ "quickwah-agent",
+ "quickwah-tts",
  "rayon",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "tts-engine",
  "whistle-engine",
  "wyoming",
 ]
@@ -695,13 +699,10 @@ dependencies = [
 name = "quickwah-agent"
 version = "0.5.0"
 dependencies = [
- "anyhow",
  "arc-swap",
- "clap",
  "ha-client",
  "httparse",
  "needle-engine",
- "rayon",
  "serde",
  "serde_json",
  "thiserror",
@@ -715,12 +716,9 @@ name = "quickwah-tts"
 version = "0.5.0"
 dependencies = [
  "anyhow",
- "clap",
- "rayon",
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "tts-engine",
  "wyoming",
 ]
