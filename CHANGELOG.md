@@ -1,5 +1,64 @@
 # Changelog
 
+## [0.6.0](https://github.com/emerconn/quickwah/compare/v0.5.0...v0.6.0) (2026-12-07)
+
+
+### Features
+
+* **agent:** implement HA Conversation Agent (quickwah-agent) ([#116](https://github.com/emerconn/quickwah/issues/116)) ([#124](https://github.com/emerconn/quickwah/issues/124)) ([903b0d5](https://github.com/emerconn/quickwah/commit/903b0d5e3ac92da2b3f6cb54efb2e18c4402467d))
+* extract cact-core crate and add hada_mlp 768-&gt;1024 kernels ([#114](https://github.com/emerconn/quickwah/issues/114)) ([2e273ee](https://github.com/emerconn/quickwah/commit/2e273ee63b0d3b6567e0006a98bbfbf4622947a4))
+* multi-target packaging, all-in-one suite, and low-end benchmarks ([#127](https://github.com/emerconn/quickwah/issues/127)) ([05dce5c](https://github.com/emerconn/quickwah/commit/05dce5cfcb5c5cec3dd64134f9a465082955f8b6))
+* **needle-engine:** implement pure-Rust Needle 3 inference engine ([#115](https://github.com/emerconn/quickwah/issues/115)) ([#122](https://github.com/emerconn/quickwah/issues/122)) ([7303c32](https://github.com/emerconn/quickwah/commit/7303c32e431d7f28823ee6877510ecf8cf4959e0))
+* **tts:** implement pure-Rust KittenTTS 2 (Nano & Pico) engine and quickwah-tts ([#117](https://github.com/emerconn/quickwah/issues/117)) ([#125](https://github.com/emerconn/quickwah/issues/125)) ([ca2eac7](https://github.com/emerconn/quickwah/commit/ca2eac74667ee41ef4f902fb9d640d2f2f7de7de))
+
+
+### Bug Fixes
+
+* **deps:** update cargo dependencies (non-major) ([#108](https://github.com/emerconn/quickwah/issues/108)) ([d6653bd](https://github.com/emerconn/quickwah/commit/d6653bddd7719bffe9f1d732062a343df9affb81))
+
+
+### Documentation
+
+* add end-to-end voice pipeline architecture and roadmap ([#106](https://github.com/emerconn/quickwah/issues/106)) ([9f5dd73](https://github.com/emerconn/quickwah/commit/9f5dd738e628224ae0f056dac9ddd9a6773eadd6))
+* add mdBook documentation site and GitHub Pages workflow ([#83](https://github.com/emerconn/quickwah/issues/83)) ([0a38823](https://github.com/emerconn/quickwah/commit/0a38823d7e10a77d11ade889be0ca86d6cff6fe5))
+* add Needle 3 technical spec and update workspace roadmap ([#110](https://github.com/emerconn/quickwah/issues/110)) ([052386f](https://github.com/emerconn/quickwah/commit/052386fd060f543ad8e6791c12caf1a80ec1ffe2))
+* add rapid-development warning banner to README and docs ([#113](https://github.com/emerconn/quickwah/issues/113)) ([14c4348](https://github.com/emerconn/quickwah/commit/14c43481e438b15b6ac0b6d3cb23c45c51334bbd))
+* finalize quickwah naming and feature-gated bin targets ([#112](https://github.com/emerconn/quickwah/issues/112)) ([ecad9e4](https://github.com/emerconn/quickwah/commit/ecad9e4631b3c39c9c666e39c6a63b013a018232))
+* link architecture roadmap to GitHub tracking issues ([#121](https://github.com/emerconn/quickwah/issues/121)) ([1c4555c](https://github.com/emerconn/quickwah/commit/1c4555c24ae164be0f84393eb18b1982e310b0ba))
+* move Benchmarks above Quick Start in README ([#88](https://github.com/emerconn/quickwah/issues/88)) ([dce668d](https://github.com/emerconn/quickwah/commit/dce668d868df666643ca026922fadcdf8f5f078a))
+* move Benchmarks section above Quick Start in README ([dce668d](https://github.com/emerconn/quickwah/commit/dce668d868df666643ca026922fadcdf8f5f078a))
+* move CPU-only bullet to Key Features ([#103](https://github.com/emerconn/quickwah/issues/103)) ([62d8e22](https://github.com/emerconn/quickwah/commit/62d8e22b7838eafbceaddb3885e8f6da96e5c273))
+* note CPU-only execution under Why quickwah ([#102](https://github.com/emerconn/quickwah/issues/102)) ([bd9c9c3](https://github.com/emerconn/quickwah/commit/bd9c9c36ceb3402cbf2806c34ecd04270e8d8e6a))
+* note Whistle and Needle fine-tuning as future optimizations ([#111](https://github.com/emerconn/quickwah/issues/111)) ([fd7bce6](https://github.com/emerconn/quickwah/commit/fd7bce622112ba8b442fd4be11a0dd2095297854))
+* remove unused docs/src/changelog.md stub ([#101](https://github.com/emerconn/quickwah/issues/101)) ([f625495](https://github.com/emerconn/quickwah/commit/f625495f38a525b7f0940db35811ec82aa8feb4e))
+* show versions with dates only in changelog sidebar ([#100](https://github.com/emerconn/quickwah/issues/100)) ([0526ec2](https://github.com/emerconn/quickwah/commit/0526ec23deaf2214232ba6884fec746434cea749))
+* simplify README and align with mdBook overview ([#86](https://github.com/emerconn/quickwah/issues/86)) ([daa4054](https://github.com/emerconn/quickwah/commit/daa40549afe182fdeb7ff9007af9b5cc7050f4d9))
+* simplify README intro and Key Features ([#87](https://github.com/emerconn/quickwah/issues/87)) ([5ce6f78](https://github.com/emerconn/quickwah/commit/5ce6f7834e96da2edeff8943a61f67774cb73c68))
+* specify wake word and TTS choices in architecture roadmap ([#107](https://github.com/emerconn/quickwah/issues/107)) ([3791c0e](https://github.com/emerconn/quickwah/commit/3791c0eccddb2f6e0cc25653b9799f8191b4d676))
+* tighten Why quickwah intro line in README ([#89](https://github.com/emerconn/quickwah/issues/89)) ([0d2d995](https://github.com/emerconn/quickwah/commit/0d2d995b7261307a1d8b41c00effc87e0a705ba0))
+
+
+### CI
+
+* enable color logs for Renovate, Opengrep, and CI tools ([#93](https://github.com/emerconn/quickwah/issues/93)) ([0343ea7](https://github.com/emerconn/quickwah/commit/0343ea71a2df32fa4c70175708ec13e3b4824ac7))
+* exclude Opengrep Rust unsafe-usage rule ([#97](https://github.com/emerconn/quickwah/issues/97)) ([c1e8986](https://github.com/emerconn/quickwah/commit/c1e89862232183fe9b7e4c40d2dcafa7a0953a08))
+* pass workflow expressions via env and use self-repository action syntax ([#96](https://github.com/emerconn/quickwah/issues/96)) ([1cce9ad](https://github.com/emerconn/quickwah/commit/1cce9adf600be1a07fb8aa80632aba939e71c5f3))
+* pin all GitHub Actions to commit SHAs ([#92](https://github.com/emerconn/quickwah/issues/92)) ([4465781](https://github.com/emerconn/quickwah/commit/446578156622cdfb471d52544d545f1b0d1dd851))
+* replace CodeQL with Opengrep and Zizmor (~3m 35s saved) ([#91](https://github.com/emerconn/quickwah/issues/91)) ([47221f3](https://github.com/emerconn/quickwah/commit/47221f377f00b986a3cc11769aefca388a130d80))
+* revert release-please to default changelog generator ([#105](https://github.com/emerconn/quickwah/issues/105)) ([897262f](https://github.com/emerconn/quickwah/commit/897262fdc4a54280abe212f2a355e450afada9ae))
+* run Renovate at 6am CT and align lock file maintenance schedule ([#99](https://github.com/emerconn/quickwah/issues/99)) ([3d0b9a8](https://github.com/emerconn/quickwah/commit/3d0b9a8e52fd389712620d048220cb219271de1f))
+* scope GitHub Pages workflow permissions to jobs ([#94](https://github.com/emerconn/quickwah/issues/94)) ([77c4c6e](https://github.com/emerconn/quickwah/commit/77c4c6e437eabe31d12ceea6c60e7168e0cd6e66))
+* standardize step names and use native cargo-deny/mdbook (~34s saved) ([#98](https://github.com/emerconn/quickwah/issues/98)) ([9283c3e](https://github.com/emerconn/quickwah/commit/9283c3e48a34b5ac591b80b8db363c77e650376f))
+* use GitHub changelog generator in release-please ([#104](https://github.com/emerconn/quickwah/issues/104)) ([c2aab84](https://github.com/emerconn/quickwah/commit/c2aab8475e61ba30db8426a2ebab1ce0fbf0e20c))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#109](https://github.com/emerconn/quickwah/issues/109)) ([da54ad8](https://github.com/emerconn/quickwah/commit/da54ad84c916fcf3c843107dd0c9f9c205aaad70))
+* **deps:** lock file maintenance ([#90](https://github.com/emerconn/quickwah/issues/90)) ([70092d2](https://github.com/emerconn/quickwah/commit/70092d24c8754b85c329289ec47cd9832fd49f46))
+* **deps:** update rust crate serde_json to v1.0.156 ([#85](https://github.com/emerconn/quickwah/issues/85)) ([f45a35c](https://github.com/emerconn/quickwah/commit/f45a35c6f2296ee9fdc8d343e302d89d6a9e9fdf))
+* **docker:** pin base image digests and suppress Opengrep false positives ([#95](https://github.com/emerconn/quickwah/issues/95)) ([84cbb1f](https://github.com/emerconn/quickwah/commit/84cbb1ff5829f049743ad5a6deb9676f0805e540))
+
 ## [0.5.0](https://github.com/emerconn/quickwah/compare/v0.4.2...v0.5.0) (2026-12-06)
 
 
