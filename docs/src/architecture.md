@@ -107,3 +107,11 @@ Both deployment models will be published as multi-arch (`linux/amd64` baseline x
 4. **HA Conversation Agent** — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
 5. **TTS (`tts-engine`)** — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
 6. **Multi-target packaging & optional rebrand** — Ship standalone + all-in-one `FROM scratch` images while preserving backwards compatibility for existing STT image users.
+
+## Potential Future Optimizations
+
+> **Deferred:** Only pursue these once the entire end-to-end voice stack is built and running smoothly on low-end hardware.
+
+- **Fine-tuning Whistle** ([Fine-tuning Whistle guide](https://cactuscompute.com/blog/finetuning-whistle)): Adapt Whistle to smart-home command phrasing, far-field/noisy room acoustics, accents, and domain vocabulary beyond runtime keyword biasing.
+- **Fine-tuning Needle 3** ([Fine-tuning Needle guide](https://cactuscompute.com/blog/finetuning-needle)): Fine-tune Needle 3 specifically on Home Assistant Assist tool schemas (`HassTurnOn`, `HassLightSet`, `HassClimateSetTemperature`, multi-step requests, and refusals) to improve accuracy—and potentially run reliably at **smaller, faster ladder depths** (e.g., `L=8` or `L=12`) on Raspberry Pi / Celeron CPUs.
+- **Zero runtime changes**: Merged LoRA adapters re-export to the exact same `0x05E12A84` `.cact` binary format (including pre-sliced archives via `cactus build --layers N`), so fine-tuned models drop straight into our existing pure-Rust engines without code changes.
