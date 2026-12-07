@@ -6,7 +6,7 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 ## Why quickwah?
 
-`quickwah` runs **entirely on the CPU**—no GPU required. Compared to `faster-whisper` on low-power CPUs (such as an Intel Celeron J4125 NAS or Raspberry Pi-class hardware), `quickwah` delivers:
+`quickwah` runs **entirely on CPU**, no GPU required. Compared to `faster-whisper` on low-power CPUs (such as an Intel Celeron J4125 NAS or Raspberry Pi-class hardware), `quickwah` delivers:
 
 - **7–70× faster** transcription (`0.08–0.11s` for a typical 3.75s voice command)
 - **~6–15× less memory** (`32–53 MiB` RSS)
