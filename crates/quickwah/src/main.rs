@@ -18,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 use whistle_engine::{
     Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, StreamConfig, WhistleModel,
 };
+use wyoming::wait_for_shutdown_signal;
 
 /// Minimum allowed interim streaming decode interval in milliseconds.
 const MIN_STREAM_INTERVAL_MS: u64 = 250;
@@ -251,35 +252,6 @@ async fn main() -> Result<()> {
     }
 
     server_res
-}
-
-async fn wait_for_shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            warn!(error = %err, "failed to install Ctrl+C handler");
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                sigterm.recv().await;
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => info!("received SIGINT"),
-        () = terminate => info!("received SIGTERM"),
-    }
 }
 
 #[cfg(test)]

@@ -4,21 +4,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
-};
+use serde_json::{Map, Value};
+use tokio::io::{AsyncWrite, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use whistle_engine::{
     InferenceWorkspace, KeywordAutomaton, Language, StreamConfig, StreamDelta, StreamSession,
     TranscribeOptions, Transcript, WhistleError, WhistleModel,
 };
+use wyoming::{AsrModel, AsrProgram, Attribution, Info};
+pub use wyoming::{AudioFormat, WyomingEvent, parse_wyoming_uri, read_event, write_event};
 
 /// Target audio sample rate expected by Cactus Whistle (16 kHz).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -33,285 +31,40 @@ pub const MAX_AUDIO_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 /// Shorter clips return an empty transcript without invoking the model.
 pub const MIN_AUDIO_SAMPLES: usize = 1_600;
 
-/// Maximum allowed length for an incoming Wyoming JSON header line (1 MiB).
-const MAX_HEADER_LINE_BYTES: usize = 1024 * 1024;
-
-/// Maximum allowed `data_length` for an incoming Wyoming event (1 MiB).
-const MAX_DATA_LENGTH: usize = 1024 * 1024;
-
-/// Maximum allowed `payload_length` for a single Wyoming event (16 MiB).
-const MAX_PAYLOAD_LENGTH: usize = 16 * 1024 * 1024;
-
-/// Wyoming protocol event consisting of a type, JSON data map, and optional binary payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WyomingEvent {
-    /// Event type name (e.g. `"describe"`, `"info"`, `"audio-chunk"`, `"transcript"`).
-    pub event_type: String,
-    /// Optional protocol version string.
-    pub version: Option<String>,
-    /// Merged JSON metadata object (inline `data` + `data_length` payload).
-    pub data: Map<String, Value>,
-    /// Optional binary payload bytes.
-    pub payload: Vec<u8>,
-}
-
-impl WyomingEvent {
-    /// Creates a new event with empty data and no payload.
-    #[must_use]
-    pub fn new(event_type: impl Into<String>) -> Self {
-        Self {
-            event_type: event_type.into(),
-            version: None,
-            data: Map::new(),
-            payload: Vec::new(),
-        }
-    }
-
-    /// Creates a new event with the provided JSON object map.
-    #[must_use]
-    pub fn with_data(event_type: impl Into<String>, data: Map<String, Value>) -> Self {
-        Self {
-            event_type: event_type.into(),
-            version: None,
-            data,
-            payload: Vec::new(),
-        }
-    }
-
-    /// Creates a new event with JSON data and binary payload.
-    #[must_use]
-    pub fn with_data_and_payload(
-        event_type: impl Into<String>,
-        data: Map<String, Value>,
-        payload: Vec<u8>,
-    ) -> Self {
-        Self {
-            event_type: event_type.into(),
-            version: None,
-            data,
-            payload,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct WireHeaderIn {
-    #[serde(rename = "type")]
-    event_type: String,
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    data: Option<Value>,
-    #[serde(default)]
-    data_length: Option<usize>,
-    #[serde(default)]
-    payload_length: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-struct WireHeaderOut<'a> {
-    #[serde(rename = "type")]
-    event_type: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<&'a Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_length: Option<usize>,
-}
-
-/// Reads a single Wyoming event from an async buffered reader.
-///
-/// Returns `Ok(None)` on clean EOF before the next event header.
-pub async fn read_event<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<WyomingEvent>> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .context("failed to read Wyoming event header line")?;
-        if n == 0 {
-            return Ok(None);
-        }
-        if line.len() > MAX_HEADER_LINE_BYTES {
-            bail!(
-                "Wyoming header line exceeds limit ({} > {MAX_HEADER_LINE_BYTES} bytes)",
-                line.len()
-            );
-        }
-        if !line.trim().is_empty() {
-            break;
-        }
-    }
-
-    let header: WireHeaderIn =
-        serde_json::from_str(line.trim()).context("failed to parse Wyoming header JSON")?;
-
-    let mut data = match header.data {
-        Some(Value::Object(map)) => map,
-        Some(Value::Null) | None => Map::new(),
-        Some(other) => bail!("expected JSON object for Wyoming `data`, got {other}"),
-    };
-
-    if let Some(data_len) = header.data_length.filter(|&len| len > 0) {
-        if data_len > MAX_DATA_LENGTH {
-            bail!("Wyoming data_length exceeds limit ({data_len} > {MAX_DATA_LENGTH} bytes)");
-        }
-        let mut data_buf = vec![0u8; data_len];
-        reader
-            .read_exact(&mut data_buf)
-            .await
-            .context("failed to read Wyoming additional data bytes")?;
-        let extra: Value = serde_json::from_slice(&data_buf)
-            .context("failed to parse Wyoming additional data JSON")?;
-        match extra {
-            Value::Object(extra_map) => {
-                for (k, v) in extra_map {
-                    data.insert(k, v);
-                }
-            }
-            other => bail!("expected JSON object for Wyoming additional data, got {other}"),
-        }
-    }
-
-    let payload = if let Some(payload_len) = header.payload_length.filter(|&len| len > 0) {
-        if payload_len > MAX_PAYLOAD_LENGTH {
-            bail!(
-                "Wyoming payload_length exceeds limit ({payload_len} > {MAX_PAYLOAD_LENGTH} bytes)"
-            );
-        }
-        let mut buf = vec![0u8; payload_len];
-        reader
-            .read_exact(&mut buf)
-            .await
-            .context("failed to read Wyoming payload bytes")?;
-        buf
-    } else {
-        Vec::new()
-    };
-
-    Ok(Some(WyomingEvent {
-        event_type: header.event_type,
-        version: header.version,
-        data,
-        payload,
-    }))
-}
-
-/// Writes a single Wyoming event to an async writer and flushes it.
-pub async fn write_event<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    event: &WyomingEvent,
-) -> Result<()> {
-    let header = WireHeaderOut {
-        event_type: &event.event_type,
-        version: event.version.as_deref(),
-        data: (!event.data.is_empty()).then_some(&event.data),
-        payload_length: (!event.payload.is_empty()).then_some(event.payload.len()),
-    };
-
-    let mut header_bytes =
-        serde_json::to_vec(&header).context("failed to serialize Wyoming header")?;
-    header_bytes.push(b'\n');
-
-    writer
-        .write_all(&header_bytes)
-        .await
-        .context("failed to write Wyoming header")?;
-
-    if !event.payload.is_empty() {
-        writer
-            .write_all(&event.payload)
-            .await
-            .context("failed to write Wyoming payload")?;
-    }
-
-    writer
-        .flush()
-        .await
-        .context("failed to flush Wyoming writer")?;
-
-    Ok(())
-}
-
-/// Parses a `tcp://host:port` Wyoming bind URI and returns the `host:port` bind address.
-pub fn parse_wyoming_uri(uri: &str) -> Result<String> {
-    let trimmed = uri.trim();
-    let addr = trimmed.strip_prefix("tcp://").ok_or_else(|| {
-        anyhow!("unsupported Wyoming URI `{trimmed}`: expected `tcp://host:port`")
-    })?;
-
-    if addr.is_empty() || addr.contains('/') {
-        bail!("invalid Wyoming TCP address in URI `{trimmed}`");
-    }
-
-    // Validate that a port separator is present (handling IPv6 `[::]:port` and IPv4/host `host:port`).
-    let port_part = if let Some(rest) = addr.strip_prefix('[') {
-        let Some((_, after_bracket)) = rest.split_once("]:") else {
-            bail!("invalid IPv6 Wyoming URI `{trimmed}`: expected `tcp://[addr]:port`");
-        };
-        after_bracket
-    } else {
-        let Some((host, port)) = addr.rsplit_once(':') else {
-            bail!("missing port in Wyoming URI `{trimmed}`: expected `tcp://host:port`");
-        };
-        if host.is_empty() {
-            bail!("missing host in Wyoming URI `{trimmed}`");
-        }
-        port
-    };
-
-    let _port: u16 = port_part
-        .parse()
-        .with_context(|| format!("invalid TCP port `{port_part}` in Wyoming URI `{trimmed}`"))?;
-
-    Ok(addr.to_owned())
-}
-
 /// Builds the Wyoming `info` response event advertising the Cactus Whistle ASR service.
 #[must_use]
 pub fn build_info_event(supports_transcript_streaming: bool) -> WyomingEvent {
-    let languages: Vec<Value> = Language::ALL
+    let languages: Vec<String> = Language::ALL
         .iter()
-        .map(|lang| Value::String(lang.code().to_owned()))
+        .map(|lang| lang.code().to_owned())
         .collect();
-    let version = env!("CARGO_PKG_VERSION");
-
-    let info_val = json!({
-        "asr": [
-            {
-                "name": "whistle",
-                "description": "Cactus Whistle pure-Rust speech-to-text",
-                "attribution": {
-                    "name": "Cactus Compute",
-                    "url": "https://huggingface.co/Cactus-Compute/whistle"
-                },
-                "installed": true,
-                "version": version,
-                "models": [
-                    {
-                        "name": "whistle",
-                        "description": "Cactus Whistle multilingual ASR (whistle.cact)",
-                        "attribution": {
-                            "name": "Cactus Compute",
-                            "url": "https://huggingface.co/Cactus-Compute/whistle"
-                        },
-                        "installed": true,
-                        "languages": languages,
-                        "version": version
-                    }
-                ],
-                "supports_transcript_streaming": supports_transcript_streaming
-            }
-        ]
-    });
-
-    let Value::Object(data) = info_val else {
-        unreachable!("json! object literal always produces Value::Object");
+    let version = env!("CARGO_PKG_VERSION").to_owned();
+    let attribution = Attribution {
+        name: "Cactus Compute".to_owned(),
+        url: "https://huggingface.co/Cactus-Compute/whistle".to_owned(),
     };
 
-    WyomingEvent::with_data("info", data)
+    let info = Info {
+        asr: vec![AsrProgram {
+            name: "whistle".to_owned(),
+            description: "Cactus Whistle pure-Rust speech-to-text".to_owned(),
+            attribution: attribution.clone(),
+            installed: true,
+            version: Some(version.clone()),
+            models: vec![AsrModel {
+                name: "whistle".to_owned(),
+                description: "Cactus Whistle multilingual ASR (whistle.cact)".to_owned(),
+                attribution,
+                installed: true,
+                languages,
+                version: Some(version),
+            }],
+            supports_transcript_streaming,
+        }],
+        tts: Vec::new(),
+    };
+
+    info.to_event()
 }
 
 fn insert_optional_metadata(
@@ -827,98 +580,12 @@ impl<T: Transcriber> ServerState<T> {
 pub async fn run_server<T: Transcriber>(
     listener: TcpListener,
     state: Arc<ServerState<T>>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut connections = JoinSet::new();
-
-    loop {
-        tokio::select! {
-            accept_res = listener.accept() => {
-                match accept_res {
-                    Ok((stream, peer_addr)) => {
-                        let conn_state = Arc::clone(&state);
-                        connections.spawn(async move {
-                            debug!(peer = %peer_addr, "accepted Wyoming TCP connection");
-                            if let Err(err) = handle_connection(stream, conn_state).await {
-                                warn!(peer = %peer_addr, error = %err, "Wyoming connection error");
-                            }
-                            debug!(peer = %peer_addr, "closed Wyoming TCP connection");
-                        });
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "failed to accept TCP connection");
-                    }
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    info!("shutdown signal received, stopping accept loop");
-                    break;
-                }
-            }
-        }
-
-        // Reap finished connection tasks to avoid unbounded JoinSet growth.
-        while connections.try_join_next().is_some() {}
-    }
-
-    // Drain active connections gracefully on shutdown.
-    while connections.join_next().await.is_some() {}
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-struct AudioFormat {
-    rate: u32,
-    width: u16,
-    channels: u16,
-}
-
-impl Default for AudioFormat {
-    fn default() -> Self {
-        Self {
-            rate: TARGET_SAMPLE_RATE,
-            width: 2,
-            channels: 1,
-        }
-    }
-}
-
-impl AudioFormat {
-    fn from_data(data: &Map<String, Value>, fallback: Self) -> Self {
-        let rate = data
-            .get("rate")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(fallback.rate);
-        let width = data
-            .get("width")
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(fallback.width);
-        let channels = data
-            .get("channels")
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(fallback.channels);
-
-        Self {
-            rate,
-            width,
-            channels,
-        }
-    }
-
-    fn max_buffer_bytes(self) -> usize {
-        let bytes_per_sec = u64::from(self.rate) * u64::from(self.width) * u64::from(self.channels);
-        let capped = bytes_per_sec.saturating_mul(MAX_AUDIO_SECONDS);
-        usize::try_from(capped)
-            .unwrap_or(MAX_AUDIO_BUFFER_BYTES)
-            .min(MAX_AUDIO_BUFFER_BYTES)
-    }
+    wyoming::run_tcp_server(listener, shutdown, move |stream, _peer| {
+        handle_connection(stream, Arc::clone(&state))
+    })
+    .await
 }
 
 /// Maximum number of normalized 16 kHz samples buffered in `pending_pcm` while
@@ -1403,7 +1070,7 @@ fn append_batch_audio_chunk(
     fmt: AudioFormat,
     truncated_warned: &mut bool,
 ) {
-    let max_bytes = fmt.max_buffer_bytes();
+    let max_bytes = fmt.max_buffer_bytes(MAX_AUDIO_SECONDS, MAX_AUDIO_BUFFER_BYTES);
     let remaining = max_bytes.saturating_sub(audio_buf.len());
     if remaining == 0 {
         if !*truncated_warned {
@@ -1737,6 +1404,7 @@ async fn transcribe_utterance<T: Transcriber>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tokio::io::BufReader;
 
     #[test]
