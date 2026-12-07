@@ -181,7 +181,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # =============================================================================
 FROM scratch AS stt-base
 
-LABEL org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
+LABEL org.opencontainers.image.title="quickwah-stt" \
+      org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
       org.opencontainers.image.description="The fastest & lightest Wyoming STT, powered by Cactus Whistle" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
@@ -213,7 +214,8 @@ COPY --from=builder-stt --chmod=0755 /out/quickwah-stt /quickwah-stt
 # =============================================================================
 FROM scratch AS agent-base
 
-LABEL org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
+LABEL org.opencontainers.image.title="quickwah-agent" \
+      org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
       org.opencontainers.image.description="Pure-Rust Home Assistant Conversation Agent powered by Cactus Needle 3" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
@@ -245,7 +247,8 @@ COPY --from=builder-agent --chmod=0755 /out/quickwah-agent /quickwah-agent
 # =============================================================================
 FROM scratch AS tts-base
 
-LABEL org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
+LABEL org.opencontainers.image.title="quickwah-tts" \
+      org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
       org.opencontainers.image.description="Pure-Rust Wyoming TTS server powered by KittenTTS 2" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
@@ -274,7 +277,8 @@ COPY --from=builder-tts --chmod=0755 /out/quickwah-tts /quickwah-tts
 # =============================================================================
 FROM scratch AS all-base
 
-LABEL org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
+LABEL org.opencontainers.image.title="quickwah-all" \
+      org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
       org.opencontainers.image.description="All-in-one pure-Rust Home Assistant voice suite (Whistle STT + Needle 3 Agent + KittenTTS 2)" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 

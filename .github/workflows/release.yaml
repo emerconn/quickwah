@@ -52,9 +52,9 @@ jobs:
           else
             VERSION="v0.0.0-${GITHUB_SHA::7}"
           fi
-          IMAGE_NAME="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          IMAGE_PREFIX="${REGISTRY}/${GITHUB_REPOSITORY,,}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "image_name=${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "image_prefix=${IMAGE_PREFIX}" >> "${GITHUB_OUTPUT}"
 
       - name: Install musl-tools
         run: |
@@ -164,7 +164,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             PREBUILT_BIN=dist/quickwah-stt
-          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-stt,push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
           cache-from: type=gha,scope=release-stt-${{ matrix.arch }}
@@ -178,7 +178,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             PREBUILT_BIN=dist/quickwah-agent
-          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-agent,push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
           cache-from: type=gha,scope=release-agent-${{ matrix.arch }}
@@ -192,7 +192,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             PREBUILT_BIN=dist/quickwah-tts
-          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-tts,push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
           cache-from: type=gha,scope=release-tts-${{ matrix.arch }}
@@ -206,7 +206,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             PREBUILT_BIN=dist/quickwah-all
-          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.meta.outputs.image_prefix }}-all,push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
           cache-from: type=gha,scope=release-all-${{ matrix.arch }}
@@ -262,7 +262,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE_NAME="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          IMAGE_PREFIX="${REGISTRY}/${GITHUB_REPOSITORY,,}"
           SHORT_SHA="${GITHUB_SHA::7}"
 
           IS_SEMVER_TAG=false
@@ -275,21 +275,23 @@ jobs:
           fi
 
           for VARIANT in stt agent tts all; do
-            TAGS=(-t "${IMAGE_NAME}:sha-${SHORT_SHA}-${VARIANT}")
+            VARIANT_IMAGE="${IMAGE_PREFIX}-${VARIANT}"
+            TAGS=(-t "${VARIANT_IMAGE}:sha-${SHORT_SHA}")
             if [[ "${IS_SEMVER_TAG}" == "true" ]]; then
               TAGS+=(
-                -t "${IMAGE_NAME}:${GITHUB_REF_NAME}-${VARIANT}"
-                -t "${IMAGE_NAME}:v${MAJOR}.${MINOR}-${VARIANT}"
+                -t "${VARIANT_IMAGE}:${GITHUB_REF_NAME}"
+                -t "${VARIANT_IMAGE}:v${MAJOR}.${MINOR}"
+                -t "${VARIANT_IMAGE}:latest"
               )
             fi
 
             SOURCES=()
             for f in "/tmp/digests/${VARIANT}"/*; do
-              SOURCES+=("${IMAGE_NAME}@sha256:$(basename "${f}")")
+              SOURCES+=("${VARIANT_IMAGE}@sha256:$(basename "${f}")")
             done
 
             docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
-            docker buildx imagetools inspect "${IMAGE_NAME}:sha-${SHORT_SHA}-${VARIANT}"
+            docker buildx imagetools inspect "${VARIANT_IMAGE}:sha-${SHORT_SHA}"
           done
 
   github-release:
