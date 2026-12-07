@@ -13,7 +13,7 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 
 ## Key Features
 
-- **Tiny & self-contained**: ~20 MB Docker image with the model built in.
+- **Tiny & self-contained**: 20MB Docker image with `whistle.cact` model included.
 - **CPU-only**: Fast on low-end devices—no GPU, CUDA, or hardware accelerator passthrough needed.
 - **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
 - **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
