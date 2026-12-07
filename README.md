@@ -1,5 +1,8 @@
 # quickwah
 
+> [!WARNING]
+> **Rapid development:** `quickwah` is evolving beyond STT into a full end-to-end, ultra-lean local voice assistant—with the same low-end, CPU-only focus. Links, container tags, and package names may change. See the [Architecture & Roadmap](https://emerconn.github.io/quickwah/architecture.html).
+
 The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text (STT) server, powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) in 100% pure Rust.
 
 ## Why quickwah?
