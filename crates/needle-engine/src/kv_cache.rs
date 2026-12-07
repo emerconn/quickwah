@@ -251,6 +251,34 @@ impl LayerKvCache {
         self.raw_v.fill(0.0);
     }
 
+    /// Copies the contents of `src` into `self`, reusing heap allocations when shapes match.
+    pub(crate) fn copy_from(&mut self, src: &Self) {
+        if self.is_global != src.is_global
+            || self.capacity != src.capacity
+            || self.num_kv_heads != src.num_kv_heads
+            || self.qk_head_dim != src.qk_head_dim
+            || self.v_head_dim != src.v_head_dim
+            || self.raw_q.len() != src.raw_q.len()
+            || self.raw_k.len() != src.raw_k.len()
+            || self.raw_v.len() != src.raw_v.len()
+        {
+            *self = src.clone();
+            return;
+        }
+        self.allocated = src.allocated;
+        self.k_q.clear();
+        self.k_q.extend_from_slice(&src.k_q);
+        self.k_scales.clear();
+        self.k_scales.extend_from_slice(&src.k_scales);
+        self.v_q.clear();
+        self.v_q.extend_from_slice(&src.v_q);
+        self.v_scales.clear();
+        self.v_scales.extend_from_slice(&src.v_scales);
+        self.raw_q.copy_from_slice(&src.raw_q);
+        self.raw_k.copy_from_slice(&src.raw_k);
+        self.raw_v.copy_from_slice(&src.raw_v);
+    }
+
     /// Total heap memory currently allocated by this layer's KV and conv buffers, in bytes.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -380,6 +408,32 @@ impl KvCache {
         }
     }
 
+    /// Overwrites `self` with a snapshot from `src`, reusing existing heap allocations where possible.
+    pub fn copy_from(&mut self, src: &Self) {
+        if self.max_seq_len != src.max_seq_len
+            || self.layers.len() != src.layers.len()
+            || self.engrams.len() != src.engrams.len()
+        {
+            *self = src.clone();
+            return;
+        }
+        self.seq_len = src.seq_len;
+        self.tokens.clear();
+        self.tokens.extend_from_slice(&src.tokens);
+        for (dst_layer, src_layer) in self.layers.iter_mut().zip(src.layers.iter()) {
+            dst_layer.copy_from(src_layer);
+        }
+        for (dst_eng, src_eng) in self.engrams.iter_mut().zip(src.engrams.iter()) {
+            if dst_eng.ring_len != src_eng.ring_len
+                || dst_eng.val_ring.len() != src_eng.val_ring.len()
+            {
+                *dst_eng = src_eng.clone();
+            } else {
+                dst_eng.val_ring.copy_from_slice(&src_eng.val_ring);
+            }
+        }
+    }
+
     /// Total heap memory currently allocated across all layers, engram rings, and token history, in bytes.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -479,6 +533,57 @@ mod tests {
             let (kq, ksc) = layer.k_head(layer.slot_for(pos), 1);
             let val = f32::from(kq[0]) * ksc;
             assert!((val - (pos + 1) as f32).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn kv_cache_copy_from_restores_prefix_and_reuses_capacity() {
+        let mut prefix = KvCache {
+            seq_len: 3,
+            max_seq_len: 32,
+            tokens: vec![2, 4, 8],
+            layers: vec![
+                LayerKvCache::new(false, 4, 12, 2, 48, 64, 3),
+                LayerKvCache::new(true, 32, 12, 2, 48, 64, 3),
+            ],
+            engrams: vec![EngramSiteCache::new(10, 16)],
+        };
+        for pos in 0..3usize {
+            let k = vec![(pos + 1) as f32; 2 * 48];
+            let v = vec![(pos + 1) as f32 * 0.25; 2 * 64];
+            prefix.layers[0].write_kv(pos, &k, &v);
+            prefix.layers[1].write_kv(pos, &k, &v);
+        }
+        prefix.layers[0].raw_q[0] = 42.0;
+        prefix.engrams[0].val_ring[0] = 7.5;
+
+        let mut working = prefix.clone();
+        // Simulate appending utterance tokens past prefix_len.
+        for pos in 3..8usize {
+            let k = vec![99.0f32; 2 * 48];
+            let v = vec![88.0f32; 2 * 64];
+            working.layers[0].write_kv(pos, &k, &v);
+            working.layers[1].write_kv(pos, &k, &v);
+            working.tokens.push(100 + pos as u32);
+        }
+        working.seq_len = 8;
+        working.layers[0].raw_q[0] = -1.0;
+        working.engrams[0].val_ring[0] = -3.0;
+
+        let cap_before = working.layers[1].k_q.capacity();
+        working.copy_from(&prefix);
+
+        assert_eq!(working.seq_len(), 3);
+        assert_eq!(working.tokens(), &[2, 4, 8]);
+        assert_eq!(working.layers[0].raw_q[0], 42.0);
+        assert_eq!(working.engrams[0].val_ring[0], 7.5);
+        assert_eq!(working.layers[1].k_q.capacity(), cap_before);
+
+        // Verify slot 0 in both local and global layers matches prefix values.
+        for (l, layer) in working.layers.iter().enumerate() {
+            let (kq, ksc) = layer.k_head(0, 0);
+            let val = f32::from(kq[0]) * ksc;
+            assert!((val - 1.0).abs() < 1e-4, "layer {l} val={val}");
         }
     }
 }

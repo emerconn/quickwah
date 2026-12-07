@@ -238,13 +238,25 @@ pub fn argmax(logits: &[f32]) -> u32 {
 ///
 /// Updates `cache` in-place. When `compute_logits` is `true`, computes the `out_vocab`-way
 /// output logits into `ws.logits()` and returns `Ok(Some(ws.logits()))`.
-#[allow(clippy::too_many_lines)]
 pub fn decode_step<'ws>(
     model: &NeedleModel,
     active_layers: &[usize],
     cache: &mut KvCache,
     token: u32,
     compute_logits: bool,
+    ws: &'ws mut DecoderWorkspace,
+) -> Result<Option<&'ws [f32]>> {
+    decode_step_inner(model, active_layers, cache, token, compute_logits, None, ws)
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_step_inner<'ws>(
+    model: &NeedleModel,
+    active_layers: &[usize],
+    cache: &mut KvCache,
+    token: u32,
+    compute_logits: bool,
+    mut cells_out: Option<&mut [f32]>,
     ws: &'ws mut DecoderWorkspace,
 ) -> Result<Option<&'ws [f32]>> {
     let archive = model.archive();
@@ -297,6 +309,9 @@ pub fn decode_step<'ws>(
     }
     for lane in 0..lanes {
         ws.stream[lane * d_model..(lane + 1) * d_model].copy_from_slice(&ws.x);
+    }
+    if let Some(cells) = cells_out.as_deref_mut() {
+        cells[..d_model].copy_from_slice(&ws.x);
     }
 
     // 2. Engram pre-computation for active engram sites only.
@@ -498,6 +513,10 @@ pub fn decode_step<'ws>(
 
         // 3d. mHC residual finish.
         mhc_finish(&mut ws.stream, &ws.x, &ws.u, &mhc_step, d_model);
+        if let Some(cells) = cells_out.as_deref_mut() {
+            let dst = &mut cells[(l + 1) * d_model..(l + 2) * d_model];
+            lane_mean(&ws.stream, lanes, d_model, dst);
+        }
     }
 
     if !compute_logits {
@@ -530,7 +549,6 @@ pub fn prefill<'ws>(
 
 /// Runs batched prompt prefill for `tokens` starting at `cache.seq_len()`, optionally skipping
 /// the final-position `lm_head` projection (e.g., when a forced `<think>` token immediately follows).
-#[allow(clippy::too_many_lines)]
 pub fn prefill_inner<'ws>(
     model: &NeedleModel,
     active_layers: &[usize],
@@ -539,11 +557,42 @@ pub fn prefill_inner<'ws>(
     compute_logits: bool,
     ws: &'ws mut DecoderWorkspace,
 ) -> Result<Option<&'ws [f32]>> {
+    prefill_inner_with_cells(
+        model,
+        active_layers,
+        cache,
+        tokens,
+        compute_logits,
+        None,
+        ws,
+    )
+}
+
+/// Runs batched prompt prefill for `tokens` starting at `cache.seq_len()`, optionally capturing
+/// per-token residual cells of shape `[tokens.len(), num_layers + 1, d_model]` into `cells_out`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn prefill_inner_with_cells<'ws>(
+    model: &NeedleModel,
+    active_layers: &[usize],
+    cache: &mut KvCache,
+    tokens: &[u32],
+    compute_logits: bool,
+    mut cells_out: Option<&mut [f32]>,
+    ws: &'ws mut DecoderWorkspace,
+) -> Result<Option<&'ws [f32]>> {
     if tokens.is_empty() {
         return Err(NeedleError::EmptyPrompt);
     }
     if tokens.len() == 1 {
-        return decode_step(model, active_layers, cache, tokens[0], compute_logits, ws);
+        return decode_step_inner(
+            model,
+            active_layers,
+            cache,
+            tokens[0],
+            compute_logits,
+            cells_out,
+            ws,
+        );
     }
 
     let archive = model.archive();
@@ -594,6 +643,7 @@ pub fn prefill_inner<'ws>(
     ws.prefill.ensure_sized(model, t_len);
 
     // 1. Token embeddings scaled by sqrt(d_model), broadcast across all 4 mHC lanes.
+    let num_rows = h.num_layers + 1;
     let emb_scale = (d_model as f32).sqrt();
     for (ti, &tok) in tokens.iter().enumerate() {
         qmat_row_float(mmap, &archive.embedding, tok as usize, &mut ws.x);
@@ -604,6 +654,10 @@ pub fn prefill_inner<'ws>(
         for lane in 0..lanes {
             ws.prefill.streams[s_base + lane * d_model..s_base + (lane + 1) * d_model]
                 .copy_from_slice(&ws.x);
+        }
+        if let Some(cells) = cells_out.as_deref_mut() {
+            let row0_base = ti * num_rows * d_model;
+            cells[row0_base..row0_base + d_model].copy_from_slice(&ws.x);
         }
     }
 
@@ -882,6 +936,15 @@ pub fn prefill_inner<'ws>(
             let u_t = &ws.prefill.u[ti * d_model..(ti + 1) * d_model];
             let stream_t = &mut ws.prefill.streams[ti * stream_dim..(ti + 1) * stream_dim];
             mhc_finish(stream_t, x_t, u_t, &ws.prefill.mhc_steps[ti], d_model);
+            if let Some(cells) = cells_out.as_deref_mut() {
+                let cell_base = (ti * num_rows + l + 1) * d_model;
+                lane_mean(
+                    stream_t,
+                    lanes,
+                    d_model,
+                    &mut cells[cell_base..cell_base + d_model],
+                );
+            }
         }
     }
 
@@ -968,6 +1031,18 @@ pub fn generate_greedy(
 }
 
 #[inline]
+fn lane_mean(stream: &[f32], lanes: usize, d_model: usize, out: &mut [f32]) {
+    let inv_lanes = 1.0 / (lanes as f32);
+    for (c, dst) in out.iter_mut().enumerate().take(d_model) {
+        let mut sum = 0.0f32;
+        for lane in 0..lanes {
+            sum += stream[lane * d_model + c];
+        }
+        *dst = sum * inv_lanes;
+    }
+}
+
+#[inline]
 fn stack_exit_logits(
     model: &NeedleModel,
     stream: &[f32],
@@ -979,15 +1054,8 @@ fn stack_exit_logits(
     let h = model.header();
     let d_model = h.d_model;
     let lanes = h.mhc_lanes;
-    let inv_lanes = 1.0 / (lanes as f32);
 
-    for (c, dst) in x_buf.iter_mut().enumerate().take(d_model) {
-        let mut sum = 0.0f32;
-        for lane in 0..lanes {
-            sum += stream[lane * d_model + c];
-        }
-        *dst = sum * inv_lanes;
-    }
+    lane_mean(stream, lanes, d_model, &mut x_buf[..d_model]);
     zc_rms_norm_inplace(x_buf, &archive.decoder_final_norm);
     quant.set(x_buf, archive.embedding.group_size);
     qmat_vec_slice(
