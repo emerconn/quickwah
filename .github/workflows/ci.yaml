@@ -89,8 +89,17 @@ jobs:
           components: clippy
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Clippy
+      - name: Run Clippy (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy (all features)
+        run: cargo clippy -p quickwah --all-targets --all-features -- -D warnings
+      - name: Check isolated feature-gated binaries
+        run: |
+          set -euo pipefail
+          cargo check --locked -p quickwah --no-default-features --features stt --bin quickwah-stt
+          cargo check --locked -p quickwah --no-default-features --features agent --bin quickwah-agent
+          cargo check --locked -p quickwah --no-default-features --features tts --bin quickwah-tts
+          cargo check --locked -p quickwah --no-default-features --features all --bin quickwah-all
 
   test-amd64:
     name: Test [AMD64]
@@ -106,8 +115,10 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run tests
+      - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run quickwah all-features tests
+        run: cargo test -p quickwah --all-features
 
   test-arm64:
     name: Test [ARM64]
@@ -123,8 +134,10 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run tests
+      - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run quickwah all-features tests
+        run: cargo test -p quickwah --all-features
 
   gitleaks:
     name: Gitleaks
@@ -159,10 +172,14 @@ jobs:
         run: cargo-deny check
 
   image-amd64:
-    name: Image [AMD64]
+    name: Image [${{ matrix.variant }} / AMD64]
     needs: changes
     if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [stt, agent, tts, all]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -173,12 +190,18 @@ jobs:
         with:
           arch: amd64
           platform: linux/amd64
+          variant: ${{ matrix.variant }}
+          target: ${{ matrix.variant }}
 
   image-arm64:
-    name: Image [ARM64]
+    name: Image [${{ matrix.variant }} / ARM64]
     needs: changes
     if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-26.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [stt, agent, tts, all]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -189,3 +212,5 @@ jobs:
         with:
           arch: arm64
           platform: linux/arm64
+          variant: ${{ matrix.variant }}
+          target: ${{ matrix.variant }}

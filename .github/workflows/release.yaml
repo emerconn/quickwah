@@ -66,40 +66,87 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build static binary
+      - name: Build static binaries
         shell: bash
         env:
           # Baseline x86-64 on amd64 (no -C target-cpu=native or global AVX flags)
-          # so the binary runs on Celeron J4125 while using runtime SIMD dispatch.
+          # so binaries run on Celeron J4125 while using runtime SIMD dispatch.
           RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
           RUST_TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.meta.outputs.version }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --bin quickwah --target "${RUST_TARGET}"
           mkdir -p dist release-assets
-          cp "target/${RUST_TARGET}/release/quickwah" dist/quickwah
-          chmod 0755 dist/quickwah
-          file dist/quickwah
-          file dist/quickwah | grep -qiE "statically linked|static-pie linked"
-          tar -C dist -czf "release-assets/quickwah-${VERSION}-linux-${ARCH}.tar.gz" quickwah
 
-      - name: Upload tarball
+          build_variant() {
+            local features="$1"
+            local bin_name="$2"
+            local tarball_prefix="$3"
+
+            cargo build --release --locked -p quickwah \
+              --no-default-features --features "${features}" \
+              --bin "${bin_name}" \
+              --target "${RUST_TARGET}"
+
+            cp "target/${RUST_TARGET}/release/${bin_name}" "dist/${bin_name}"
+            chmod 0755 "dist/${bin_name}"
+            file "dist/${bin_name}"
+            file "dist/${bin_name}" | grep -qiE "statically linked|static-pie linked"
+            tar -C dist -czf "release-assets/${tarball_prefix}-${VERSION}-linux-${ARCH}.tar.gz" "${bin_name}"
+          }
+
+          build_variant stt quickwah-stt quickwah-stt
+          build_variant agent quickwah-agent quickwah-agent
+          build_variant tts quickwah-tts quickwah-tts
+          build_variant all quickwah-all quickwah-all
+
+      - name: Upload tarballs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-tarball-${{ matrix.arch }}
-          path: release-assets/quickwah-*-linux-${{ matrix.arch }}.tar.gz
+          path: release-assets/quickwah*-linux-${{ matrix.arch }}.tar.gz
           retention-days: 1
 
-      - name: Build & smoke test image
+      - name: Build & smoke test STT image
         uses: $/.github/actions/image
         with:
           arch: ${{ matrix.arch }}
           platform: ${{ matrix.platform }}
-          target: ci
-          prebuilt-bin: dist/quickwah
-          cache-scope: ${{ matrix.arch }}
+          variant: stt
+          target: ci-stt
+          prebuilt-bin: dist/quickwah-stt
+          cache-scope: release-stt-${{ matrix.arch }}
+
+      - name: Build & smoke test Agent image
+        uses: $/.github/actions/image
+        with:
+          arch: ${{ matrix.arch }}
+          platform: ${{ matrix.platform }}
+          variant: agent
+          target: ci-agent
+          prebuilt-bin: dist/quickwah-agent
+          cache-scope: release-agent-${{ matrix.arch }}
+
+      - name: Build & smoke test TTS image
+        uses: $/.github/actions/image
+        with:
+          arch: ${{ matrix.arch }}
+          platform: ${{ matrix.platform }}
+          variant: tts
+          target: ci-tts
+          prebuilt-bin: dist/quickwah-tts
+          cache-scope: release-tts-${{ matrix.arch }}
+
+      - name: Build & smoke test All-in-one image
+        uses: $/.github/actions/image
+        with:
+          arch: ${{ matrix.arch }}
+          platform: ${{ matrix.platform }}
+          variant: all
+          target: ci-all
+          prebuilt-bin: dist/quickwah-all
+          cache-scope: release-all-${{ matrix.arch }}
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -108,38 +155,86 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push image
-        id: push
+      - name: Push STT image
+        id: push-stt
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          target: ci
+          target: ci-stt
           platforms: ${{ matrix.platform }}
           build-args: |
-            PREBUILT_BIN=dist/quickwah
+            PREBUILT_BIN=dist/quickwah-stt
           outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
-          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-from: type=gha,scope=release-stt-${{ matrix.arch }}
 
-      - name: Export digest
+      - name: Push Agent image
+        id: push-agent
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: ci-agent
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PREBUILT_BIN=dist/quickwah-agent
+          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: true
+          cache-from: type=gha,scope=release-agent-${{ matrix.arch }}
+
+      - name: Push TTS image
+        id: push-tts
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: ci-tts
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PREBUILT_BIN=dist/quickwah-tts
+          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: true
+          cache-from: type=gha,scope=release-tts-${{ matrix.arch }}
+
+      - name: Push All-in-one image
+        id: push-all
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: ci-all
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            PREBUILT_BIN=dist/quickwah-all
+          outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: true
+          cache-from: type=gha,scope=release-all-${{ matrix.arch }}
+
+      - name: Export digests
         shell: bash
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+          DIGEST_STT: ${{ steps.push-stt.outputs.digest }}
+          DIGEST_AGENT: ${{ steps.push-agent.outputs.digest }}
+          DIGEST_TTS: ${{ steps.push-tts.outputs.digest }}
+          DIGEST_ALL: ${{ steps.push-all.outputs.digest }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/digests
-          touch "/tmp/digests/${DIGEST#sha256:}"
+          mkdir -p /tmp/digests/stt /tmp/digests/agent /tmp/digests/tts /tmp/digests/all
+          touch "/tmp/digests/stt/${DIGEST_STT#sha256:}"
+          touch "/tmp/digests/agent/${DIGEST_AGENT#sha256:}"
+          touch "/tmp/digests/tts/${DIGEST_TTS#sha256:}"
+          touch "/tmp/digests/all/${DIGEST_ALL#sha256:}"
 
-      - name: Upload digest
+      - name: Upload digests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digest-${{ matrix.arch }}
-          path: /tmp/digests/*
+          path: /tmp/digests
           retention-days: 1
 
   merge-manifest:
-    name: Merge Multi-Arch Manifest
+    name: Merge Multi-Arch Manifests
     needs: [build-and-push]
     runs-on: ubuntu-latest
     permissions:
@@ -163,30 +258,39 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push manifest list
+      - name: Push manifest lists
         shell: bash
         run: |
           set -euo pipefail
           IMAGE_NAME="${REGISTRY}/${GITHUB_REPOSITORY,,}"
           SHORT_SHA="${GITHUB_SHA::7}"
 
-          TAGS=(-t "${IMAGE_NAME}:sha-${SHORT_SHA}")
+          IS_SEMVER_TAG=false
+          MAJOR=""
+          MINOR=""
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            IS_SEMVER_TAG=true
             MAJOR="${BASH_REMATCH[1]}"
             MINOR="${BASH_REMATCH[2]}"
-            TAGS+=(
-              -t "${IMAGE_NAME}:${GITHUB_REF_NAME}"
-              -t "${IMAGE_NAME}:v${MAJOR}.${MINOR}"
-            )
           fi
 
-          SOURCES=()
-          for f in /tmp/digests/*; do
-            SOURCES+=("${IMAGE_NAME}@sha256:$(basename "${f}")")
-          done
+          for VARIANT in stt agent tts all; do
+            TAGS=(-t "${IMAGE_NAME}:sha-${SHORT_SHA}-${VARIANT}")
+            if [[ "${IS_SEMVER_TAG}" == "true" ]]; then
+              TAGS+=(
+                -t "${IMAGE_NAME}:${GITHUB_REF_NAME}-${VARIANT}"
+                -t "${IMAGE_NAME}:v${MAJOR}.${MINOR}-${VARIANT}"
+              )
+            fi
 
-          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
-          docker buildx imagetools inspect "${IMAGE_NAME}:sha-${SHORT_SHA}"
+            SOURCES=()
+            for f in "/tmp/digests/${VARIANT}"/*; do
+              SOURCES+=("${IMAGE_NAME}@sha256:$(basename "${f}")")
+            done
+
+            docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+            docker buildx imagetools inspect "${IMAGE_NAME}:sha-${SHORT_SHA}-${VARIANT}"
+          done
 
   github-release:
     name: Publish GitHub Release
