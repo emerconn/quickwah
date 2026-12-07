@@ -14,7 +14,7 @@
   lockFileMaintenance: {
     enabled: true,
     schedule: [
-      'before 10am on monday',
+      'at any time',
     ],
   },
   packageRules: [
