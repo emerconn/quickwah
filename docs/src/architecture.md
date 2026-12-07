@@ -33,7 +33,7 @@ The long-term goal of `quickwah` is a **100% locally-hosted, end-to-end voice as
 | --- | --- | --- | --- |
 | **1. Hardware / Audio** | Mic capture, wake-word detection ([`microWakeWord`](https://github.com/kahrendt/microWakeWord) / [`openWakeWord`](https://github.com/dscripka/openWakeWord)), VAD | ESPHome / Wyoming | Existing satellite hardware |
 | **2. STT** | Live-streaming speech-to-text on CPU | Wyoming TCP | **Built** (`quickwah` / [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle)) |
-| **3. Conversation Agent** | Fast-path `hassil` intent matching with [Cactus Needle](https://cactuscompute.com/needle) fallback for natural-language tool calling | HA Assist API | **Planned** (tuned `hassil` → [Cactus Needle](https://cactuscompute.com/needle)) |
+| **3. Conversation Agent** | Fast-path `hassil` intent matching with [Cactus Needle](https://cactuscompute.com/needle) fallback for natural-language tool calling | HA Assist API | **Built** (`quickwah-agent` / [Cactus Needle](https://cactuscompute.com/needle)) |
 | **4. TTS** | Text-to-speech synthesis on CPU | Wyoming TCP | **Future** ([`Piper`](https://github.com/rhasspy/piper) / [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)) |
 | **5. Hardware / Speaker** | Plays synthesized audio response | ESPHome / Wyoming | Existing satellite hardware |
 
@@ -48,7 +48,7 @@ Captures always-on microphone audio, detects the wake word locally, and streams 
 
 Turns the incoming audio stream into a text transcript over the [Wyoming](https://github.com/rhasspy/wyoming) TCP protocol. Powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) in 100% pure Rust with runtime SIMD dispatch (`AVX2+FMA`, `SSSE3/SSE4.1`, `ARM64 NEON/dotprod`), delivering ~80–110 ms latency and ~32–53 MiB RAM on low-power CPUs.
 
-### 3. Conversation Agent (Tuned `hassil` → [Cactus Needle](https://cactuscompute.com/needle)) — Planned
+### 3. Conversation Agent (Tuned `hassil` → [Cactus Needle](https://cactuscompute.com/needle)) — Built
 
 A two-tier design keeps common commands instant while unlocking natural language on low-end CPUs:
 
@@ -111,7 +111,7 @@ All targets build from one multi-stage `Dockerfile` (`--target stt|agent|tts|all
 | Target / Binary | Cargo Features | Purpose | Status |
 | --- | --- | --- | --- |
 | `quickwah-stt` | `stt` | Standalone Wyoming STT server (~20 MB with `whistle.cact`) | Built (`ghcr.io/emerconn/quickwah` kept compatible) |
-| `quickwah-agent` | `agent` | Standalone HA Conversation Agent (`hassil` fast-path + Needle 3 fallback) | Planned |
+| `quickwah-agent` | `agent` | Standalone HA Conversation Agent (`hassil` fast-path + Needle 3 fallback) | Built (binary; container image in [#118](https://github.com/emerconn/quickwah/issues/118)) |
 | `quickwah-tts` | `tts` | Standalone Wyoming TTS server (`Piper` / `KittenTTS Nano`) | Future |
 | `quickwah-all` | `stt,agent` (+ `tts`) | All-in-one voice suite in a single static binary & container | Planned |
 
@@ -124,7 +124,7 @@ Progress is tracked in the [End-to-End Voice Assistant Roadmap (#120)](https://g
 1. **STT (`quickwah-stt` / Whistle)** — Done ([Whistle Specification](whistle-spec.md)).
 2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Done ([#114](https://github.com/emerconn/quickwah/pull/114)). Extracted shared `.cact` loader, probe head parsing, and SIMD kernels with zero regression on Whistle benchmarks.
 3. **Needle 3 engine (`needle-engine`)** — Done ([#115](https://github.com/emerconn/quickwah/issues/115) / [#122](https://github.com/emerconn/quickwah/pull/122)). Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
-4. **HA Conversation Agent (`quickwah-agent`)** ([#116](https://github.com/emerconn/quickwah/issues/116)) — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
+4. **HA Conversation Agent (`quickwah-agent`)** — Done ([#116](https://github.com/emerconn/quickwah/issues/116) / [#124](https://github.com/emerconn/quickwah/pull/124)). Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
 5. **TTS (`tts-engine` / `quickwah-tts`)** ([#117](https://github.com/emerconn/quickwah/issues/117)) — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
 6. **Multi-target packaging (`quickwah-all` & standalone images)** ([#118](https://github.com/emerconn/quickwah/issues/118)) — Ship `quickwah-stt`, `quickwah-agent`, `quickwah-tts`, and `quickwah-all` `FROM scratch` images from one multi-target `Dockerfile` while keeping existing `ghcr.io/emerconn/quickwah` STT deployments backwards-compatible.
 

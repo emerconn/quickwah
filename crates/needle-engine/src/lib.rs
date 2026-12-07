@@ -3,16 +3,25 @@
 //! This crate intentionally has no async runtime, no networking, and no C/C++ FFI.
 
 pub mod decoder;
+pub mod grammar;
 pub mod kv_cache;
 pub mod model;
+pub mod prefix_cache;
+pub mod probe;
 pub mod prompt;
 pub mod tokenizer;
 
 pub use decoder::{DecoderWorkspace, GenerateOptions, GenerateOutput, argmax};
+pub use grammar::{GrammarState, TokenGrammarMask, ToolCallGrammar, generate_constrained};
 pub use kv_cache::{KvCache, LayerKvCache};
 pub use model::{
     MAX_LAYERS, MIN_LAYERS, NEEDLE3_LADDER_ORDER, NeedleModel, active_layers,
     active_layers_for_num_layers,
+};
+pub use prefix_cache::PrefixKvCache;
+pub use probe::{
+    PROBE_EMBED_DIM, ProbeOutput, cactus_embed, confidence_score, forward_with_probe, l2_normalize,
+    probe_pool, score_confidence,
 };
 pub use prompt::{
     NormalizedTools, ParsedResponse, PromptError, ToolAliasMap, ToolCall, format_first_user_turn,

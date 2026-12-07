@@ -4,7 +4,9 @@ members = [
     "crates/cact-core",
     "crates/whistle-engine",
     "crates/needle-engine",
+    "crates/ha-client",
     "crates/quickwah",
+    "crates/quickwah-agent",
 ]
 
 [workspace.package]
@@ -30,6 +32,9 @@ missing_panics_doc = "allow"
 
 [profile.dev.package."*"]
 debug = "line-tables-only"
+
+[profile.dev.package.cact-core]
+opt-level = 3
 
 [profile.release]
 lto = "fat"
