@@ -2,7 +2,7 @@
 //!
 //! Feature-gated modules and binaries allow building standalone servers
 //! (`quickwah-stt`, `quickwah-agent`, `quickwah-tts`) or the combined
-//! all-in-one binary (`quickwah-all`) sharing a single `rayon` thread pool
+//! all-in-one binary (`quickwah`) sharing a single `rayon` thread pool
 //! and Home Assistant WebSocket entity cache.
 
 pub mod runtime;
