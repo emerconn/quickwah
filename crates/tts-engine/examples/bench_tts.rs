@@ -46,6 +46,8 @@ fn parse_args() -> Result<Config, String> {
     let mut warmup = DEFAULT_WARMUP;
     let mut speed = DEFAULT_SPEED;
 
+    // Benchmark CLI flags only; argv[0] is skipped and never used for security decisions.
+    // nosemgrep
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
