@@ -5,11 +5,13 @@ Pure-Rust Wyoming STT server powered by Cactus Whistle (`whistle.cact`), shippin
 ## Layout
 - `crates/cact-core`: Shared `.cact` loader, probe head weights, and SIMD kernels (sync, network-free, no FFI).
 - `crates/whistle-engine`: Pure-Rust Whistle STT inference engine (sync, network-free, no FFI).
+- `crates/needle-engine`: Pure-Rust Needle 3 tool-calling inference engine (sync, network-free, no FFI).
 - `crates/quickwah`: Wyoming TCP STT server, live streaming, optional Home Assistant WebSocket keyword biasing.
 - `docs/WHISTLE_SPEC.md`: Source of truth for `.cact` format, quantization, streaming, golden fixtures, and upstream model/blog references.
+- `docs/NEEDLE_SPEC.md`: Source of truth for Needle 3 container layout, sliding-window KV cache, 20-layer ladder, probe heads, and wire prompt contract.
 
 ## Constraints
-- **Pure Rust**: No Python, C/C++ FFI, or OpenSSL (`rustls` only). Keep `cact-core` and `whistle-engine` sync and network-free.
+- **Pure Rust**: No Python, C/C++ FFI, or OpenSSL (`rustls` only). Keep `cact-core`, `whistle-engine`, and `needle-engine` sync and network-free.
 - **Baseline x86-64 + runtime SIMD**: Never add `-C target-cpu=native` or global AVX flags (must run on non-AVX CPUs like Celeron J4125); use runtime dispatch (`AVX2+FMA`, `SSSE3/SSE4.1`, `ARM64 NEON/dotprod`).
 - **CI gates**: Workspace warns on `unsafe_code`, `clippy::all`, `clippy::pedantic`; CI enforces `-D warnings`, `cargo deny check`, and `gitleaks`. Never commit secrets or log `HA_TOKEN`.
 - **Git**: Never commit directly to `main`. Branch from `main`, use Conventional Commits, push, and open a PR with `gh pr create`.
