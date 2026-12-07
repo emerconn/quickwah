@@ -1,5 +1,7 @@
 # quickwah
 
+> **Warning — Rapid development:** `quickwah` is evolving beyond STT into a full end-to-end, ultra-lean local voice assistant—with the same low-end, CPU-only focus. Links, container tags, and package names may change. See the [Architecture & Roadmap](architecture.md).
+
 The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text (STT) server, powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) in 100% pure Rust.
 
 > *Named after a Western quickdraw + the classic desert "wah-wah-wah" whistle by Ennio Morricone from **The Good, the Bad and the Ugly**.*
