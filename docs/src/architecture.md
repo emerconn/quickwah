@@ -55,10 +55,12 @@ A two-tier design keeps common commands instant while unlocking natural language
 1. **Fast path — fine-tuned `hassil`**: Home Assistant's built-in deterministic intent matcher (tuned with entity aliases and custom sentence templates) handles standard commands in ~10 ms with zero model inference.
 2. **Fallback — [Cactus Needle](https://cactuscompute.com/needle)**: Whenever `hassil` cannot match a phrase (conversational requests, synonyms, multi-step actions, or slightly off phrasing), the request falls back to Cactus Needle—from the same Cactus Compute family as Whistle—instead of a slow, memory-heavy 3B–8B+ LLM:
 
-- **Ultra-compact footprint**: 8–29 MB open-weight models (29M–121M parameters) with a laddered layer architecture designed specifically for on-device tool calling and structured extraction rather than general-purpose chat.
+- **Ultra-compact, sliceable footprint**: Full 20-layer `needle3.cact` (121M parameters) is **35.3 MB** (`~9.3–35.3 MB` active `mmap` weights across runtime ladder depths `2..=20`), sharing the exact same `.cact` format (`0x05E12A84`), Lloyd-Max codebooks, and CQ2/CQ4 quantization as Whistle.
 - **Grammar-constrained tool calling**: Compiles tool schemas into byte-level grammars so generated JSON tool calls are guaranteed to parse cleanly.
-- **Built-in tool retrieval & confidence gating**: Dynamically filters large Home Assistant entity/tool catalogs per turn so prompt prefill stays fast, and exposes calibrated confidence scores for fallback/escalation.
-- **Action & reply loop**: Emits structured Home Assistant Assist API tool calls (e.g., `HassTurnOn`, `HassLightSet`, `HassGetState`), lets Home Assistant execute the actions, and returns a concise confirmation/reply string for TTS.
+- **Confidence gating & probe-pool retrieval**: Ships with a calibrated `confidence_head` (`code = 2`) for act/confirm/refuse gating, and exposes its 3,072-float probe pool for deterministic cosine shortlisting of large Home Assistant entity/tool catalogs (the current release does not ship a contrastive embedding head; keeping prompts under ~24 tools preserves accuracy).
+- **Action & reply loop**: Emits structured Home Assistant Assist API tool calls (e.g., `HassTurnOn`, `HassLightSet`, `HassGetState`) over an OpenAI-compatible `/v1/chat/completions` endpoint, lets Home Assistant execute the actions, and returns fast templated confirmations (or formatted query answers) for TTS.
+
+See the [Needle 3 Technical Specification](needle-spec.md) for byte-level container details, wire prompt format, confidence-head math, and the full implementation plan.
 
 ### 4. TTS ([`Piper`](https://github.com/rhasspy/piper) / [`KittenTTS Nano`](https://github.com/KittenML/KittenTTS)) — Future
 
@@ -70,3 +72,38 @@ Converts the Conversation Agent's reply text into spoken audio over Wyoming TCP:
 ### 5. Hardware / Speaker
 
 Receives the synthesized audio stream from Home Assistant and plays it back on the satellite device.
+
+## Repository & Deployment Strategy
+
+All components live in a **single Cargo workspace monorepo** rather than separate repositories, because **~68% of the existing codebase (~16k lines)** is directly shared across stages—most notably `needle3.cact` and `whistle.cact` share the exact same binary format (`0x05E12A84`), codebooks, BPE tokenizer, and runtime-dispatched CQ2/CQ4 SIMD kernels.
+
+### Planned Workspace Layout
+
+```text
+crates/
+├── cact-core/        # Shared .cact loader, BPE tokenizer, runtime-dispatched SIMD kernels
+├── whistle-engine/   # STT model (encoder + cross-attention decoder + streaming)
+├── needle-engine/    # Conversation agent (prefill/decode + confidence head + JSON grammar)
+├── tts-engine/       # (Future) Pure-Rust Piper / KittenTTS Nano runner
+├── wyoming/          # Shared pure-Rust Wyoming TCP protocol & server
+├── ha-client/        # Shared HA WebSocket client (entity/area/alias cache)
+└── quickwah/         # Binary target(s): standalone components & all-in-one suite
+```
+
+*(Crates will be extracted incrementally as each stage is implemented rather than upfront.)*
+
+### Deployment Options (Multi-Target `Dockerfile`)
+
+Both deployment models will be published as multi-arch (`linux/amd64` baseline x86-64 + `linux/arm64`), non-root `FROM scratch` images:
+
+- **Standalone containers** (`stt`, `agent`, future `tts`): For users who only want one piece (e.g., `quickwah` STT alongside an existing Piper or cloud LLM setup).
+- **All-in-one container**: Single static binary serving all enabled stages. While Home Assistant's per-stage local hops only add ~0.5–2 ms, running one process saves RAM (shared binary pages and one in-memory HA entity cache), avoids CPU thread contention (one shared `rayon` thread pool), keeps a single HA WebSocket connection, and simplifies deployment to one Docker Compose service.
+
+## Roadmap
+
+1. **STT (`quickwah` / Whistle)** — Done ([Whistle Specification](whistle-spec.md)).
+2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Extract shared `.cact` loader and SIMD kernels with zero regression on Whistle benchmarks.
+3. **Needle 3 engine (`needle-engine`)** — Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
+4. **HA Conversation Agent** — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
+5. **TTS (`tts-engine`)** — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
+6. **Multi-target packaging & optional rebrand** — Ship standalone + all-in-one `FROM scratch` images while preserving backwards compatibility for existing STT image users.

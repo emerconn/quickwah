@@ -8,5 +8,6 @@
 
 ---
 
-- [Technical Specification](whistle-spec.md)
+- [Whistle Specification](whistle-spec.md)
+- [Needle 3 Specification](needle-spec.md)
 - [Changelog](changelog.md)
