@@ -50,7 +50,7 @@ jobs:
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(Dockerfile$|\.dockerignore$|crates/|Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$|\.github/actions/image/)' <<< "$changed"; then
+          if grep -Eq '^(Dockerfile$|\.dockerignore$|crates/|Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/(ci|release)\.yaml$|\.github/actions/image/)' <<< "$changed"; then
             echo "docker=true" >> "$GITHUB_OUTPUT"
           else
             echo "docker=false" >> "$GITHUB_OUTPUT"
@@ -174,7 +174,6 @@ jobs:
   image-amd64:
     name: Image [${{ matrix.variant }} / AMD64]
     needs: changes
-    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -182,10 +181,12 @@ jobs:
         variant: [stt, agent, tts, all]
     steps:
       - name: Checkout
+        if: needs.changes.outputs.docker == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Build & smoke test image
+        if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
           arch: amd64
@@ -196,7 +197,6 @@ jobs:
   image-arm64:
     name: Image [${{ matrix.variant }} / ARM64]
     needs: changes
-    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-26.04-arm
     strategy:
       fail-fast: false
@@ -204,10 +204,12 @@ jobs:
         variant: [stt, agent, tts, all]
     steps:
       - name: Checkout
+        if: needs.changes.outputs.docker == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Build & smoke test image
+        if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
           arch: arm64
