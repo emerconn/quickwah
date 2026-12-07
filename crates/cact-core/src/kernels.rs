@@ -984,6 +984,34 @@ pub fn qmat_mat_serial(mmap: &[u8], mat: &QMat, acts: &[QuantizedActivation], ou
     }
 }
 
+/// Minimum batch length to parallelize [`qmat_mat`] across frame chunks with Rayon.
+const PARALLEL_MAT_FRAME_THRESHOLD: usize = 16;
+
+/// Rayon-parallel batched quantized matrix-matrix multiply `out[i, :] = mat @ acts[i]`
+/// for all rows of `mat` across a contiguous slice of activation vectors.
+///
+/// Shards frame chunks (multiples of 8 so the SIMD 8-frame microkernel stays full) across
+/// Rayon worker threads when `acts.len() >= 16`, producing bit-for-bit identical results
+/// to [`qmat_mat_serial`].
+pub fn qmat_mat(mmap: &[u8], mat: &QMat, acts: &[QuantizedActivation], out: &mut [f32]) {
+    let m_total = acts.len();
+    let rows = mat.rows;
+    debug_assert!(out.len() >= m_total * rows);
+
+    let threads = rayon::current_num_threads();
+    if m_total < PARALLEL_MAT_FRAME_THRESHOLD || rows == 0 || threads <= 1 {
+        qmat_mat_serial(mmap, mat, acts, out);
+        return;
+    }
+
+    let chunk_frames = (m_total.div_ceil(threads).div_ceil(8) * 8).max(8);
+    acts.par_chunks(chunk_frames)
+        .zip(out[..m_total * rows].par_chunks_mut(chunk_frames * rows))
+        .for_each(|(act_chunk, out_chunk)| {
+            qmat_mat_serial(mmap, mat, act_chunk, out_chunk);
+        });
+}
+
 /// Single-threaded quantized matrix-vector multiply `out = mat @ act` for all rows of `mat`.
 ///
 /// Used inside outer Rayon parallel regions to avoid nested work-stealing overhead.
@@ -12225,5 +12253,65 @@ mod tests {
         assert!(step_s.h_post[2] > 0.9 && step_s.h_post[1] < 0.1);
         // Mixed output u reflects the different selected lane.
         assert!((u_subpos_lane[0] - u_layer_lane[0]).abs() > 0.5);
+    }
+
+    #[test]
+    fn qmat_mat_parallel_matches_serial_bit_exact() {
+        let mut seed = 0x1234_5678u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as u8
+        };
+        let rows = 128usize;
+        let cols = 256usize;
+        let group_size = 128usize;
+        let bits = 4u8;
+        let n_groups = cols.div_ceil(group_size);
+        let row_bytes = (n_groups * group_size * usize::from(bits)) / 8;
+        let mmap: Vec<u8> = (0..rows * row_bytes).map(|_| next_u8()).collect();
+        let nf: Vec<f32> = (0..rows * n_groups)
+            .map(|i| ((i as f32 * 0.17).sin()) * 0.25)
+            .collect();
+        let mut table = [0i8; 16];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = ((i as i16) * 15 - 112) as i8;
+        }
+        let nf_tiled4 = QMat::tile_nf4(&nf, rows, n_groups);
+        let mat = QMat {
+            rows,
+            cols,
+            bits,
+            group_size,
+            n_groups,
+            row_bytes,
+            data_offset: 0,
+            nf,
+            nf_tiled4,
+            table,
+        };
+
+        for m in [1usize, 7, 16, 33, 64] {
+            let acts: Vec<QuantizedActivation> = (0..m)
+                .map(|i| {
+                    let x: Vec<f32> = (0..cols)
+                        .map(|c| ((i * 31 + c * 17) as f32 * 0.013).sin())
+                        .collect();
+                    let mut qa = QuantizedActivation::default();
+                    qa.set(&x, group_size);
+                    qa
+                })
+                .collect();
+
+            let mut serial_out = vec![0.0f32; m * rows];
+            let mut par_out = vec![0.0f32; m * rows];
+            qmat_mat_serial(&mmap, &mat, &acts, &mut serial_out);
+            qmat_mat(&mmap, &mat, &acts, &mut par_out);
+
+            assert_eq!(
+                par_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                serial_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "qmat_mat mismatch for m={m}"
+            );
+        }
     }
 }

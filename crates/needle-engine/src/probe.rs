@@ -8,12 +8,14 @@
 //! - **`confidence_head`** (`code = 2`): projects `pooled` via `CQ4 [1, 3072]` + `FP16 [1]` bias
 //!   and applies logistic `sigmoid` to produce a confidence score in `[0, 1]`.
 
+use std::sync::Arc;
+
 use cact_core::heads::ProbeHeadWeights;
 use cact_core::kernels::{
     axpy_f32, dot_f32, qmat_row_float, rms_norm_unscaled, sigmoid, softmax_inplace,
 };
 
-use crate::decoder::{DecoderWorkspace, prefill_inner_with_cells};
+use crate::decoder::{DecoderWorkspace, prefill_inner_with_probe};
 use crate::model::NeedleModel;
 use crate::{NeedleError, Result};
 
@@ -180,9 +182,286 @@ pub fn confidence_score(mmap: &[u8], head: &ProbeHeadWeights, pooled: &[f32]) ->
     (logit, conf)
 }
 
-/// Runs a forward pass over `tokens` at ladder `depth`, collecting residual cells and evaluating
-/// `probe_pool`, `cactus_embed` (L2-normalized 3,072-float embedding), and `confidence_head`
-/// (when present in the archive).
+/// Streaming, constant-memory (`O(1)` in sequence length) accumulator for `probe_pool`,
+/// `cactus_embed`, and `confidence_head`.
+///
+/// Uses online softmax (running log-sum-exp) per active `(row, probe)` pair so per-token
+/// residual cells can be folded inline during prefill and autoregressive decoding without
+/// materializing `[T, L + 1, D]` cell tensors or re-prefilling after generation.
+///
+/// Cheap to clone (`~160–258 KiB` for Needle 3; pre-dequantized probe vectors are shared via
+/// [`Arc`]), making it ideal to snapshot inside [`crate::PrefixKvCache`].
+#[derive(Debug, Clone)]
+pub struct ProbeAccumulator {
+    num_rows: usize,
+    num_probes: usize,
+    num_queries: usize,
+    d_model: usize,
+    inv_sqrt_d: f32,
+    has_confidence: bool,
+    /// Maps global row index `0..num_rows` to compact active-row slot `0..num_active_rows`.
+    row_to_slot: Vec<Option<usize>>,
+    /// Global row indices that are active (sorted ascending).
+    active_row_indices: Vec<usize>,
+    /// Pre-dequantized probe vectors for active rows: `[num_active_rows * num_probes * d_model]`.
+    probe_vecs: Arc<Vec<f32>>,
+    /// Running maximum attention logit per active `(slot, k)`.
+    max_scores: Vec<f32>,
+    /// Running unnormalized softmax denominator per active `(slot, k)`.
+    denoms: Vec<f32>,
+    /// Running unnormalized weighted sum of residual cells: `[num_active_rows * num_probes * d_model]`.
+    weighted_sums: Vec<f32>,
+}
+
+impl ProbeAccumulator {
+    /// Creates an empty [`ProbeAccumulator`] for `model` at ladder `depth`, or returns `Ok(None)`
+    /// if the archive does not contain a usable probe head.
+    ///
+    /// # Errors
+    /// Returns [`NeedleError::InvalidDepth`] if `depth` is outside `2..=num_layers`.
+    pub fn new(model: &NeedleModel, depth: usize) -> Result<Option<Self>> {
+        let active_layers = model.active_layers(depth)?;
+        let Some(heads) = model.probe_heads() else {
+            return Ok(None);
+        };
+        let (pool_head, has_confidence) = if let Some(conf) = heads.confidence.as_ref() {
+            (conf, true)
+        } else if let Some(emb) = heads.embedding.as_ref() {
+            (emb, false)
+        } else {
+            return Ok(None);
+        };
+
+        let num_rows = pool_head.num_rows;
+        let num_probes = pool_head.num_probes;
+        let num_queries = pool_head.num_queries;
+        let d_model = pool_head.d_model;
+
+        let mut active_rows = vec![false; num_rows];
+        active_rows[0] = true;
+        for &l in &active_layers {
+            if l + 1 < num_rows {
+                active_rows[l + 1] = true;
+            }
+        }
+
+        let mut row_to_slot = vec![None; num_rows];
+        let mut active_row_indices = Vec::with_capacity(active_layers.len() + 1);
+        for (row_idx, &is_active) in active_rows.iter().enumerate() {
+            if is_active {
+                row_to_slot[row_idx] = Some(active_row_indices.len());
+                active_row_indices.push(row_idx);
+            }
+        }
+
+        let num_active_probes = active_row_indices.len() * num_probes;
+        let mmap = model.raw_bytes();
+        let mut probe_vecs = vec![0.0f32; num_active_probes * d_model];
+        for (slot, &row_idx) in active_row_indices.iter().enumerate() {
+            for k in 0..num_probes {
+                let pk = row_idx * num_probes + k;
+                let dst_base = (slot * num_probes + k) * d_model;
+                qmat_row_float(
+                    mmap,
+                    &pool_head.probes,
+                    pk,
+                    &mut probe_vecs[dst_base..dst_base + d_model],
+                );
+            }
+        }
+
+        Ok(Some(Self {
+            num_rows,
+            num_probes,
+            num_queries,
+            d_model,
+            inv_sqrt_d: 1.0 / (d_model as f32).sqrt(),
+            has_confidence,
+            row_to_slot,
+            active_row_indices,
+            probe_vecs: Arc::new(probe_vecs),
+            max_scores: vec![f32::NEG_INFINITY; num_active_probes],
+            denoms: vec![0.0; num_active_probes],
+            weighted_sums: vec![0.0; num_active_probes * d_model],
+        }))
+    }
+
+    /// Folds a single token's residual `cell` (`&[f32]` of length `d_model`) at ladder row
+    /// `row_idx` (`0` = scaled embedding, `l + 1` = block `l` lane mean) into the running
+    /// online-softmax accumulators.
+    #[inline]
+    pub fn update_row(&mut self, row_idx: usize, cell: &[f32]) {
+        let Some(slot) = self.row_to_slot.get(row_idx).copied().flatten() else {
+            return;
+        };
+        let d_model = self.d_model;
+        debug_assert_eq!(cell.len(), d_model);
+        let inv_sqrt_d = self.inv_sqrt_d;
+        let probe_vecs = self.probe_vecs.as_slice();
+
+        for k in 0..self.num_probes {
+            let acc_idx = slot * self.num_probes + k;
+            let vec_base = acc_idx * d_model;
+            let probe_vec = &probe_vecs[vec_base..vec_base + d_model];
+            let s = dot_f32(cell, probe_vec) * inv_sqrt_d;
+
+            let denom = self.denoms[acc_idx];
+            let acc = &mut self.weighted_sums[vec_base..vec_base + d_model];
+            if denom == 0.0 {
+                self.max_scores[acc_idx] = s;
+                self.denoms[acc_idx] = 1.0;
+                acc.copy_from_slice(cell);
+            } else if s > self.max_scores[acc_idx] {
+                let scale = (self.max_scores[acc_idx] - s).exp();
+                self.denoms[acc_idx] = denom * scale + 1.0;
+                for (a, &c) in acc.iter_mut().zip(cell.iter()) {
+                    *a = *a * scale + c;
+                }
+                self.max_scores[acc_idx] = s;
+            } else {
+                let w = (s - self.max_scores[acc_idx]).exp();
+                self.denoms[acc_idx] = denom + w;
+                axpy_f32(acc, cell, w);
+            }
+        }
+    }
+
+    /// Heap memory owned by this accumulator's mutable state (excluding the `Arc`-shared
+    /// probe vectors), in bytes.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.row_to_slot.capacity() * size_of::<Option<usize>>()
+            + self.active_row_indices.capacity() * size_of::<usize>()
+            + self.max_scores.capacity() * size_of::<f32>()
+            + self.denoms.capacity() * size_of::<f32>()
+            + self.weighted_sums.capacity() * size_of::<f32>()
+    }
+
+    /// Finalizes the accumulated online-softmax statistics into [`ProbeOutput`]
+    /// (`pooled`, L2-normalized `embedding`, and optional `confidence_head` score).
+    ///
+    /// # Errors
+    /// Returns [`NeedleError::InvalidModelFormat`] if `model` lacks a usable probe head.
+    pub fn finalize(&self, model: &NeedleModel) -> Result<ProbeOutput> {
+        let heads = model.probe_heads().ok_or_else(|| {
+            NeedleError::InvalidModelFormat(
+                "model archive does not contain probe heads (heads.manifest)".into(),
+            )
+        })?;
+        let pool_head = if self.has_confidence {
+            heads.confidence.as_ref()
+        } else {
+            heads.embedding.as_ref()
+        }
+        .ok_or_else(|| {
+            NeedleError::InvalidModelFormat(
+                "model archive heads.manifest is missing expected probe head".into(),
+            )
+        })?;
+
+        let num_rows = self.num_rows;
+        let num_probes = self.num_probes;
+        let num_queries = self.num_queries;
+        let d_model = self.d_model;
+        let total_probes = num_rows * num_probes;
+        let out_dim = num_queries * d_model;
+        let mmap = model.raw_bytes();
+
+        let has_any_token = self.denoms.iter().any(|&d| d > 0.0);
+        if !has_any_token || self.active_row_indices.is_empty() {
+            let pooled = vec![0.0f32; out_dim];
+            let embedding = l2_normalize(&pooled);
+            let (confidence_logit, confidence) = if self.has_confidence {
+                let (logit, conf) = confidence_score(mmap, pool_head, &pooled);
+                (Some(logit), Some(conf))
+            } else {
+                (None, None)
+            };
+            return Ok(ProbeOutput {
+                pooled,
+                embedding,
+                confidence_logit,
+                confidence,
+            });
+        }
+
+        let mut r_all = vec![0.0f32; total_probes * d_model];
+        let mut r_raw = vec![0.0f32; d_model];
+        let mut active_probe_indices =
+            Vec::with_capacity(self.active_row_indices.len() * num_probes);
+
+        for (slot, &row_idx) in self.active_row_indices.iter().enumerate() {
+            for k in 0..num_probes {
+                let pk = row_idx * num_probes + k;
+                let acc_idx = slot * num_probes + k;
+                active_probe_indices.push(pk);
+
+                let denom = self.denoms[acc_idx];
+                if denom > 0.0 {
+                    let inv_denom = 1.0 / denom;
+                    let vec_base = acc_idx * d_model;
+                    for (dst, &src) in r_raw
+                        .iter_mut()
+                        .zip(&self.weighted_sums[vec_base..vec_base + d_model])
+                    {
+                        *dst = src * inv_denom;
+                    }
+                } else {
+                    r_raw.fill(0.0);
+                }
+
+                let r_dst = &mut r_all[pk * d_model..(pk + 1) * d_model];
+                rms_norm_unscaled(&r_raw, r_dst);
+                let gain = pool_head.gain[pk];
+                for v in r_dst.iter_mut() {
+                    *v *= gain;
+                }
+            }
+        }
+
+        // Cross-layer query attention over active `(l, k)` pairs -> flattened `[Q * D]`.
+        let mut pooled = vec![0.0f32; out_dim];
+        let mut query_vec = vec![0.0f32; d_model];
+        let mut active_u = vec![0.0f32; active_probe_indices.len()];
+
+        for q in 0..num_queries {
+            qmat_row_float(mmap, &pool_head.query, q, &mut query_vec);
+            let rb_q_base = q * total_probes;
+
+            for (slot, &pk) in active_probe_indices.iter().enumerate() {
+                let r_vec = &r_all[pk * d_model..(pk + 1) * d_model];
+                active_u[slot] = dot_f32(r_vec, &query_vec) * self.inv_sqrt_d
+                    + pool_head.row_bias[rb_q_base + pk];
+            }
+            softmax_inplace(&mut active_u);
+
+            let pooled_q = &mut pooled[q * d_model..(q + 1) * d_model];
+            for (&pk, &w) in active_probe_indices.iter().zip(active_u.iter()) {
+                let r_vec = &r_all[pk * d_model..(pk + 1) * d_model];
+                axpy_f32(pooled_q, r_vec, w);
+            }
+        }
+
+        let embedding = l2_normalize(&pooled);
+        let (confidence_logit, confidence) = if self.has_confidence {
+            let (logit, conf) = confidence_score(mmap, pool_head, &pooled);
+            (Some(logit), Some(conf))
+        } else {
+            (None, None)
+        };
+
+        Ok(ProbeOutput {
+            pooled,
+            embedding,
+            confidence_logit,
+            confidence,
+        })
+    }
+}
+
+/// Runs a forward pass over `tokens` at ladder `depth`, streaming residual cells into a
+/// constant-memory [`ProbeAccumulator`] and evaluating `probe_pool`, `cactus_embed`
+/// (L2-normalized 3,072-float embedding), and `confidence_head` (when present in the archive).
 ///
 /// Skips the `lm_head` vocabulary projection (`[8192, 768]`) for speed.
 ///
@@ -199,64 +478,24 @@ pub fn forward_with_probe(
         return Err(NeedleError::EmptyPrompt);
     }
     let active_layers = model.active_layers(depth)?;
-
-    let heads = model.probe_heads().ok_or_else(|| {
+    let mut acc = ProbeAccumulator::new(model, depth)?.ok_or_else(|| {
         NeedleError::InvalidModelFormat(
-            "model archive does not contain probe heads (heads.manifest)".into(),
+            "model archive does not contain a usable probe head (heads.manifest)".into(),
         )
     })?;
 
-    // Needle 3 ships `confidence_head` (code = 2) and derives `cactus_embed` by L2-normalizing
-    // its 3,072-float `probe_pool` output; fall back to `embedding_head` if confidence is absent.
-    let (pool_head, has_confidence) = if let Some(conf) = heads.confidence.as_ref() {
-        (conf, true)
-    } else if let Some(emb) = heads.embedding.as_ref() {
-        (emb, false)
-    } else {
-        return Err(NeedleError::InvalidModelFormat(
-            "model archive heads.manifest contains neither confidence_head nor embedding_head"
-                .into(),
-        ));
-    };
-
-    let h = model.header();
-    let num_rows = h.num_layers + 1;
-    let d_model = h.d_model;
-    let mut cells = vec![0.0f32; tokens.len() * num_rows * d_model];
-
     let mut cache = model.new_kv_cache_with_max_seq(tokens.len());
-    prefill_inner_with_cells(
+    prefill_inner_with_probe(
         model,
         &active_layers,
         &mut cache,
         tokens,
         false,
-        Some(&mut cells),
+        Some(&mut acc),
         ws,
     )?;
 
-    let mut active_rows = vec![false; num_rows];
-    active_rows[0] = true;
-    for &l in &active_layers {
-        active_rows[l + 1] = true;
-    }
-
-    let mmap = model.raw_bytes();
-    let pooled = probe_pool(mmap, pool_head, &cells, tokens.len(), &active_rows);
-    let embedding = l2_normalize(&pooled);
-    let (confidence_logit, confidence) = if has_confidence {
-        let (logit, conf) = confidence_score(mmap, pool_head, &pooled);
-        (Some(logit), Some(conf))
-    } else {
-        (None, None)
-    };
-
-    Ok(ProbeOutput {
-        pooled,
-        embedding,
-        confidence_logit,
-        confidence,
-    })
+    acc.finalize(model)
 }
 
 /// Computes the L2-normalized 3,072-float `cactus_embed` vector for `tokens` at ladder `depth`.
@@ -531,6 +770,60 @@ mod tests {
             let conf2 =
                 score_confidence(&model, &tokens, depth, &mut ws).expect("score_confidence");
             assert_eq!(conf2, conf);
+
+            // Verify split streaming (PrefixKvCache + suffix prefill + decode_step_with_probe)
+            // matches single-shot forward_with_probe closely.
+            let split = tokens.len() / 2;
+            let prefix_cache = crate::prefix_cache::PrefixKvCache::build(
+                &model,
+                &tokens[..split],
+                depth,
+                model.header().max_seq_len,
+                &mut ws,
+            )
+            .expect("prefix build");
+            let mut kv = prefix_cache.clone_kv();
+            let mut acc = prefix_cache
+                .clone_probe_accumulator()
+                .expect("probe accumulator");
+            let active_layers = model.active_layers(depth).expect("active layers");
+            let suffix = &tokens[split..tokens.len() - 1];
+            crate::decoder::prefill_inner_with_probe(
+                &model,
+                &active_layers,
+                &mut kv,
+                suffix,
+                false,
+                Some(&mut acc),
+                &mut ws,
+            )
+            .expect("suffix prefill");
+            crate::decoder::decode_step_with_probe(
+                &model,
+                &active_layers,
+                &mut kv,
+                *tokens.last().unwrap(),
+                false,
+                Some(&mut acc),
+                &mut ws,
+            )
+            .expect("final decode step");
+            let split_out = acc.finalize(&model).expect("finalize split");
+            let max_emb_diff = out
+                .embedding
+                .iter()
+                .zip(split_out.embedding.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_emb_diff < 1e-4,
+                "L={depth}: split embedding max diff {max_emb_diff}"
+            );
+            let split_conf = split_out.confidence.expect("split confidence");
+            assert!(
+                (split_conf - conf).abs() < 1e-4,
+                "L={depth}: split conf {split_conf} vs {conf}"
+            );
         }
     }
 }

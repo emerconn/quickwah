@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use needle_engine::tokenizer::THINK_OPEN_ID;
 use needle_engine::{
     DecoderWorkspace, GenerateOptions, NeedleModel, ParsedResponse, PrefixKvCache,
-    TokenGrammarMask, ToolCallGrammar, cactus_embed, generate_constrained, parse_response,
-    score_confidence,
+    TokenGrammarMask, ToolCallGrammar, cactus_embed, generate_constrained_with_probe,
+    parse_response,
 };
 use serde_json::Value;
 
@@ -170,14 +170,16 @@ impl AgentBackend for NeedleBackend {
             .lock()
             .map_err(|_| AgentError::Internal("needle backend mutex poisoned".to_owned()))?;
 
-        // 1. Prefix KV cache lookup or cold prefix prefill (with cached compiled grammar mask).
-        let (mut kv, prefix_len, grammar_mask, prefix_cache_hit) =
+        // 1. Prefix KV cache lookup or cold prefix prefill (with cached compiled grammar mask
+        //    and streaming probe accumulator snapshot).
+        let (mut kv, mut probe_acc, prefix_len, grammar_mask, prefix_cache_hit) =
             if let Some(entry) = guard.prefix_caches.get(&req.prefix_key) {
                 let kv = entry.prefix.clone_kv();
+                let acc = entry.prefix.clone_probe_accumulator();
                 let len = entry.prefix.prefix_len();
                 let mask = entry.grammar_mask.clone();
                 guard.stats.hits += 1;
-                (kv, len, mask, true)
+                (kv, acc, len, mask, true)
             } else {
                 let prefix_tokens = tokenizer.encode_prompt(&req.prefix_text);
                 let prefix_cache = PrefixKvCache::build(
@@ -189,6 +191,7 @@ impl AgentBackend for NeedleBackend {
                 )?;
                 let prefix_len = prefix_cache.prefix_len();
                 let kv_for_turn = prefix_cache.clone_kv();
+                let acc_for_turn = prefix_cache.clone_probe_accumulator();
                 let compiled_mask = if req.normalized_tools.is_empty() {
                     None
                 } else {
@@ -213,7 +216,7 @@ impl AgentBackend for NeedleBackend {
                     },
                 );
                 guard.stats.misses += 1;
-                (kv_for_turn, prefix_len, compiled_mask, false)
+                (kv_for_turn, acc_for_turn, prefix_len, compiled_mask, false)
             };
 
         // 2. Generation options: force `<think>` (token 6) first and mask `<tool_call>` JSON.
@@ -229,38 +232,25 @@ impl AgentBackend for NeedleBackend {
             None
         };
 
-        let generated = generate_constrained(
+        let generated = generate_constrained_with_probe(
             &self.model,
             &suffix_tokens,
             &opts,
             active_mask,
             &mut kv,
+            probe_acc.as_mut(),
             &mut guard.ws,
         )?;
         let raw_output = tokenizer.decode(&generated.tokens);
         let parsed = parse_response(&raw_output)?;
 
-        // 3. Score confidence via `confidence_head` (`code = 2`) when present in the `.cact` archive.
-        let confidence = if self
-            .model
-            .probe_heads()
-            .and_then(|heads| heads.confidence.as_ref())
-            .is_some()
-        {
-            let full_tokens = kv.tokens();
-            if full_tokens.is_empty() {
-                None
-            } else {
-                Some(score_confidence(
-                    &self.model,
-                    full_tokens,
-                    req.depth,
-                    &mut guard.ws,
-                )?)
-            }
-        } else {
-            None
-        };
+        // 3. Finalize `confidence_head` (`code = 2`) from the streaming accumulator (<0.1 ms,
+        //    zero extra prefill pass).
+        let confidence = probe_acc
+            .as_ref()
+            .map(|acc| acc.finalize(&self.model))
+            .transpose()?
+            .and_then(|out| out.confidence);
 
         Ok(InferenceResult {
             raw_output,

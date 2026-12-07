@@ -5,7 +5,8 @@
 //! weight descriptors, model-specific payloads (`audio.manifest`, `heads.manifest`,
 //! or headless), and embedded `SentencePiece` BPE tokenizer.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
 use std::path::Path;
 
@@ -616,38 +617,155 @@ impl Tokenizer {
         out
     }
 
+    #[allow(clippy::too_many_lines)]
     fn encode_bpe_segment(&self, segment: &str, out: &mut Vec<u32>) {
+        const NONE: usize = usize::MAX;
+
+        #[derive(Clone, Copy)]
+        struct BpeNode {
+            start: usize,
+            end: usize,
+            prev: usize,
+            next: usize,
+            version: u32,
+            alive: bool,
+        }
+
+        #[derive(Clone, Copy)]
+        struct MergeCandidate {
+            score: f32,
+            left_idx: usize,
+            left_ver: u32,
+            right_idx: usize,
+            right_ver: u32,
+        }
+
+        impl PartialEq for MergeCandidate {
+            fn eq(&self, other: &Self) -> bool {
+                self.score.to_bits() == other.score.to_bits()
+                    && self.left_idx == other.left_idx
+                    && self.left_ver == other.left_ver
+                    && self.right_idx == other.right_idx
+                    && self.right_ver == other.right_ver
+            }
+        }
+
+        impl Eq for MergeCandidate {}
+
+        impl Ord for MergeCandidate {
+            fn cmp(&self, other: &Self) -> Ordering {
+                // Higher score wins; equal scores break ties by leftmost symbol (`smaller left_idx`).
+                self.score
+                    .total_cmp(&other.score)
+                    .then_with(|| other.left_idx.cmp(&self.left_idx))
+            }
+        }
+
+        impl PartialOrd for MergeCandidate {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
         if segment.is_empty() {
             return;
         }
-        let mut syms: Vec<String> = segment.chars().map(|c| c.to_string()).collect();
-        let mut merged_buf = String::new();
 
-        while syms.len() >= 2 {
-            let mut best_idx: Option<usize> = None;
-            let mut best_score = f32::NEG_INFINITY;
+        let mut nodes: Vec<BpeNode> = Vec::with_capacity(segment.len());
+        for (start, ch) in segment.char_indices() {
+            let idx = nodes.len();
+            nodes.push(BpeNode {
+                start,
+                end: start + ch.len_utf8(),
+                prev: if idx == 0 { NONE } else { idx - 1 },
+                next: idx + 1,
+                version: 0,
+                alive: true,
+            });
+        }
+        if let Some(last) = nodes.last_mut() {
+            last.next = NONE;
+        }
 
-            for j in 0..syms.len() - 1 {
-                merged_buf.clear();
-                merged_buf.push_str(&syms[j]);
-                merged_buf.push_str(&syms[j + 1]);
-                if let Some(&(_, score)) = self.normal_vocab.get(merged_buf.as_str()) {
-                    if score > best_score {
-                        best_score = score;
-                        best_idx = Some(j);
+        if nodes.len() >= 2 {
+            let mut heap = BinaryHeap::with_capacity(nodes.len());
+            for left_idx in 0..nodes.len() - 1 {
+                let right_idx = left_idx + 1;
+                let merged = &segment[nodes[left_idx].start..nodes[right_idx].end];
+                if let Some(&(_, score)) = self.normal_vocab.get(merged) {
+                    if score > f32::NEG_INFINITY {
+                        heap.push(MergeCandidate {
+                            score,
+                            left_idx,
+                            left_ver: 0,
+                            right_idx,
+                            right_ver: 0,
+                        });
                     }
                 }
             }
 
-            let Some(j) = best_idx else {
-                break;
-            };
-            let right = syms.remove(j + 1);
-            syms[j].push_str(&right);
+            while let Some(cand) = heap.pop() {
+                let left = nodes[cand.left_idx];
+                let right = nodes[cand.right_idx];
+                if !left.alive
+                    || !right.alive
+                    || left.next != cand.right_idx
+                    || left.version != cand.left_ver
+                    || right.version != cand.right_ver
+                {
+                    continue;
+                }
+
+                let after = right.next;
+                nodes[cand.left_idx].end = right.end;
+                nodes[cand.left_idx].next = after;
+                nodes[cand.left_idx].version = left.version.wrapping_add(1);
+                nodes[cand.right_idx].alive = false;
+                if after != NONE {
+                    nodes[after].prev = cand.left_idx;
+                }
+
+                let new_left = nodes[cand.left_idx];
+                if new_left.prev != NONE {
+                    let prev_idx = new_left.prev;
+                    let prev_node = nodes[prev_idx];
+                    let merged = &segment[prev_node.start..new_left.end];
+                    if let Some(&(_, score)) = self.normal_vocab.get(merged) {
+                        if score > f32::NEG_INFINITY {
+                            heap.push(MergeCandidate {
+                                score,
+                                left_idx: prev_idx,
+                                left_ver: prev_node.version,
+                                right_idx: cand.left_idx,
+                                right_ver: new_left.version,
+                            });
+                        }
+                    }
+                }
+                if after != NONE {
+                    let after_node = nodes[after];
+                    let merged = &segment[new_left.start..after_node.end];
+                    if let Some(&(_, score)) = self.normal_vocab.get(merged) {
+                        if score > f32::NEG_INFINITY {
+                            heap.push(MergeCandidate {
+                                score,
+                                left_idx: cand.left_idx,
+                                left_ver: new_left.version,
+                                right_idx: after,
+                                right_ver: after_node.version,
+                            });
+                        }
+                    }
+                }
+            }
         }
 
-        for sym in &syms {
-            if let Some(&(id, _)) = self.normal_vocab.get(sym.as_str()) {
+        let mut idx = 0usize;
+        while idx != NONE {
+            let node = nodes[idx];
+            let sym = &segment[node.start..node.end];
+            if let Some(&(id, _)) = self.normal_vocab.get(sym) {
                 out.push(id);
             } else if self.byte_fallback {
                 for &b in sym.as_bytes() {
@@ -656,6 +774,7 @@ impl Tokenizer {
             } else {
                 out.push(self.unk_id);
             }
+            idx = node.next;
         }
     }
 }
@@ -1421,4 +1540,118 @@ fn read_u64_le(b: &[u8], off: usize) -> u64 {
 #[inline]
 fn read_f32_le(b: &[u8], off: usize) -> f32 {
     f32::from_bits(read_u32_le(b, off))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_force_bpe_segment(tok: &Tokenizer, segment: &str) -> Vec<u32> {
+        if segment.is_empty() {
+            return Vec::new();
+        }
+        let mut syms: Vec<String> = segment.chars().map(|c| c.to_string()).collect();
+        let mut merged_buf = String::new();
+        while syms.len() >= 2 {
+            let mut best_idx: Option<usize> = None;
+            let mut best_score = f32::NEG_INFINITY;
+            for j in 0..syms.len() - 1 {
+                merged_buf.clear();
+                merged_buf.push_str(&syms[j]);
+                merged_buf.push_str(&syms[j + 1]);
+                if let Some(&(_, score)) = tok.normal_vocab.get(merged_buf.as_str()) {
+                    if score > best_score {
+                        best_score = score;
+                        best_idx = Some(j);
+                    }
+                }
+            }
+            let Some(j) = best_idx else { break };
+            let right = syms.remove(j + 1);
+            syms[j].push_str(&right);
+        }
+        let mut out = Vec::new();
+        for sym in &syms {
+            if let Some(&(id, _)) = tok.normal_vocab.get(sym.as_str()) {
+                out.push(id);
+            } else if tok.byte_fallback {
+                for &b in sym.as_bytes() {
+                    out.push(tok.byte_tokens[b as usize].unwrap_or(tok.unk_id));
+                }
+            } else {
+                out.push(tok.unk_id);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bpe_heap_matches_brute_force_with_ties_and_handles_large_ha_prompt_fast() {
+        let mut normal_vocab = HashMap::new();
+        let pieces_raw = [
+            ("\u{2581}", -1.0f32),
+            ("a", -1.0),
+            ("b", -1.0),
+            ("c", -1.0),
+            ("\"", -1.0),
+            (":", -1.0),
+            ("{", -1.0),
+            ("}", -1.0),
+            ("ab", -0.5),
+            ("bc", -0.5), // tie with "ab" to exercise leftmost tie-breaking
+            ("abc", -0.2),
+            ("abab", -0.1),
+            ("\u{2581}a", -0.4),
+            ("\u{2581}ab", -0.3),
+        ];
+        for (i, &(s, sc)) in pieces_raw.iter().enumerate() {
+            normal_vocab.insert(s.to_owned(), (i as u32 + 10, sc));
+        }
+
+        let tok = Tokenizer {
+            pieces: Vec::new(),
+            normal_vocab,
+            user_defined: vec![("<tools>".to_owned(), 8), ("</tools>".to_owned(), 9)],
+            byte_tokens: [None; 256],
+            unk_id: 3,
+            bos_id: 2,
+            eos_id: 1,
+            pad_id: 0,
+            add_dummy_prefix: true,
+            byte_fallback: false,
+        };
+
+        // 1. Exact parity against brute-force reference on tie-heavy inputs.
+        for sample in [
+            "abc abab bcab",
+            "abcbcababab",
+            "{\"a\":\"bc\",\"ab\":\"abc\"}",
+            "a",
+            "",
+        ] {
+            let mut normalized = String::new();
+            normalized.push('\u{2581}');
+            for ch in sample.chars() {
+                normalized.push(if ch == ' ' { '\u{2581}' } else { ch });
+            }
+            let mut fast = Vec::new();
+            tok.encode_bpe_segment(&normalized, &mut fast);
+            let reference = brute_force_bpe_segment(&tok, &normalized);
+            assert_eq!(fast, reference, "mismatch on sample {sample:?}");
+        }
+
+        // 2. Large ~16 KB segment (realistic HA `<tools>` payload) completes in milliseconds.
+        let large_ha_payload = format!(
+            "<tools>[{}]</tools>",
+            "{\"name\":\"ab\",\"description\":\"abc abab bc\"},".repeat(350)
+        );
+        let t0 = std::time::Instant::now();
+        let ids = tok.encode(&large_ha_payload);
+        let elapsed = t0.elapsed();
+        assert_ne!(ids.len(), 0);
+        assert!(
+            elapsed.as_millis() < 500,
+            "O(N log N) BPE should encode 16 KB in milliseconds, took {elapsed:?}"
+        );
+    }
 }

@@ -9,9 +9,10 @@
 //! - Per-engram-site dilated causal convolution ring buffers, and
 //! - Prefix token history needed for bigram/trigram engram hashing across the prefix boundary.
 
-use crate::decoder::{DecoderWorkspace, prefill, prefill_inner};
+use crate::decoder::{DecoderWorkspace, prefill, prefill_inner_with_probe};
 use crate::kv_cache::KvCache;
 use crate::model::NeedleModel;
+use crate::probe::ProbeAccumulator;
 use crate::{NeedleError, Result};
 
 /// Prefilled KV-cache snapshot for a static prompt prefix at a fixed intelligence-ladder depth.
@@ -24,6 +25,7 @@ pub struct PrefixKvCache {
     cache: KvCache,
     depth: usize,
     active_layers: Vec<usize>,
+    probe_acc: Option<ProbeAccumulator>,
 }
 
 impl PrefixKvCache {
@@ -31,7 +33,9 @@ impl PrefixKvCache {
     /// sequences up to `max_seq_len` tokens (clamped to `model.header().max_seq_len`).
     ///
     /// Skips the final `lm_head` logit projection since only the cached KV / conv / engram state
-    /// is needed for prefix reuse.
+    /// is needed for prefix reuse, and simultaneously populates a streaming [`ProbeAccumulator`]
+    /// snapshot (`~160–258 KiB`) when probe heads are present so downstream confidence scoring
+    /// requires zero re-prefill.
     ///
     /// # Errors
     /// Returns [`NeedleError::EmptyPrompt`] if `prefix_tokens` is empty,
@@ -50,11 +54,21 @@ impl PrefixKvCache {
         }
         let active_layers = model.active_layers(depth)?;
         let mut cache = model.new_kv_cache_with_max_seq(max_seq_len);
-        prefill_inner(model, &active_layers, &mut cache, prefix_tokens, false, ws)?;
+        let mut probe_acc = ProbeAccumulator::new(model, depth)?;
+        prefill_inner_with_probe(
+            model,
+            &active_layers,
+            &mut cache,
+            prefix_tokens,
+            false,
+            probe_acc.as_mut(),
+            ws,
+        )?;
         Ok(Self {
             cache,
             depth,
             active_layers,
+            probe_acc,
         })
     }
 
@@ -96,7 +110,18 @@ impl PrefixKvCache {
     /// Total heap memory currently allocated by this prefix snapshot, in bytes.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
-        self.cache.memory_bytes() + self.active_layers.capacity() * size_of::<usize>()
+        self.cache.memory_bytes()
+            + self.active_layers.capacity() * size_of::<usize>()
+            + self
+                .probe_acc
+                .as_ref()
+                .map_or(0, ProbeAccumulator::memory_bytes)
+    }
+
+    /// Clones the cached [`ProbeAccumulator`] snapshot, if probe heads are present in the model.
+    #[must_use]
+    pub fn clone_probe_accumulator(&self) -> Option<ProbeAccumulator> {
+        self.probe_acc.clone()
     }
 
     /// Clones the cached prefix state into a fresh [`KvCache`] ready to resume at [`Self::prefix_len`].
