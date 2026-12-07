@@ -99,7 +99,7 @@ jobs:
           cargo check --locked -p quickwah --no-default-features --features stt --bin quickwah-stt
           cargo check --locked -p quickwah --no-default-features --features agent --bin quickwah-agent
           cargo check --locked -p quickwah --no-default-features --features tts --bin quickwah-tts
-          cargo check --locked -p quickwah --no-default-features --features all --bin quickwah-all
+          cargo check --locked -p quickwah --no-default-features --features all --bin quickwah
 
   test-amd64:
     name: Test [AMD64]

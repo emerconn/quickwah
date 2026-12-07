@@ -1,4 +1,4 @@
-//! All-in-one voice suite CLI (`quickwah-all`).
+//! All-in-one voice suite CLI (`quickwah`).
 //!
 //! Runs Wyoming STT (`whistle-engine`), the OpenAI-compatible Home Assistant
 //! Conversation Agent (`needle-engine`), and Wyoming TTS (`tts-engine`) in a
@@ -45,15 +45,15 @@ use crate::wyoming::{
     run_server as run_stt_server,
 };
 
-/// Default Wyoming STT bind URI in `quickwah-all`.
+/// Default Wyoming STT bind URI in `quickwah`.
 pub const DEFAULT_STT_URI: &str = "tcp://0.0.0.0:10300";
 
-/// Default Conversation Agent HTTP bind address in `quickwah-all`.
+/// Default Conversation Agent HTTP bind address in `quickwah`.
 pub const DEFAULT_AGENT_BIND: &str = "0.0.0.0:8080";
 
 /// Pure-Rust all-in-one local voice assistant suite (STT + Conversation Agent + TTS).
 #[derive(Parser, Debug)]
-#[command(name = "quickwah-all", version, about)]
+#[command(name = "quickwah", version, about)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AllArgs {
     // -------------------------------------------------------------------------
@@ -306,7 +306,7 @@ pub async fn run_shared_ha_sync_loop<C: KeywordCompiler>(
     .await;
 }
 
-/// Runs the all-in-one `quickwah-all` voice suite (STT + Agent + TTS).
+/// Runs the all-in-one `quickwah` voice suite (STT + Agent + TTS).
 #[allow(clippy::too_many_lines)]
 pub async fn run() -> Result<()> {
     let args = AllArgs::parse();
@@ -364,7 +364,7 @@ pub async fn run() -> Result<()> {
         tts_model_dir = %args.tts_model_dir.display(),
         ha_sync_enabled = ha_config.is_some(),
         ha_refresh_secs = args.ha_refresh_secs,
-        "starting quickwah-all"
+        "starting quickwah"
     );
 
     // 1. Load all three engines into the shared process memory space.
@@ -464,7 +464,7 @@ pub async fn run() -> Result<()> {
         stt = %stt_listener.local_addr()?,
         agent = %agent_listener.local_addr()?,
         tts = %tts_listener.local_addr()?,
-        "quickwah-all servers listening"
+        "quickwah servers listening"
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn cli_defaults_and_env_bindings() {
-        let defaults = AllArgs::try_parse_from(["quickwah-all"]).unwrap();
+        let defaults = AllArgs::try_parse_from(["quickwah"]).unwrap();
         assert_eq!(defaults.stt_uri, "tcp://0.0.0.0:10300");
         assert_eq!(defaults.stt_model, PathBuf::from("/models/whistle.cact"));
         assert_eq!(defaults.agent_bind, "0.0.0.0:8080");

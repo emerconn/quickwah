@@ -39,14 +39,14 @@ runs:
         platforms: ${{ inputs.platform }}
         build-args: ${{ inputs.prebuilt-bin != '' && format('PREBUILT_BIN={0}', inputs.prebuilt-bin) || '' }}
         load: true
-        tags: quickwah-${{ inputs.variant }}:smoke-${{ inputs.arch }}
+        tags: ${{ inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch) }}
         cache-from: type=gha,scope=${{ inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch) }}
         cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch) }}
 
     - name: Smoke test container
       shell: bash
       env:
-        IMAGE_TAG: quickwah-${{ inputs.variant }}:smoke-${{ inputs.arch }}
+        IMAGE_TAG: ${{ inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch) }}
         VARIANT: ${{ inputs.variant }}
       run: |
         set -euo pipefail

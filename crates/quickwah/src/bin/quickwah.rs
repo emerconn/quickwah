@@ -1,4 +1,4 @@
-//! All-in-one local voice assistant suite binary (`quickwah-all`).
+//! All-in-one local voice assistant suite binary (`quickwah`).
 
 use anyhow::Result;
 

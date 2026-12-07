@@ -1,4 +1,4 @@
-//! Integration tests for `quickwah-all`: verifies that a single Home Assistant
+//! Integration tests for `quickwah` (all-in-one): verifies that a single Home Assistant
 //! WebSocket connection feeds BOTH the Conversation Agent's `HaRegistry` cache
 //! and STT's `KeywordAutomaton` cache without duplicating connections.
 

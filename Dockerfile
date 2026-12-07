@@ -170,9 +170,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     RUSTFLAGS="-C target-feature=+crt-static -D warnings" \
-    cargo build --release --locked -p quickwah --no-default-features --features all --bin quickwah-all --target "${RUST_TARGET}"; \
+    cargo build --release --locked -p quickwah --no-default-features --features all --bin quickwah --target "${RUST_TARGET}"; \
     mkdir -p /out; \
-    cp "target/${RUST_TARGET}/release/quickwah-all" /out/quickwah-all
+    cp "target/${RUST_TARGET}/release/quickwah" /out/quickwah
 
 # =============================================================================
 # Stage 3a: Standalone STT (quickwah-stt / Cactus Whistle)
@@ -273,11 +273,11 @@ FROM tts-base AS tts
 COPY --from=builder-tts --chmod=0755 /out/quickwah-tts /quickwah-tts
 
 # =============================================================================
-# Stage 3d: All-in-one voice suite (quickwah-all: STT + Agent + TTS)
+# Stage 3d: All-in-one voice suite (quickwah: STT + Agent + TTS, default target)
 # =============================================================================
 FROM scratch AS all-base
 
-LABEL org.opencontainers.image.title="quickwah-all" \
+LABEL org.opencontainers.image.title="quickwah" \
       org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
       org.opencontainers.image.description="All-in-one pure-Rust Home Assistant voice suite (Whistle STT + Needle 3 Agent + KittenTTS 2)" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
@@ -292,17 +292,17 @@ COPY --from=model-tts /models/kitten-tts /models/kitten-tts
 USER 10001:10001
 EXPOSE 10300 8080 10200
 
-ENTRYPOINT ["/quickwah-all"]
+ENTRYPOINT ["/quickwah"]
 
 # all-base is a local multi-stage build target, not a remote image
 # nosemgrep
 FROM all-base AS ci-all
 
-ARG PREBUILT_BIN=quickwah-all
-COPY --chmod=0755 ${PREBUILT_BIN} /quickwah-all
+ARG PREBUILT_BIN=quickwah
+COPY --chmod=0755 ${PREBUILT_BIN} /quickwah
 
 # all-base is a local multi-stage build target, not a remote image
 # nosemgrep
 FROM all-base AS all
 
-COPY --from=builder-all --chmod=0755 /out/quickwah-all /quickwah-all
+COPY --from=builder-all --chmod=0755 /out/quickwah /quickwah
