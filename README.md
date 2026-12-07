@@ -1,30 +1,47 @@
 # quickwah
 
-> [!WARNING]
-> **Rapid development:** `quickwah` is evolving beyond STT into a full end-to-end, ultra-lean local voice assistant—with the same low-end, CPU-only focus. Links, container tags, and package names may change. See the [Architecture & Roadmap](https://emerconn.github.io/quickwah/architecture.html).
+> [!NOTE]
+> **Active development:** `quickwah` is an end-to-end, ultra-lean local voice assistant suite for Home Assistant—running **100% on CPU** in pure Rust. See the [Architecture & Roadmap](https://emerconn.github.io/quickwah/architecture.html).
 
-The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-text (STT) server, powered by [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle) in 100% pure Rust.
+The fastest & lightest pure-Rust local voice assistant suite for Home Assistant: an **All-in-One** container (`quickwah`), plus standalone **Speech-to-Text** (`quickwah-stt` / [Cactus Whistle](https://huggingface.co/Cactus-Compute/whistle)), **Conversation Agent** (`quickwah-agent` / [Cactus Needle 3](https://cactuscompute.com/needle)), and **Text-to-Speech** (`quickwah-tts` / [KittenTTS 2](https://github.com/KittenML/KittenTTS)).
 
 ## Why quickwah?
 
-`quickwah` runs **entirely on CPU**, no GPU required. Compared to `faster-whisper` (OpenAI's Whisper), it runs much faster using far fewer resources, making it easy to host on low-end hardware:
+`quickwah` runs **entirely on CPU**, no GPU required—built for low-end hardware like an Intel Celeron J4125 NAS or Raspberry Pi 4:
 
-- **7–70× faster** transcription (`0.08–0.11s` for a 3.75s voice command)
-- **~40× smaller container image** (`20MB` with model baked in)
-- **6–75× less CPU per command** (`0.24–0.33 CPU-s`)
-- **~6–15× less memory** (`32–53 MiB` RAM)
+- **7–70× faster STT** than `faster-whisper` (`0.08–0.11s` for a 3.75s voice command, ~20 MB image)
+- **Fast local tool-calling** via Needle 3 with prefix KV caching (`0.84–1.27s` on Celeron J4125, `< 100 MiB` RAM) and JSON Schema grammar constraints
+- **Real-time 24 kHz TTS** via KittenTTS 2 Pico/Nano (`3.8×` real-time on Celeron J4125, espeak-free English G2P)
+- **Modular or all-in-one**: deploy the all-in-one `quickwah` container sharing a single `rayon` thread pool and Home Assistant WebSocket entity cache, or individual `FROM scratch` images (`quickwah-stt`, `quickwah-agent`, `quickwah-tts`)
 
 ## Key Features
 
-- **Tiny & self-contained**: 20MB Docker image with `whistle.cact` model included.
-- **CPU-only**: Fast on low-end devices—no GPU, CUDA, or hardware accelerator passthrough needed.
-- **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
-- **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
-- **7 languages**: English, German, French, Spanish, Italian, Dutch, and Polish.
+- **100% Pure Rust**: Zero Python, zero C/C++ FFI, `rustls` only, baseline x86-64 with runtime SIMD dispatch (`AVX2+FMA`, `SSSE3/SSE4.1`, `ARM64 NEON/dotprod`).
+- **Tiny & self-contained**: Multi-arch (`amd64`/`arm64`), non-root (`10001:10001`), read-only `FROM scratch` images with pinned model weights baked in.
+- **Live-streaming STT**: Transcribes as you speak across 7 languages (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) with support for long (>30s) commands.
+- **Home Assistant aware**: Automatically syncs your entities and areas over WebSocket for STT keyword biasing and Conversation Agent tool/entity shortlisting.
 
 ## Benchmarks
 
-Typical CPU-only performance on low-power hardware for a ~3.75s voice command:
+**Container Images (`linux/amd64`, `FROM scratch`, static musl, non-root, models baked in):**
+
+| Target | GHCR Package | Baked Models | Unpacked | Compressed (Pull) |
+| --- | --- | --- | ---: | ---: |
+| `stt` | `ghcr.io/emerconn/quickwah-stt` | `whistle.cact` (16.9&nbsp;MB) | **20.1&nbsp;MB** | **17.5&nbsp;MB** |
+| `agent` | `ghcr.io/emerconn/quickwah-agent` | `needle3.cact` (35.3&nbsp;MB) | **38.4&nbsp;MB** | **35.1&nbsp;MB** |
+| `tts` | `ghcr.io/emerconn/quickwah-tts` | `kitten-tts-2-pico` (31.1&nbsp;MB) | **45.1&nbsp;MB** | **34.9&nbsp;MB** |
+| `all` | `ghcr.io/emerconn/quickwah` | All 3 models (83.3&nbsp;MB) | **99.4&nbsp;MB** | **85.4&nbsp;MB** |
+
+**All-in-One Container (`ghcr.io/emerconn/quickwah`) — End-to-End Pipeline** (`STT L=8` + `Agent` 6-tool `ha_assist_multi` w/ grammar & confidence head + `TTS Pico` 3.08s reply):
+
+| Hardware | Cached E2E (`L=4` / `L=12` / `L=20`) | STT (`L=8`) | TTS (Pico) | Peak RSS (`L=4`–`L=20`) |
+| --- | ---: | ---: | ---: | ---: |
+| **NAS** — Celeron J4125 (no AVX) | **2.47s / 5.36s / 8.30s** | **112–152 ms** | **820–837 ms** | **252.7–298.3&nbsp;MiB** |
+| **Desktop** — Ryzen 9 5950X (AVX2) | **0.48s / 1.05s / 1.59s** | **13–14 ms** | **160–168 ms** | **250.7–296.7&nbsp;MiB** |
+
+*(Running `quickwah` all-in-one saves **14–60 MiB peak RSS** vs running the 3 standalone containers separately while sharing one `rayon` thread pool and one Home Assistant WebSocket connection.)*
+
+**Speech-to-Text (`quickwah-stt` / Whistle)** — typical CPU-only performance on low-power hardware for a ~3.75s voice command:
 
 | Server | Latency | Image | CPU-s | Memory | Stream | HA Bias |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
@@ -53,6 +70,8 @@ See full STT, Needle 3, and KittenTTS 2 benchmarks [here](https://emerconn.githu
 
 ## Quick Start
 
+### All-in-One (`quickwah`)
+
 ```yaml
 services:
   quickwah:
@@ -60,21 +79,27 @@ services:
     restart: unless-stopped
     read_only: true
     ports:
-      - "127.0.0.1:10300:10300"
+      - "127.0.0.1:10300:10300" # Wyoming STT
+      - "127.0.0.1:8080:8080"   # OpenAI-compatible Conversation Agent
+      - "127.0.0.1:10200:10200" # Wyoming TTS
     environment:
       QUICKWAH_LANGUAGE: en
       HA_URL: http://homeassistant.local:8123
       HA_TOKEN: ${HA_TOKEN}
       # QUICKWAH_LAYERS: "8"
-      # QUICKWAH_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
+      # QUICKWAH_AGENT_DEPTH: "12"
+      # TTS_VOICE: "eleanor"
 ```
+
+Standalone containers are also published for each stage: `ghcr.io/emerconn/quickwah-stt`, `ghcr.io/emerconn/quickwah-agent`, and `ghcr.io/emerconn/quickwah-tts` (see [Installation](https://emerconn.github.io/quickwah/installation.html)).
 
 ## Documentation
 
 Full documentation is published at **[emerconn.github.io/quickwah](https://emerconn.github.io/quickwah/)**:
 
-- [Installation](https://emerconn.github.io/quickwah/installation.html) — Deploy with Docker Compose, Docker CLI, Kubernetes, or build a static binary from source.
-- [Usage & Configuration](https://emerconn.github.io/quickwah/usage.html) — Connect to Home Assistant and configure flags, streaming, and keyword biasing.
-- [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Detailed latency, CPU, memory, and layer-scaling results on low-end and high-end CPUs.
-- [Technical Specification](https://emerconn.github.io/quickwah/whistle-spec.html) — Byte-level `.cact` format, quantization, and inference details.
+- [Installation](https://emerconn.github.io/quickwah/installation.html) — Deploy all-in-one `quickwah` or standalone `quickwah-stt` / `quickwah-agent` / `quickwah-tts` containers with Docker Compose, Docker CLI, Kubernetes, or build from source.
+- [Usage & Configuration](https://emerconn.github.io/quickwah/usage.html) — Connect STT, Conversation Agent, and TTS to Home Assistant and tune flags and environment variables.
+- [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Detailed container-to-container, latency, CPU, memory, and layer-scaling results on Desktop and Celeron J4125 NAS.
+- [Architecture & Roadmap](https://emerconn.github.io/quickwah/architecture.html) — End-to-end voice pipeline, workspace layout, and multi-target packaging.
+- [Specifications](https://emerconn.github.io/quickwah/whistle-spec.html) — [Whistle STT](https://emerconn.github.io/quickwah/whistle-spec.html), [Needle 3 Agent](https://emerconn.github.io/quickwah/needle-spec.html), and [KittenTTS 2](https://emerconn.github.io/quickwah/tts-spec.html).
 - [Changelog](https://emerconn.github.io/quickwah/changelog.html) — Release history.
