@@ -28,14 +28,14 @@ services:
       - "127.0.0.1:8080:8080"   # OpenAI-compatible Conversation Agent
       - "127.0.0.1:10200:10200" # Wyoming TTS
     environment:
-      QUICKWAH_LANGUAGE: en
-      HA_URL: http://homeassistant.local:8123
-      HA_TOKEN: ${HA_TOKEN}
+      QUICKWAH_STT_LANGUAGE: en
+      QUICKWAH_HA_URL: http://homeassistant.local:8123
+      QUICKWAH_HA_TOKEN: ${QUICKWAH_HA_TOKEN}
       # Optional tuning:
       # QUICKWAH_THREADS: "4"
-      # QUICKWAH_LAYERS: "8"
+      # QUICKWAH_STT_LAYERS: "8"
       # QUICKWAH_AGENT_DEPTH: "12"
-      # TTS_VOICE: "eleanor"
+      # QUICKWAH_TTS_VOICE: "eleanor"
 ```
 
 ### Standalone Components
@@ -51,11 +51,11 @@ services:
     ports:
       - "127.0.0.1:10300:10300"
     environment:
-      QUICKWAH_LANGUAGE: en
-      HA_URL: http://homeassistant.local:8123
-      HA_TOKEN: ${HA_TOKEN}
-      # QUICKWAH_LAYERS: "8"
-      # QUICKWAH_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
+      QUICKWAH_STT_LANGUAGE: en
+      QUICKWAH_HA_URL: http://homeassistant.local:8123
+      QUICKWAH_HA_TOKEN: ${QUICKWAH_HA_TOKEN}
+      # QUICKWAH_STT_LAYERS: "8"
+      # QUICKWAH_STT_EXTRA_KEYWORDS: "kitchen,living room,thermostat"
 
   quickwah-agent:
     image: ghcr.io/emerconn/quickwah-agent:latest
@@ -64,8 +64,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      HA_URL: http://homeassistant.local:8123
-      HA_TOKEN: ${HA_TOKEN}
+      QUICKWAH_HA_URL: http://homeassistant.local:8123
+      QUICKWAH_HA_TOKEN: ${QUICKWAH_HA_TOKEN}
       # QUICKWAH_AGENT_DEPTH: "12"
       # QUICKWAH_AGENT_API_KEY: ${QUICKWAH_AGENT_API_KEY}
 
@@ -76,9 +76,9 @@ services:
     ports:
       - "127.0.0.1:10200:10200"
     environment:
-      TTS_VOICE: eleanor
+      QUICKWAH_TTS_VOICE: eleanor
       # Optional: mount KittenTTS 2 Nano instead of the baked-in Pico weights
-      # TTS_MODEL_DIR: /models/kitten-tts-nano
+      # QUICKWAH_TTS_MODEL_DIR: /models/kitten-tts-nano
     # volumes:
     #   - ./models/kitten-tts-2-nano:/models/kitten-tts-nano:ro
 ```
@@ -103,9 +103,9 @@ docker run -d \
   -p 10300:10300 \
   -p 8080:8080 \
   -p 10200:10200 \
-  -e QUICKWAH_LANGUAGE=en \
-  -e HA_URL=http://homeassistant.local:8123 \
-  -e HA_TOKEN="${HA_TOKEN}" \
+  -e QUICKWAH_STT_LANGUAGE=en \
+  -e QUICKWAH_HA_URL=http://homeassistant.local:8123 \
+  -e QUICKWAH_HA_TOKEN="${QUICKWAH_HA_TOKEN}" \
   ghcr.io/emerconn/quickwah:latest
 ```
 
@@ -117,7 +117,7 @@ docker run -d \
   --restart unless-stopped \
   --read-only \
   -p 10300:10300 \
-  -e QUICKWAH_LANGUAGE=en \
+  -e QUICKWAH_STT_LANGUAGE=en \
   ghcr.io/emerconn/quickwah-stt:latest
 ```
 
@@ -155,7 +155,7 @@ spec:
             - containerPort: 10200
               name: wyoming-tts
           env:
-            - name: QUICKWAH_LANGUAGE
+            - name: QUICKWAH_STT_LANGUAGE
               value: "en"
           securityContext:
             allowPrivilegeEscalation: false
@@ -188,7 +188,7 @@ docker build --target agent -t quickwah:agent .
 docker build --target tts -t quickwah:tts .
 ```
 
-To bake `kitten-tts-2-nano` instead of the default `kitten-tts-2-pico`, pass `TTS_MODEL_BASE_URL`, `TTS_WEIGHTS_FILE`, and `TTS_*_SHA256` build args (or mount a custom model directory at runtime via `TTS_MODEL_DIR`).
+To bake `kitten-tts-2-nano` instead of the default `kitten-tts-2-pico`, pass `TTS_MODEL_BASE_URL`, `TTS_WEIGHTS_FILE`, and `TTS_*_SHA256` build args (or mount a custom model directory at runtime via `QUICKWAH_TTS_MODEL_DIR`).
 
 ### 2. Feature-Gated Cargo Builds
 

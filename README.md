@@ -83,12 +83,12 @@ services:
       - "127.0.0.1:8080:8080"   # OpenAI-compatible Conversation Agent
       - "127.0.0.1:10200:10200" # Wyoming TTS
     environment:
-      QUICKWAH_LANGUAGE: en
-      HA_URL: http://homeassistant.local:8123
-      HA_TOKEN: ${HA_TOKEN}
-      # QUICKWAH_LAYERS: "8"
+      QUICKWAH_STT_LANGUAGE: en
+      QUICKWAH_HA_URL: http://homeassistant.local:8123
+      QUICKWAH_HA_TOKEN: ${QUICKWAH_HA_TOKEN}
+      # QUICKWAH_STT_LAYERS: "8"
       # QUICKWAH_AGENT_DEPTH: "12"
-      # TTS_VOICE: "eleanor"
+      # QUICKWAH_TTS_VOICE: "eleanor"
 ```
 
 Standalone containers are also published for each stage: `ghcr.io/emerconn/quickwah-stt`, `ghcr.io/emerconn/quickwah-agent`, and `ghcr.io/emerconn/quickwah-tts` (see [Installation](https://emerconn.github.io/quickwah/installation.html)).

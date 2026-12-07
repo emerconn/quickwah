@@ -31,25 +31,25 @@ pub const DEFAULT_STREAM_INTERVAL_MS: u64 = 1000;
 #[command(name = "quickwah-stt", version, about)]
 pub struct SttArgs {
     /// Wyoming server bind URI (e.g. `tcp://0.0.0.0:10300`).
-    #[arg(long, env = "WYOMING_URI", default_value = "tcp://0.0.0.0:10300")]
+    #[arg(long, env = "QUICKWAH_STT_URI", default_value = "tcp://0.0.0.0:10300")]
     pub uri: String,
 
     /// Path to the `whistle.cact` model weights file.
     #[arg(
         long,
-        env = "QUICKWAH_MODEL_PATH",
+        env = "QUICKWAH_STT_MODEL_PATH",
         default_value = "/models/whistle.cact"
     )]
-    pub model: PathBuf,
+    pub model_path: PathBuf,
 
     /// Optional forced ISO 639-1 language (`en|de|fr|es|it|nl|pl`) to skip language-ID latency.
-    #[arg(long, env = "QUICKWAH_LANGUAGE")]
+    #[arg(long, env = "QUICKWAH_STT_LANGUAGE")]
     pub language: Option<Language>,
 
     /// Number of decoder layers to execute (`2..=8`).
     #[arg(
         long,
-        env = "QUICKWAH_LAYERS",
+        env = "QUICKWAH_STT_LAYERS",
         default_value_t = MAX_DECODER_LAYERS as u8,
         value_parser = clap::value_parser!(u8).range(MIN_DECODER_LAYERS as i64..=MAX_DECODER_LAYERS as i64)
     )]
@@ -60,29 +60,29 @@ pub struct SttArgs {
     pub threads: Option<NonZeroUsize>,
 
     /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
-    #[arg(long, env = "HA_URL")]
+    #[arg(long, env = "QUICKWAH_HA_URL")]
     pub ha_url: Option<String>,
 
     /// Optional Home Assistant long-lived access token (never logged).
-    #[arg(long, env = "HA_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "QUICKWAH_HA_TOKEN", hide_env_values = true)]
     pub ha_token: Option<String>,
 
     /// Interval in seconds between Home Assistant keyword refreshes.
-    #[arg(long, env = "QUICKWAH_REFRESH_SECS", default_value_t = 3600)]
+    #[arg(long, env = "QUICKWAH_HA_REFRESH_SECS", default_value_t = 3600)]
     pub ha_refresh_secs: u64,
 
     /// Optional comma-separated extra keywords to bias during beam search.
-    #[arg(long, env = "QUICKWAH_EXTRA_KEYWORDS", value_delimiter = ',')]
+    #[arg(long, env = "QUICKWAH_STT_EXTRA_KEYWORDS", value_delimiter = ',')]
     pub extra_keywords: Vec<String>,
 
     /// Maximum concurrent inference requests (defaults to 1 for low-power CPUs).
-    #[arg(long, env = "QUICKWAH_MAX_CONCURRENT", default_value = "1")]
+    #[arg(long, env = "QUICKWAH_STT_MAX_CONCURRENT", default_value = "1")]
     pub max_concurrent: NonZeroUsize,
 
     /// Interim streaming decode cadence in milliseconds (must be >= 250).
     #[arg(
         long,
-        env = "QUICKWAH_STREAM_INTERVAL_MS",
+        env = "QUICKWAH_STT_STREAM_INTERVAL_MS",
         default_value_t = DEFAULT_STREAM_INTERVAL_MS,
         value_parser = clap::value_parser!(u64).range(MIN_STREAM_INTERVAL_MS..)
     )]
@@ -95,7 +95,7 @@ pub struct SttArgs {
     /// Enable or disable Wyoming transcript streaming via environment variable (`true`/`false`).
     #[arg(
         long = "streaming",
-        env = "QUICKWAH_STREAMING",
+        env = "QUICKWAH_STT_STREAMING",
         default_value_t = true,
         action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new(),
@@ -104,7 +104,7 @@ pub struct SttArgs {
     pub streaming: bool,
 
     /// Reuse cached encoder state on `audio-stop` when trailing audio is pure silence.
-    #[arg(long, env = "QUICKWAH_REUSE_ENCODER_ON_SILENCE")]
+    #[arg(long, env = "QUICKWAH_STT_REUSE_ENCODER_ON_SILENCE")]
     pub reuse_encoder_on_silence: bool,
 }
 
@@ -160,7 +160,7 @@ pub async fn run() -> Result<()> {
 
     info!(
         uri = %args.uri,
-        model = %args.model.display(),
+        model_path = %args.model_path.display(),
         language = ?args.language,
         layers = args.layers,
         threads = num_threads,
@@ -175,8 +175,8 @@ pub async fn run() -> Result<()> {
     );
 
     let model = Arc::new(
-        WhistleModel::from_file(&args.model)
-            .with_context(|| format!("failed to load model from {}", args.model.display()))?,
+        WhistleModel::from_file(&args.model_path)
+            .with_context(|| format!("failed to load model from {}", args.model_path.display()))?,
     );
 
     let initial_automaton = model.compile_keywords(&extra_keywords);
@@ -247,14 +247,35 @@ mod tests {
         assert!(reuse.server_stream_config().engine.reuse_encoder_on_silence);
 
         let cmd = <SttArgs as clap::CommandFactory>::command();
-        let reuse_arg = cmd
-            .get_arguments()
-            .find(|a| a.get_id() == "reuse_encoder_on_silence")
-            .expect("reuse_encoder_on_silence arg must exist");
-        assert_eq!(
-            reuse_arg.get_env().and_then(|s| s.to_str()),
-            Some("QUICKWAH_REUSE_ENCODER_ON_SILENCE")
-        );
+        let expected_envs = [
+            ("uri", "QUICKWAH_STT_URI"),
+            ("model_path", "QUICKWAH_STT_MODEL_PATH"),
+            ("language", "QUICKWAH_STT_LANGUAGE"),
+            ("layers", "QUICKWAH_STT_LAYERS"),
+            ("threads", "QUICKWAH_THREADS"),
+            ("ha_url", "QUICKWAH_HA_URL"),
+            ("ha_token", "QUICKWAH_HA_TOKEN"),
+            ("ha_refresh_secs", "QUICKWAH_HA_REFRESH_SECS"),
+            ("extra_keywords", "QUICKWAH_STT_EXTRA_KEYWORDS"),
+            ("max_concurrent", "QUICKWAH_STT_MAX_CONCURRENT"),
+            ("stream_interval_ms", "QUICKWAH_STT_STREAM_INTERVAL_MS"),
+            ("streaming", "QUICKWAH_STT_STREAMING"),
+            (
+                "reuse_encoder_on_silence",
+                "QUICKWAH_STT_REUSE_ENCODER_ON_SILENCE",
+            ),
+        ];
+        for (id, env_name) in expected_envs {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("missing CLI arg '{id}'"));
+            assert_eq!(
+                arg.get_env().and_then(|s| s.to_str()),
+                Some(env_name),
+                "unexpected env var for '{id}'"
+            );
+        }
 
         let disabled = SttArgs::try_parse_from(["quickwah", "--no-streaming"]).unwrap();
         assert!(!disabled.streaming_enabled());

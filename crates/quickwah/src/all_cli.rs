@@ -4,7 +4,7 @@
 //! Conversation Agent (`needle-engine`), and Wyoming TTS (`tts-engine`) in a
 //! single process sharing:
 //! - ONE global `rayon` thread pool (`--threads` / `QUICKWAH_THREADS`), and
-//! - ONE Home Assistant WebSocket entity cache (`HA_URL` / `HA_TOKEN`) feeding
+//! - ONE Home Assistant WebSocket entity cache (`QUICKWAH_HA_URL` / `QUICKWAH_HA_TOKEN`) feeding
 //!   both STT keyword biasing and Conversation Agent entity shortlisting.
 
 use std::num::NonZeroUsize;
@@ -65,15 +65,15 @@ pub struct AllArgs {
     pub threads: Option<NonZeroUsize>,
 
     /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
-    #[arg(long, env = "HA_URL")]
+    #[arg(long, env = "QUICKWAH_HA_URL")]
     pub ha_url: Option<String>,
 
     /// Optional Home Assistant long-lived access token (never logged).
-    #[arg(long, env = "HA_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "QUICKWAH_HA_TOKEN", hide_env_values = true)]
     pub ha_token: Option<String>,
 
     /// Interval in seconds between shared Home Assistant registry/keyword refreshes.
-    #[arg(long, env = "QUICKWAH_REFRESH_SECS", default_value_t = 3600)]
+    #[arg(long, env = "QUICKWAH_HA_REFRESH_SECS", default_value_t = 3600)]
     pub ha_refresh_secs: u64,
 
     // -------------------------------------------------------------------------
@@ -86,59 +86,59 @@ pub struct AllArgs {
     /// Path to the `whistle.cact` model weights file.
     #[arg(
         long,
-        env = "QUICKWAH_MODEL_PATH",
+        env = "QUICKWAH_STT_MODEL_PATH",
         default_value = "/models/whistle.cact"
     )]
-    pub stt_model: PathBuf,
+    pub stt_model_path: PathBuf,
 
     /// Optional forced ISO 639-1 language (`en|de|fr|es|it|nl|pl`) to skip language-ID latency.
-    #[arg(long, env = "QUICKWAH_LANGUAGE")]
-    pub language: Option<Language>,
+    #[arg(long, env = "QUICKWAH_STT_LANGUAGE")]
+    pub stt_language: Option<Language>,
 
     /// Number of Whistle decoder layers to execute (`2..=8`).
     #[arg(
         long,
-        env = "QUICKWAH_LAYERS",
+        env = "QUICKWAH_STT_LAYERS",
         default_value_t = MAX_DECODER_LAYERS as u8,
         value_parser = clap::value_parser!(u8).range(MIN_DECODER_LAYERS as i64..=MAX_DECODER_LAYERS as i64)
     )]
-    pub layers: u8,
+    pub stt_layers: u8,
 
     /// Optional comma-separated extra keywords to bias during STT beam search.
-    #[arg(long, env = "QUICKWAH_EXTRA_KEYWORDS", value_delimiter = ',')]
-    pub extra_keywords: Vec<String>,
+    #[arg(long, env = "QUICKWAH_STT_EXTRA_KEYWORDS", value_delimiter = ',')]
+    pub stt_extra_keywords: Vec<String>,
 
     /// Maximum concurrent STT inference requests (defaults to 1 for low-power CPUs).
-    #[arg(long, env = "QUICKWAH_MAX_CONCURRENT", default_value = "1")]
+    #[arg(long, env = "QUICKWAH_STT_MAX_CONCURRENT", default_value = "1")]
     pub stt_max_concurrent: NonZeroUsize,
 
     /// Interim STT streaming decode cadence in milliseconds (must be >= 250).
     #[arg(
         long,
-        env = "QUICKWAH_STREAM_INTERVAL_MS",
+        env = "QUICKWAH_STT_STREAM_INTERVAL_MS",
         default_value_t = DEFAULT_STREAM_INTERVAL_MS,
         value_parser = clap::value_parser!(u64).range(MIN_STREAM_INTERVAL_MS..)
     )]
-    pub stream_interval_ms: u64,
+    pub stt_stream_interval_ms: u64,
 
     /// Disable Wyoming transcript streaming (reverts to batch-only `transcript` on `audio-stop`).
-    #[arg(long = "no-streaming")]
-    pub no_streaming: bool,
+    #[arg(long = "stt-no-streaming")]
+    pub stt_no_streaming: bool,
 
     /// Enable or disable Wyoming transcript streaming via environment variable (`true`/`false`).
     #[arg(
-        long = "streaming",
-        env = "QUICKWAH_STREAMING",
+        long = "stt-streaming",
+        env = "QUICKWAH_STT_STREAMING",
         default_value_t = true,
         action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new(),
         hide = true
     )]
-    pub streaming: bool,
+    pub stt_streaming: bool,
 
     /// Reuse cached STT encoder state on `audio-stop` when trailing audio is pure silence.
-    #[arg(long, env = "QUICKWAH_REUSE_ENCODER_ON_SILENCE")]
-    pub reuse_encoder_on_silence: bool,
+    #[arg(long, env = "QUICKWAH_STT_REUSE_ENCODER_ON_SILENCE")]
+    pub stt_reuse_encoder_on_silence: bool,
 
     // -------------------------------------------------------------------------
     // Conversation Agent (OpenAI HTTP)
@@ -153,7 +153,7 @@ pub struct AllArgs {
         env = "QUICKWAH_AGENT_MODEL_PATH",
         default_value = "/models/needle3.cact"
     )]
-    pub agent_model: PathBuf,
+    pub agent_model_path: PathBuf,
 
     /// Active Needle 3 ladder depth (`2..=20`).
     #[arg(
@@ -213,28 +213,28 @@ pub struct AllArgs {
     pub tts_uri: String,
 
     /// Directory containing `KittenTTS` 2 model artifacts (`config.json`, `vocab.json`, `voices_en.npz`, `.safetensors`).
-    #[arg(long, env = "TTS_MODEL_DIR", default_value = DEFAULT_TTS_MODEL_DIR)]
+    #[arg(long, env = "QUICKWAH_TTS_MODEL_DIR", default_value = DEFAULT_TTS_MODEL_DIR)]
     pub tts_model_dir: PathBuf,
 
     /// Optional default TTS voice name or key when a request omits a voice.
-    #[arg(long, env = "TTS_VOICE")]
+    #[arg(long, env = "QUICKWAH_TTS_VOICE")]
     pub tts_voice: Option<String>,
 
     /// Default TTS speech speed multiplier (`> 0.0`, default `1.0`).
     #[arg(
         long,
-        env = "TTS_SPEED",
+        env = "QUICKWAH_TTS_SPEED",
         default_value_t = DEFAULT_TTS_SPEED,
         value_parser = parse_speed
     )]
     pub tts_speed: f32,
 
     /// Number of mono PCM samples per streamed TTS `audio-chunk` event (default `2400` = 100 ms @ 24 kHz).
-    #[arg(long, env = "TTS_CHUNK_SAMPLES", default_value_t = NonZeroUsize::new(DEFAULT_CHUNK_SAMPLES).expect("non-zero default chunk samples"))]
+    #[arg(long, env = "QUICKWAH_TTS_CHUNK_SAMPLES", default_value_t = NonZeroUsize::new(DEFAULT_CHUNK_SAMPLES).expect("non-zero default chunk samples"))]
     pub tts_chunk_samples: NonZeroUsize,
 
     /// Maximum concurrent TTS synthesis requests (default `2`).
-    #[arg(long, env = "TTS_MAX_CONCURRENT", default_value_t = NonZeroUsize::new(DEFAULT_TTS_MAX_CONCURRENT).expect("non-zero default max concurrent"))]
+    #[arg(long, env = "QUICKWAH_TTS_MAX_CONCURRENT", default_value_t = NonZeroUsize::new(DEFAULT_TTS_MAX_CONCURRENT).expect("non-zero default max concurrent"))]
     pub tts_max_concurrent: NonZeroUsize,
 }
 
@@ -242,7 +242,7 @@ impl AllArgs {
     /// Returns whether Wyoming STT transcript streaming is enabled.
     #[must_use]
     pub const fn streaming_enabled(&self) -> bool {
-        self.streaming && !self.no_streaming
+        self.stt_streaming && !self.stt_no_streaming
     }
 
     /// Builds the Wyoming STT server streaming configuration from CLI flags.
@@ -251,8 +251,8 @@ impl AllArgs {
         ServerStreamConfig {
             enabled: self.streaming_enabled(),
             engine: StreamConfig {
-                step_interval_ms: self.stream_interval_ms,
-                reuse_encoder_on_silence: self.reuse_encoder_on_silence,
+                step_interval_ms: self.stt_stream_interval_ms,
+                reuse_encoder_on_silence: self.stt_reuse_encoder_on_silence,
                 ..StreamConfig::default()
             },
         }
@@ -321,7 +321,7 @@ pub async fn run() -> Result<()> {
     let stt_bind_addr = parse_wyoming_uri(&args.stt_uri)?;
     let tts_bind_addr = parse_wyoming_uri(&args.tts_uri)?;
     let stt_stream_config = args.stt_stream_config();
-    let extra_keywords = clean_and_dedupe_keywords(args.extra_keywords);
+    let extra_keywords = clean_and_dedupe_keywords(args.stt_extra_keywords);
 
     let ha_config = match (args.ha_url.as_deref(), args.ha_token.as_deref()) {
         (Some(url), Some(token)) if !token.trim().is_empty() => Some(HaClientConfig::new(
@@ -354,11 +354,11 @@ pub async fn run() -> Result<()> {
     info!(
         threads = num_threads,
         stt_uri = %args.stt_uri,
-        stt_model = %args.stt_model.display(),
-        stt_layers = args.layers,
+        stt_model_path = %args.stt_model_path.display(),
+        stt_layers = args.stt_layers,
         stt_streaming = stt_stream_config.enabled,
         agent_bind = %args.agent_bind,
-        agent_model = %args.agent_model.display(),
+        agent_model_path = %args.agent_model_path.display(),
         agent_depth = agent_config.depth,
         tts_uri = %args.tts_uri,
         tts_model_dir = %args.tts_model_dir.display(),
@@ -368,18 +368,22 @@ pub async fn run() -> Result<()> {
     );
 
     // 1. Load all three engines into the shared process memory space.
-    let whistle_model = Arc::new(WhistleModel::from_file(&args.stt_model).with_context(|| {
-        format!(
-            "failed to load Whistle STT model from {}",
-            args.stt_model.display()
-        )
-    })?);
-    let needle_model = Arc::new(NeedleModel::from_file(&args.agent_model).with_context(|| {
-        format!(
-            "failed to load Needle 3 agent model from {}",
-            args.agent_model.display()
-        )
-    })?);
+    let whistle_model = Arc::new(WhistleModel::from_file(&args.stt_model_path).with_context(
+        || {
+            format!(
+                "failed to load Whistle STT model from {}",
+                args.stt_model_path.display()
+            )
+        },
+    )?);
+    let needle_model = Arc::new(NeedleModel::from_file(&args.agent_model_path).with_context(
+        || {
+            format!(
+                "failed to load Needle 3 agent model from {}",
+                args.agent_model_path.display()
+            )
+        },
+    )?);
     let tts_engine = Arc::new(TtsEngine::load_from_dir(&args.tts_model_dir).with_context(
         || {
             format!(
@@ -415,8 +419,8 @@ pub async fn run() -> Result<()> {
     let stt_state = Arc::new(
         SttServerState::new(
             transcriber,
-            args.language,
-            usize::from(args.layers),
+            args.stt_language,
+            usize::from(args.stt_layers),
             Arc::clone(&keywords),
             stt_max_concurrent,
         )
@@ -545,9 +549,15 @@ mod tests {
     fn cli_defaults_and_env_bindings() {
         let defaults = AllArgs::try_parse_from(["quickwah"]).unwrap();
         assert_eq!(defaults.stt_uri, "tcp://0.0.0.0:10300");
-        assert_eq!(defaults.stt_model, PathBuf::from("/models/whistle.cact"));
+        assert_eq!(
+            defaults.stt_model_path,
+            PathBuf::from("/models/whistle.cact")
+        );
         assert_eq!(defaults.agent_bind, "0.0.0.0:8080");
-        assert_eq!(defaults.agent_model, PathBuf::from("/models/needle3.cact"));
+        assert_eq!(
+            defaults.agent_model_path,
+            PathBuf::from("/models/needle3.cact")
+        );
         assert_eq!(defaults.agent_depth, 20);
         assert_eq!(defaults.tts_uri, "tcp://0.0.0.0:10200");
         assert_eq!(defaults.tts_model_dir, PathBuf::from("/models/kitten-tts"));
@@ -558,18 +568,42 @@ mod tests {
         let cmd = <AllArgs as clap::CommandFactory>::command();
         let expected_envs = [
             ("threads", "QUICKWAH_THREADS"),
-            ("ha_url", "HA_URL"),
-            ("ha_token", "HA_TOKEN"),
-            ("ha_refresh_secs", "QUICKWAH_REFRESH_SECS"),
+            ("ha_url", "QUICKWAH_HA_URL"),
+            ("ha_token", "QUICKWAH_HA_TOKEN"),
+            ("ha_refresh_secs", "QUICKWAH_HA_REFRESH_SECS"),
             ("stt_uri", "QUICKWAH_STT_URI"),
-            ("stt_model", "QUICKWAH_MODEL_PATH"),
+            ("stt_model_path", "QUICKWAH_STT_MODEL_PATH"),
+            ("stt_language", "QUICKWAH_STT_LANGUAGE"),
+            ("stt_layers", "QUICKWAH_STT_LAYERS"),
+            ("stt_extra_keywords", "QUICKWAH_STT_EXTRA_KEYWORDS"),
+            ("stt_max_concurrent", "QUICKWAH_STT_MAX_CONCURRENT"),
+            ("stt_stream_interval_ms", "QUICKWAH_STT_STREAM_INTERVAL_MS"),
+            ("stt_streaming", "QUICKWAH_STT_STREAMING"),
+            (
+                "stt_reuse_encoder_on_silence",
+                "QUICKWAH_STT_REUSE_ENCODER_ON_SILENCE",
+            ),
             ("agent_bind", "QUICKWAH_AGENT_BIND"),
-            ("agent_model", "QUICKWAH_AGENT_MODEL_PATH"),
+            ("agent_model_path", "QUICKWAH_AGENT_MODEL_PATH"),
             ("agent_depth", "QUICKWAH_AGENT_DEPTH"),
+            ("agent_max_concurrent", "QUICKWAH_AGENT_MAX_CONCURRENT"),
+            ("agent_act_threshold", "QUICKWAH_AGENT_ACT_THRESHOLD"),
+            (
+                "agent_confirm_threshold",
+                "QUICKWAH_AGENT_CONFIRM_THRESHOLD",
+            ),
+            ("agent_max_tools", "QUICKWAH_AGENT_MAX_TOOLS"),
+            (
+                "agent_prefix_cache_capacity",
+                "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
+            ),
+            ("agent_api_key", "QUICKWAH_AGENT_API_KEY"),
             ("tts_uri", "QUICKWAH_TTS_URI"),
-            ("tts_model_dir", "TTS_MODEL_DIR"),
-            ("tts_voice", "TTS_VOICE"),
-            ("tts_speed", "TTS_SPEED"),
+            ("tts_model_dir", "QUICKWAH_TTS_MODEL_DIR"),
+            ("tts_voice", "QUICKWAH_TTS_VOICE"),
+            ("tts_speed", "QUICKWAH_TTS_SPEED"),
+            ("tts_chunk_samples", "QUICKWAH_TTS_CHUNK_SAMPLES"),
+            ("tts_max_concurrent", "QUICKWAH_TTS_MAX_CONCURRENT"),
         ];
         for (id, env_name) in expected_envs {
             let arg = cmd
