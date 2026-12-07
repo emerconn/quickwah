@@ -9,9 +9,9 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 `quickwah` runs **entirely on CPU**, no GPU required. Compared to `faster-whisper` on low-power CPUs (such as an Intel Celeron J4125 NAS or Raspberry Pi-class hardware), `quickwah` delivers:
 
 - **7–70× faster** transcription (`0.08–0.11s` for a 3.75s voice command)
-- **~6–15× less memory** (`32–53 MiB` RSS)
 - **~40× smaller container image** (`19.9 MB` `FROM scratch` with `whistle.cact` baked in)
 - **6–75× less CPU per command** (`0.24–0.33 CPU-s`)
+- **~6–15× less memory** (`32–53 MiB` RSS)
 
 ## Key Features
 
