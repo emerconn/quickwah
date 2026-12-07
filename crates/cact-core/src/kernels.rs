@@ -12273,8 +12273,8 @@ mod tests {
             .map(|i| ((i as f32 * 0.17).sin()) * 0.25)
             .collect();
         let mut table = [0i8; 16];
-        for (i, slot) in table.iter_mut().enumerate() {
-            *slot = ((i as i16) * 15 - 112) as i8;
+        for (i, slot) in (0i16..).zip(table.iter_mut()) {
+            *slot = (i * 15 - 112) as i8;
         }
         let nf_tiled4 = QMat::tile_nf4(&nf, rows, n_groups);
         let mat = QMat {
