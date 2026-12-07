@@ -119,16 +119,18 @@ While Home Assistant's per-stage local hops only add ~0.5–2 ms, **`quickwah-al
 
 ## Roadmap
 
+Progress is tracked in the [End-to-End Voice Assistant Roadmap (#120)](https://github.com/emerconn/quickwah/issues/120):
+
 1. **STT (`quickwah-stt` / Whistle)** — Done ([Whistle Specification](whistle-spec.md)).
-2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Done. Extracted shared `.cact` loader, probe head parsing, and SIMD kernels with zero regression on Whistle benchmarks.
-3. **Needle 3 engine (`needle-engine`)** — Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
-4. **HA Conversation Agent (`quickwah-agent`)** — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
-5. **TTS (`tts-engine` / `quickwah-tts`)** — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
-6. **Multi-target packaging (`quickwah-all` & standalone images)** — Ship `quickwah-stt`, `quickwah-agent`, `quickwah-tts`, and `quickwah-all` `FROM scratch` images from one multi-target `Dockerfile` while keeping existing `ghcr.io/emerconn/quickwah` STT deployments backwards-compatible.
+2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Done ([#114](https://github.com/emerconn/quickwah/pull/114)). Extracted shared `.cact` loader, probe head parsing, and SIMD kernels with zero regression on Whistle benchmarks.
+3. **Needle 3 engine (`needle-engine`)** ([#115](https://github.com/emerconn/quickwah/issues/115)) — Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
+4. **HA Conversation Agent (`quickwah-agent`)** ([#116](https://github.com/emerconn/quickwah/issues/116)) — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
+5. **TTS (`tts-engine` / `quickwah-tts`)** ([#117](https://github.com/emerconn/quickwah/issues/117)) — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
+6. **Multi-target packaging (`quickwah-all` & standalone images)** ([#118](https://github.com/emerconn/quickwah/issues/118)) — Ship `quickwah-stt`, `quickwah-agent`, `quickwah-tts`, and `quickwah-all` `FROM scratch` images from one multi-target `Dockerfile` while keeping existing `ghcr.io/emerconn/quickwah` STT deployments backwards-compatible.
 
 ## Potential Future Optimizations
 
-> **Deferred:** Only pursue these once the entire end-to-end voice stack is built and running smoothly on low-end hardware.
+> **Deferred ([#119](https://github.com/emerconn/quickwah/issues/119)):** Only pursue these once the entire end-to-end voice stack is built and running smoothly on low-end hardware.
 
 - **Fine-tuning Whistle** ([Fine-tuning Whistle guide](https://cactuscompute.com/blog/finetuning-whistle)): Adapt Whistle to smart-home command phrasing, far-field/noisy room acoustics, accents, and domain vocabulary beyond runtime keyword biasing.
 - **Fine-tuning Needle 3** ([Fine-tuning Needle guide](https://cactuscompute.com/blog/finetuning-needle)): Fine-tune Needle 3 specifically on Home Assistant Assist tool schemas (`HassTurnOn`, `HassLightSet`, `HassClimateSetTemperature`, multi-step requests, and refusals) to improve accuracy—and potentially run reliably at **smaller, faster ladder depths** (e.g., `L=8` or `L=12`) on Raspberry Pi / Celeron CPUs.
