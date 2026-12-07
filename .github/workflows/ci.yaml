@@ -156,7 +156,7 @@ jobs:
         with:
           tool: cargo-deny
       - name: Check dependencies
-        run: cargo-deny check --color always
+        run: cargo-deny check
 
   image-amd64:
     name: Image [AMD64]
