@@ -1,5 +1,6 @@
 /target
 /docs/book
+/docs/src/changelog.md
 models/*.cact
 .env
 .env.*
