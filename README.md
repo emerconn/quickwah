@@ -14,8 +14,7 @@ The fastest & lightest [Wyoming](https://github.com/rhasspy/wyoming) speech-to-t
 ## Key Features
 
 - **Tiny & self-contained**: ~20 MB Docker image with the model built in.
-- **CPU-only**: No GPU, CUDA, or hardware accelerator passthrough needed.
-- **Runs on any CPU**: Fast on low-power NAS boxes, Raspberry Pis, and mini-PCs alike.
+- **CPU-only**: Fast on low-power NAS boxes, Raspberry Pis, and mini-PCs alike—no GPU, CUDA, or hardware accelerator passthrough needed.
 - **Live-streaming**: Transcribes as you speak, with support for long (>30s) commands.
 - **Home Assistant aware**: Automatically learns your device and room names to improve smart-home accuracy.
 - **7 languages**: English, German, French, Spanish, Italian, Dutch, and Polish.
