@@ -5,7 +5,7 @@ Dev-only script. Requires `cactus-compute` (installable via `uv` with Python 3.1
 
     uv venv --python 3.12 /tmp/cactus-venv
     uv pip install --python /tmp/cactus-venv/bin/python cactus-compute
-    /tmp/cactus-venv/bin/python scripts/generate_golden.py
+    /tmp/cactus-venv/bin/python scripts/generate_whistle_golden.py
 """
 
 from __future__ import annotations
