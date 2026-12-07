@@ -27,12 +27,14 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       actions: ${{ steps.filter.outputs.actions }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: filter
+      - name: Detect changes
+        id: filter
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -67,12 +69,12 @@ jobs:
     env:
       OPENGREP_VERSION: v2.1.0
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Install Opengrep and rules
+      - name: Install Opengrep
         run: |
           curl -fsSL \
             "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_x86" \
@@ -82,7 +84,7 @@ jobs:
           # Workspace already enforces unsafe_code = "warn" (-D warnings) for audited SIMD/mmap blocks.
           rm -f "${RUNNER_TEMP}/opengrep-rules/rust/lang/security/unsafe-usage.yml"
 
-      - name: Run Opengrep scan
+      - name: Run Opengrep
         run: |
           "${RUNNER_TEMP}/opengrep" scan \
             --force-color \
@@ -93,7 +95,7 @@ jobs:
           jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
             "${RUNNER_TEMP}/opengrep-raw.sarif" > "${RUNNER_TEMP}/opengrep.sarif"
 
-      - name: Upload SARIF results
+      - name: Upload SARIF
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: ${{ runner.temp }}/opengrep.sarif
@@ -109,7 +111,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
