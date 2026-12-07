@@ -1,4 +1,4 @@
-//! Core numerical kernels for Cactus Whistle inference.
+//! Core numerical kernels for Cactus (`.cact`) model inference.
 //!
 //! Includes runtime-dispatched SIMD implementations for `x86_64` (`avx2+fma`,
 //! `sse4.1`) and `aarch64` (`neon+dotprod`, `neon`), with exact scalar
@@ -1951,12 +1951,17 @@ fn sinkhorn_4x4(k: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     p
 }
 
-/// Computes `mhc.begin(layer, stream)` and writes the mixed block input into `u_out` (`[d_model]`).
+/// Computes `mhc.begin(layer, lane_idx, stream)` and writes the mixed block input into `u_out` (`[d_model]`).
+///
+/// `layer` indexes the weight rows in `mhc` (`a_pre[layer]`, `b_pre[layer * 4..]`, `phi_pre[layer * 4..]`),
+/// while `lane_idx` selects the residual lane bias (`lane_idx % 4`): pass `layer` at full depth, or the
+/// active ordinal position `sub_pos` when running a ladder-sliced subnetwork.
 #[allow(clippy::too_many_arguments)]
 pub fn mhc_begin(
     mmap: &[u8],
     mhc: &MhcWeights,
     layer: usize,
+    lane_idx: usize,
     stream: &[f32],
     d_model: usize,
     nx_scratch: &mut [f32],
@@ -1985,7 +1990,7 @@ pub fn mhc_begin(
         &mut res,
     );
 
-    let lane = layer % LANES;
+    let lane = lane_idx % LANES;
     let a_pre = mhc.a_pre[layer];
     let a_post = mhc.a_post[layer];
     let a_res = mhc.a_res[layer];
@@ -2270,7 +2275,10 @@ fn hada_cond_u(sm: &[f32; 8], cond_u: &[f32], out: &mut [f32; 512]) {
     hada_cond_u_scalar(sm, cond_u, out);
 }
 
-/// Monarch Hadamard MLP forward pass (`N = 512`, factors `16 x 32`, rank `8`).
+/// Monarch Hadamard MLP forward pass.
+///
+/// Dispatches to `N = 512` (`16 x 32`, rank `8`) for Whistle (`d_model == 512 && hada_n == 512`)
+/// or `N = 1024` (`32 x 32`, rank `8` with zero-pad/slice) for Needle (`d_model == 768 && hada_n == 1024`).
 pub fn hada_mlp(
     x: &[f32],
     w: &HadaMlpWeights,
@@ -2279,6 +2287,11 @@ pub fn hada_mlp(
     scratch: &mut HadaMlpScratch,
     out: &mut [f32],
 ) {
+    if x.len() == crate::hada_1024::HADA_1024_D_MODEL && w.d1.len() == crate::hada_1024::HADA_1024_N
+    {
+        crate::hada_1024::hada_mlp_768_1024_stack(x, w, p1, p2, out);
+        return;
+    }
     debug_assert_eq!(x.len(), 512);
     debug_assert_eq!(out.len(), 512);
 
@@ -12131,5 +12144,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mhc_begin_uses_explicit_lane_idx_independently_of_layer() {
+        const LANES: usize = 4;
+        const D_MODEL: usize = 128;
+        const LAYERS: usize = 6;
+        const STREAM_DIM: usize = LANES * D_MODEL;
+
+        let make_zero_qmat = |rows: usize| QMat {
+            rows,
+            cols: STREAM_DIM,
+            group_size: 128,
+            bits: 4,
+            n_groups: STREAM_DIM / 128,
+            row_bytes: STREAM_DIM / 2,
+            data_offset: 0,
+            table: [0i8; 16],
+            nf: vec![0.0; rows * (STREAM_DIM / 128)],
+            nf_tiled4: QMat::tile_nf4(
+                &vec![0.0; rows * (STREAM_DIM / 128)],
+                rows,
+                STREAM_DIM / 128,
+            ),
+        };
+
+        let mmap = vec![0u8; LAYERS * LANES * LANES * (STREAM_DIM / 2)];
+        let mhc = MhcWeights {
+            a_pre: vec![1.0; LAYERS],
+            a_post: vec![1.0; LAYERS],
+            a_res: vec![1.0; LAYERS],
+            b_pre: vec![0.0; LAYERS * LANES],
+            b_post: vec![0.0; LAYERS * LANES],
+            b_res: vec![0.0; LAYERS * LANES * LANES],
+            phi_pre: make_zero_qmat(LAYERS * LANES),
+            phi_post: make_zero_qmat(LAYERS * LANES),
+            phi_res: make_zero_qmat(LAYERS * LANES * LANES),
+        };
+
+        let mut stream = vec![0.0f32; STREAM_DIM];
+        for lane in 0..LANES {
+            for c in 0..D_MODEL {
+                stream[lane * D_MODEL + c] = (lane + 1) as f32;
+            }
+        }
+        let mut nx = vec![0.0f32; STREAM_DIM];
+        let mut quant = QuantizedActivation::default();
+        let mut u_layer_lane = vec![0.0f32; D_MODEL];
+        let mut u_subpos_lane = vec![0.0f32; D_MODEL];
+
+        // Layer 5 has `layer % 4 == 1`, while sub_pos 2 has `sub_pos % 4 == 2`.
+        let step_l = mhc_begin(
+            &mmap,
+            &mhc,
+            5,
+            5,
+            &stream,
+            D_MODEL,
+            &mut nx,
+            &mut quant,
+            &mut u_layer_lane,
+        );
+        let step_s = mhc_begin(
+            &mmap,
+            &mhc,
+            5,
+            2,
+            &stream,
+            D_MODEL,
+            &mut nx,
+            &mut quant,
+            &mut u_subpos_lane,
+        );
+
+        // Dominant pre-bias (+4 vs -4) follows `lane_idx % 4`.
+        assert!(step_l.h_pre[1] > 0.9 && step_l.h_pre[2] < 0.1);
+        assert!(step_s.h_pre[2] > 0.9 && step_s.h_pre[1] < 0.1);
+        assert!(step_l.h_post[1] > 0.9 && step_l.h_post[2] < 0.1);
+        assert!(step_s.h_post[2] > 0.9 && step_s.h_post[1] < 0.1);
+        // Mixed output u reflects the different selected lane.
+        assert!((u_subpos_lane[0] - u_layer_lane[0]).abs() > 0.5);
     }
 }

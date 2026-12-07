@@ -502,6 +502,7 @@ fn decoder_step_inner(
             mmap,
             &model.decoder_mhc,
             l,
+            l % 4,
             &ws.stream,
             d_model,
             &mut ws.nx,

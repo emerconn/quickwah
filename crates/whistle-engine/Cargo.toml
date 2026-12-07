@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-memmap2 = "0.9"
+cact-core = { path = "../cact-core" }
 rayon = "1.10"
 thiserror = "2"
 

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/cact-core",
     "crates/whistle-engine",
     "crates/quickwah",
 ]

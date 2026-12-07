@@ -120,7 +120,7 @@ While Home Assistant's per-stage local hops only add ~0.5–2 ms, **`quickwah-al
 ## Roadmap
 
 1. **STT (`quickwah-stt` / Whistle)** — Done ([Whistle Specification](whistle-spec.md)).
-2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Extract shared `.cact` loader and SIMD kernels with zero regression on Whistle benchmarks.
+2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Done. Extracted shared `.cact` loader, probe head parsing, and SIMD kernels with zero regression on Whistle benchmarks.
 3. **Needle 3 engine (`needle-engine`)** — Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
 4. **HA Conversation Agent (`quickwah-agent`)** — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
 5. **TTS (`tts-engine` / `quickwah-tts`)** — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.

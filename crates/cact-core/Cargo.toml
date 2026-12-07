@@ -1,0 +1,18 @@
+[package]
+name = "cact-core"
+description = "Pure-Rust .cact binary container loader, SentencePiece BPE tokenizer, and SIMD inference kernels"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+memmap2 = "0.9"
+rayon = "1.10"
+thiserror = "2"
