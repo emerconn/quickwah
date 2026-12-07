@@ -44,6 +44,13 @@ jobs:
         with:
           tool: mdbook
 
+      - name: Prepare changelog
+        run: |
+          sed -E \
+            -e 's/^## \[([^]]+)\]\(([^)]+)\) \(([^)]+)\)$/## \1 (\3)\n\n[Full diff](\2)/' \
+            -e 's/^### (.+)$/**\1**/' \
+            CHANGELOG.md > docs/src/changelog.md
+
       - name: Build docs
         run: mdbook build docs
 
