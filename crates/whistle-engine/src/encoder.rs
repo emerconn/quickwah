@@ -887,6 +887,7 @@ fn run_block_entry_batch(
             mmap,
             &model.encoder_mhc,
             l,
+            l % 4,
             stream_t,
             d_model,
             &mut scratch.nx,

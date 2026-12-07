@@ -7,7 +7,7 @@ pub mod beam;
 pub mod cact;
 pub mod decoder;
 pub mod encoder;
-pub mod kernels;
+pub use cact_core::kernels;
 pub mod keywords;
 pub mod stream;
 
@@ -151,6 +151,15 @@ pub enum WhistleError {
     /// Transcription was cancelled via a cooperative cancellation flag.
     #[error("transcription cancelled")]
     Cancelled,
+}
+
+impl From<cact_core::CactError> for WhistleError {
+    fn from(err: cact_core::CactError) -> Self {
+        match err {
+            cact_core::CactError::Io(e) => Self::Io(e),
+            cact_core::CactError::InvalidModelFormat(msg) => Self::InvalidModelFormat(msg),
+        }
+    }
 }
 
 pub use keywords::{KeywordAutomaton, KeywordState};
