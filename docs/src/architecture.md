@@ -75,38 +75,56 @@ Receives the synthesized audio stream from Home Assistant and plays it back on t
 
 ## Repository & Deployment Strategy
 
-All components live in a **single Cargo workspace monorepo** rather than separate repositories, because **~68% of the existing codebase (~16k lines)** is directly shared across stages—most notably `needle3.cact` and `whistle.cact` share the exact same binary format (`0x05E12A84`), codebooks, BPE tokenizer, and runtime-dispatched CQ2/CQ4 SIMD kernels.
+`quickwah` remains the **global project and suite name**, with every component living in a **single Cargo workspace monorepo**. Over **~68% of the existing codebase (~16k lines)** is shared across stages—most notably `needle3.cact` and `whistle.cact` share the exact same binary format (`0x05E12A84`), Lloyd-Max codebooks, BPE tokenizer, and runtime-dispatched CQ2/CQ4 SIMD kernels.
 
-### Planned Workspace Layout
+### Naming & Planned Workspace Layout
+
+Library crates stay sync and network-free where possible, while a single `crates/quickwah` CLI crate exposes **feature-gated `[[bin]]` targets** (`stt`, `agent`, future `tts`):
 
 ```text
 crates/
-├── cact-core/        # Shared .cact loader, BPE tokenizer, runtime-dispatched SIMD kernels
-├── whistle-engine/   # STT model (encoder + cross-attention decoder + streaming)
-├── needle-engine/    # Conversation agent (prefill/decode + confidence head + JSON grammar)
-├── tts-engine/       # (Future) Pure-Rust Piper / KittenTTS Nano runner
-├── wyoming/          # Shared pure-Rust Wyoming TCP protocol & server
-├── ha-client/        # Shared HA WebSocket client (entity/area/alias cache)
-└── quickwah/         # Binary target(s): standalone components & all-in-one suite
+├── cact-core/             # Shared .cact mmap loader, BPE tokenizer, runtime-dispatched SIMD kernels
+├── whistle-engine/        # Pure-Rust Whistle STT engine (sync, network-free)
+├── needle-engine/         # Pure-Rust Needle 3 tool-calling engine (sync, network-free)
+├── tts-engine/            # (Future) Pure-Rust Piper / KittenTTS Nano runner
+├── wyoming/               # Shared pure-Rust Wyoming TCP protocol & server
+├── ha-client/             # Shared HA WebSocket client (entity/area/alias cache)
+└── quickwah/              # Feature-gated binary targets (`stt`, `agent`, future `tts`)
+    └── src/bin/
+        ├── quickwah-stt.rs    # required-features = ["stt"]
+        ├── quickwah-agent.rs  # required-features = ["agent"]
+        ├── quickwah-tts.rs    # (Future) required-features = ["tts"]
+        └── quickwah-all.rs    # required-features = ["stt", "agent", ...]
 ```
+
+Why feature-gated `[[bin]]` targets matter on low-end devices:
+- `quickwah-stt` never compiles or links `needle-engine` or an HTTP server, keeping the standalone STT container strictly at **~20 MB**.
+- `quickwah-agent` never compiles audio DSP or bakes in `whistle.cact`.
+- `quickwah-all` compiles enabled stages into one static `musl` binary with zero duplicated CLI/logging boilerplate.
 
 *(Crates will be extracted incrementally as each stage is implemented rather than upfront.)*
 
 ### Deployment Options (Multi-Target `Dockerfile`)
 
-Both deployment models will be published as multi-arch (`linux/amd64` baseline x86-64 + `linux/arm64`), non-root `FROM scratch` images:
+All targets build from one multi-stage `Dockerfile` (`--target stt|agent|tts|all`) as multi-arch (`linux/amd64` baseline x86-64 + `linux/arm64`), non-root `FROM scratch` images:
 
-- **Standalone containers** (`stt`, `agent`, future `tts`): For users who only want one piece (e.g., `quickwah` STT alongside an existing Piper or cloud LLM setup).
-- **All-in-one container**: Single static binary serving all enabled stages. While Home Assistant's per-stage local hops only add ~0.5–2 ms, running one process saves RAM (shared binary pages and one in-memory HA entity cache), avoids CPU thread contention (one shared `rayon` thread pool), keeps a single HA WebSocket connection, and simplifies deployment to one Docker Compose service.
+| Target / Binary | Cargo Features | Purpose | Status |
+| --- | --- | --- | --- |
+| `quickwah-stt` | `stt` | Standalone Wyoming STT server (~20 MB with `whistle.cact`) | Built (`ghcr.io/emerconn/quickwah` kept compatible) |
+| `quickwah-agent` | `agent` | Standalone HA Conversation Agent (`hassil` fast-path + Needle 3 fallback) | Planned |
+| `quickwah-tts` | `tts` | Standalone Wyoming TTS server (`Piper` / `KittenTTS Nano`) | Future |
+| `quickwah-all` | `stt,agent` (+ `tts`) | All-in-one voice suite in a single static binary & container | Planned |
+
+While Home Assistant's per-stage local hops only add ~0.5–2 ms, **`quickwah-all`** saves RAM (shared binary pages and one in-memory HA entity cache), avoids CPU thread contention (one shared `rayon` thread pool), keeps a single HA WebSocket connection, and deploys as one Docker Compose service—while standalone images let users adopt individual components alongside existing tools.
 
 ## Roadmap
 
-1. **STT (`quickwah` / Whistle)** — Done ([Whistle Specification](whistle-spec.md)).
+1. **STT (`quickwah-stt` / Whistle)** — Done ([Whistle Specification](whistle-spec.md)).
 2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Extract shared `.cact` loader and SIMD kernels with zero regression on Whistle benchmarks.
 3. **Needle 3 engine (`needle-engine`)** — Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
-4. **HA Conversation Agent** — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
-5. **TTS (`tts-engine`)** — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
-6. **Multi-target packaging & optional rebrand** — Ship standalone + all-in-one `FROM scratch` images while preserving backwards compatibility for existing STT image users.
+4. **HA Conversation Agent (`quickwah-agent`)** — Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
+5. **TTS (`tts-engine` / `quickwah-tts`)** — Evaluate pure-Rust `Piper` (VITS) and `KittenTTS Nano` over Wyoming TCP.
+6. **Multi-target packaging (`quickwah-all` & standalone images)** — Ship `quickwah-stt`, `quickwah-agent`, `quickwah-tts`, and `quickwah-all` `FROM scratch` images from one multi-target `Dockerfile` while keeping existing `ghcr.io/emerconn/quickwah` STT deployments backwards-compatible.
 
 ## Potential Future Optimizations
 
