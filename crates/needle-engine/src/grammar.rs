@@ -1,0 +1,2130 @@
+//! Pure-Rust byte-level JSON Schema grammar state machine and constrained decoding
+//! for Needle 3 tool calls (`docs/NEEDLE_SPEC.md` §6.3).
+//!
+//! Compiles declared JSON tool schemas into a deterministic/NFA byte-level automaton that:
+//! - Enforces valid RFC 8259 JSON syntax and valid UTF-8 at the byte level.
+//! - Always allows an empty array `[]` (explicit tool-call refusal).
+//! - Restricts tool call objects to `{"name":"<declared_tool>","arguments":{...}}`.
+//! - Enforces declared property names, required fields, no duplicate keys, types
+//!   (`string`, `integer`, `number`, `boolean`, `array`, `object`, `null`), `enum`,
+//!   `const`, `anyOf`/`oneOf`, type unions (`["string", "null"]`), and `minItems`/`maxItems`.
+//! - Integrates with [`NeedleTokenizer`] and [`crate::decoder`] via [`TokenGrammarMask`] and
+//!   [`generate_constrained`], forcing `opts.forced_first_token` (default `<think>` = `6`) and
+//!   masking logits after `<tool_call>` (`10`) until `</tool_call>` (`11`).
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use cact_core::cact::PieceType;
+use serde_json::Value;
+
+use crate::decoder::{
+    DecoderWorkspace, GenerateOptions, GenerateOutput, argmax, decode_step, prefill,
+};
+use crate::kv_cache::KvCache;
+use crate::model::NeedleModel;
+use crate::prompt::PromptError;
+use crate::tokenizer::{NeedleTokenizer, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID};
+use crate::{NeedleError, Result};
+
+/// Maximum number of active NFA branches retained for `anyOf`/`oneOf` unions.
+const MAX_ACTIVE_BRANCHES: usize = 64;
+
+/// Index into [`CompiledSchema::nodes`].
+type SchemaId = usize;
+
+/// Compact bitset for tracking emitted object properties with zero heap allocation
+/// for objects with up to 64 properties.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PropBitSet {
+    low: u64,
+    extra: Vec<u64>,
+}
+
+impl PropBitSet {
+    fn new(num_props: usize) -> Self {
+        let extra_words = num_props.saturating_sub(64).div_ceil(64);
+        Self {
+            low: 0,
+            extra: if extra_words == 0 {
+                Vec::new()
+            } else {
+                vec![0; extra_words]
+            },
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        if idx < 64 {
+            ((self.low >> idx) & 1) != 0
+        } else {
+            let word = (idx - 64) / 64;
+            let bit = (idx - 64) % 64;
+            self.extra.get(word).is_some_and(|w| ((w >> bit) & 1) != 0)
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        if idx < 64 {
+            self.low |= 1u64 << idx;
+        } else {
+            let word = (idx - 64) / 64;
+            let bit = (idx - 64) % 64;
+            if word >= self.extra.len() {
+                self.extra.resize(word + 1, 0);
+            }
+            self.extra[word] |= 1u64 << bit;
+        }
+    }
+
+    #[inline]
+    fn contains_all(&self, required: &Self) -> bool {
+        if (self.low & required.low) != required.low {
+            return false;
+        }
+        for (i, &req_word) in required.extra.iter().enumerate() {
+            let have = self.extra.get(i).copied().unwrap_or(0);
+            if (have & req_word) != req_word {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn count_ones(&self) -> usize {
+        let mut total = self.low.count_ones() as usize;
+        for &w in &self.extra {
+            total += w.count_ones() as usize;
+        }
+        total
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ObjectProperty {
+    /// Canonical JSON-encoded key string including surrounding quotes (e.g. `b"\"room\""`).
+    key_json: Vec<u8>,
+    schema: SchemaId,
+}
+
+#[derive(Debug, Clone)]
+struct ToolEntry {
+    /// Canonical JSON-encoded tool name including surrounding quotes (e.g. `b"\"set_lights\""`).
+    name_json: Vec<u8>,
+    args_schema: SchemaId,
+}
+
+#[derive(Debug, Clone)]
+enum SchemaNode {
+    Any,
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Null,
+    /// Sorted, deduplicated list of exact JSON-encoded literal byte sequences.
+    Enum(Vec<Vec<u8>>),
+    Array {
+        item: SchemaId,
+        min_items: usize,
+        max_items: Option<usize>,
+    },
+    Object {
+        /// Properties sorted lexicographically by `key_json`.
+        properties: Vec<ObjectProperty>,
+        required_mask: PropBitSet,
+        allow_additional: bool,
+    },
+    Union(Vec<SchemaId>),
+    ToolCallArray {
+        /// Tools sorted lexicographically by `name_json`.
+        tools: Vec<ToolEntry>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CompiledSchema {
+    nodes: Vec<SchemaNode>,
+    root: SchemaId,
+    any_id: SchemaId,
+}
+
+impl CompiledSchema {
+    fn from_tools(tools: &[Value]) -> Result<Self> {
+        let mut nodes = vec![SchemaNode::Any];
+        let any_id = 0;
+
+        let mut seen_names = HashSet::with_capacity(tools.len());
+        let mut entries = Vec::with_capacity(tools.len());
+
+        for (idx, raw) in tools.iter().enumerate() {
+            let obj = raw.as_object().ok_or_else(|| {
+                NeedleError::Prompt(PromptError::InvalidToolDefinition(format!(
+                    "tool[{idx}] must be a JSON object"
+                )))
+            })?;
+
+            let inner = if obj.get("type").and_then(Value::as_str) == Some("function") {
+                obj.get("function")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        NeedleError::Prompt(PromptError::InvalidToolDefinition(format!(
+                            "tool[{idx}] has type=\"function\" without a function object"
+                        )))
+                    })?
+            } else {
+                obj
+            };
+
+            let name = inner.get("name").and_then(Value::as_str).ok_or_else(|| {
+                NeedleError::Prompt(PromptError::InvalidToolDefinition(format!(
+                    "tool[{idx}] is missing a string \"name\""
+                )))
+            })?;
+            if name.is_empty() {
+                return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                    format!("tool[{idx}] \"name\" must not be empty"),
+                )));
+            }
+            if !seen_names.insert(name.to_owned()) {
+                return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                    format!("duplicate tool name {name:?}"),
+                )));
+            }
+
+            let name_json =
+                serde_json::to_vec(&Value::String(name.to_owned())).map_err(PromptError::from)?;
+
+            let args_schema = match inner.get("parameters") {
+                Some(params) if !params.is_null() => {
+                    compile_schema_node(params, &mut nodes, any_id)?
+                }
+                _ => {
+                    let id = nodes.len();
+                    nodes.push(SchemaNode::Object {
+                        properties: Vec::new(),
+                        required_mask: PropBitSet::new(0),
+                        allow_additional: false,
+                    });
+                    id
+                }
+            };
+
+            entries.push(ToolEntry {
+                name_json,
+                args_schema,
+            });
+        }
+
+        entries.sort_by(|a, b| a.name_json.cmp(&b.name_json));
+        let root = nodes.len();
+        nodes.push(SchemaNode::ToolCallArray { tools: entries });
+
+        Ok(Self {
+            nodes,
+            root,
+            any_id,
+        })
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn compile_schema_node(
+    schema: &Value,
+    nodes: &mut Vec<SchemaNode>,
+    any_id: SchemaId,
+) -> Result<SchemaId> {
+    let Some(obj) = schema.as_object() else {
+        return Ok(any_id);
+    };
+
+    // 1. `const` -> single-entry Enum.
+    if let Some(const_val) = obj.get("const") {
+        let encoded = serde_json::to_vec(const_val).map_err(PromptError::from)?;
+        let id = nodes.len();
+        nodes.push(SchemaNode::Enum(vec![encoded]));
+        return Ok(id);
+    }
+
+    // 2. `enum` -> sorted, deduplicated set of JSON literals.
+    if let Some(enum_val) = obj.get("enum") {
+        let arr = enum_val.as_array().ok_or_else(|| {
+            NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                "\"enum\" must be a JSON array".into(),
+            ))
+        })?;
+        if arr.is_empty() {
+            return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                "\"enum\" must not be empty".into(),
+            )));
+        }
+        let mut choices = Vec::with_capacity(arr.len());
+        for item in arr {
+            choices.push(serde_json::to_vec(item).map_err(PromptError::from)?);
+        }
+        choices.sort();
+        choices.dedup();
+        let id = nodes.len();
+        nodes.push(SchemaNode::Enum(choices));
+        return Ok(id);
+    }
+
+    // 3. `anyOf` / `oneOf` -> Union.
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(arr) = obj.get(union_key).and_then(Value::as_array) {
+            if arr.is_empty() {
+                return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                    format!("\"{union_key}\" must not be empty"),
+                )));
+            }
+            let mut members = Vec::with_capacity(arr.len());
+            for sub in arr {
+                members.push(compile_schema_node(sub, nodes, any_id)?);
+            }
+            if members.len() == 1 {
+                return Ok(members[0]);
+            }
+            let id = nodes.len();
+            nodes.push(SchemaNode::Union(members));
+            return Ok(id);
+        }
+    }
+
+    // 4. `type` (single string or array of type strings).
+    if let Some(type_val) = obj.get("type") {
+        if let Some(type_str) = type_val.as_str() {
+            return compile_typed_schema(type_str, obj, nodes, any_id);
+        }
+        if let Some(type_arr) = type_val.as_array() {
+            if type_arr.is_empty() {
+                return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                    "\"type\" array must not be empty".into(),
+                )));
+            }
+            let mut members = Vec::with_capacity(type_arr.len());
+            for item in type_arr {
+                let ts = item.as_str().ok_or_else(|| {
+                    NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                        "\"type\" array entries must be strings".into(),
+                    ))
+                })?;
+                members.push(compile_typed_schema(ts, obj, nodes, any_id)?);
+            }
+            if members.len() == 1 {
+                return Ok(members[0]);
+            }
+            let id = nodes.len();
+            nodes.push(SchemaNode::Union(members));
+            return Ok(id);
+        }
+    }
+
+    // 5. Infer implicit object/array if `properties` or `items` is present without `type`.
+    if obj.contains_key("properties") || obj.contains_key("required") {
+        return compile_object_schema(obj, nodes, any_id);
+    }
+    if obj.contains_key("items") {
+        return compile_array_schema(obj, nodes, any_id);
+    }
+
+    Ok(any_id)
+}
+
+fn compile_typed_schema(
+    type_str: &str,
+    obj: &serde_json::Map<String, Value>,
+    nodes: &mut Vec<SchemaNode>,
+    any_id: SchemaId,
+) -> Result<SchemaId> {
+    match type_str {
+        "string" => {
+            let id = nodes.len();
+            nodes.push(SchemaNode::String);
+            Ok(id)
+        }
+        "integer" => {
+            let id = nodes.len();
+            nodes.push(SchemaNode::Integer);
+            Ok(id)
+        }
+        "number" => {
+            let id = nodes.len();
+            nodes.push(SchemaNode::Number);
+            Ok(id)
+        }
+        "boolean" => {
+            let id = nodes.len();
+            nodes.push(SchemaNode::Boolean);
+            Ok(id)
+        }
+        "null" => {
+            let id = nodes.len();
+            nodes.push(SchemaNode::Null);
+            Ok(id)
+        }
+        "array" => compile_array_schema(obj, nodes, any_id),
+        "object" => compile_object_schema(obj, nodes, any_id),
+        other => Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+            format!("unsupported JSON Schema type {other:?}"),
+        ))),
+    }
+}
+
+fn compile_array_schema(
+    obj: &serde_json::Map<String, Value>,
+    nodes: &mut Vec<SchemaNode>,
+    any_id: SchemaId,
+) -> Result<SchemaId> {
+    let item = match obj.get("items") {
+        Some(item_schema) => compile_schema_node(item_schema, nodes, any_id)?,
+        None => any_id,
+    };
+    let min_items = obj
+        .get("minItems")
+        .and_then(Value::as_u64)
+        .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
+    let max_items = obj
+        .get("maxItems")
+        .and_then(Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+    if let Some(max) = max_items {
+        if min_items > max {
+            return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                format!("array minItems ({min_items}) exceeds maxItems ({max})"),
+            )));
+        }
+    }
+    let id = nodes.len();
+    nodes.push(SchemaNode::Array {
+        item,
+        min_items,
+        max_items,
+    });
+    Ok(id)
+}
+
+fn compile_object_schema(
+    obj: &serde_json::Map<String, Value>,
+    nodes: &mut Vec<SchemaNode>,
+    any_id: SchemaId,
+) -> Result<SchemaId> {
+    let mut required_names: HashSet<String> = HashSet::new();
+    if let Some(req_arr) = obj.get("required").and_then(Value::as_array) {
+        for item in req_arr {
+            if let Some(s) = item.as_str() {
+                required_names.insert(s.to_owned());
+            }
+        }
+    }
+
+    let has_properties_key = obj.get("properties").and_then(Value::as_object).is_some();
+    let mut raw_props: Vec<(Vec<u8>, SchemaId, bool)> = Vec::new();
+    let mut declared_names: HashSet<String> = HashSet::new();
+
+    if let Some(props_obj) = obj.get("properties").and_then(Value::as_object) {
+        for (prop_name, prop_schema) in props_obj {
+            let prop_id = compile_schema_node(prop_schema, nodes, any_id)?;
+            let key_json =
+                serde_json::to_vec(&Value::String(prop_name.clone())).map_err(PromptError::from)?;
+            let is_req = required_names.contains(prop_name);
+            declared_names.insert(prop_name.clone());
+            raw_props.push((key_json, prop_id, is_req));
+        }
+    }
+
+    // Ensure any required property omitted from `properties` is still enforced (as `Any`).
+    for req_name in &required_names {
+        if !declared_names.contains(req_name) {
+            let key_json =
+                serde_json::to_vec(&Value::String(req_name.clone())).map_err(PromptError::from)?;
+            raw_props.push((key_json, any_id, true));
+        }
+    }
+
+    raw_props.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut required_mask = PropBitSet::new(raw_props.len());
+    let mut properties = Vec::with_capacity(raw_props.len());
+    for (idx, (key_json, schema, is_req)) in raw_props.into_iter().enumerate() {
+        if is_req {
+            required_mask.set(idx);
+        }
+        properties.push(ObjectProperty { key_json, schema });
+    }
+
+    let allow_additional = !has_properties_key && properties.is_empty();
+    let id = nodes.len();
+    nodes.push(SchemaNode::Object {
+        properties,
+        required_mask,
+        allow_additional,
+    });
+    Ok(id)
+}
+
+/// Compiled byte-level JSON grammar for Needle 3 tool calls (`<tool_call>[...]</tool_call>`).
+#[derive(Debug, Clone)]
+pub struct ToolCallGrammar {
+    schema: Arc<CompiledSchema>,
+}
+
+impl ToolCallGrammar {
+    /// Compiles a byte-level JSON grammar from normalized (or raw OpenAI-wrapped) tool
+    /// definitions. Always allows an empty array `[]` for explicit refusal.
+    pub fn from_tools(tools: &[Value]) -> Result<Self> {
+        let schema = CompiledSchema::from_tools(tools)?;
+        Ok(Self {
+            schema: Arc::new(schema),
+        })
+    }
+
+    /// Returns the initial [`GrammarState`] right after `<tool_call>` (token `10`).
+    #[must_use]
+    pub fn initial_state(&self) -> GrammarState {
+        GrammarState {
+            schema: Arc::clone(&self.schema),
+            branches: vec![Branch {
+                stack: vec![Frame::ExpectValue(self.schema.root)],
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StringStage {
+    OpenQuote,
+    Body {
+        utf8_remaining: u8,
+        utf8_min_next: u8,
+        utf8_max_next: u8,
+    },
+    Escape,
+    UnicodeHex {
+        remaining: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumberStage {
+    Start,
+    AfterMinus,
+    Zero,
+    IntDigits,
+    AfterDot,
+    FracDigits,
+    AfterExp,
+    AfterExpSign,
+    ExpDigits,
+}
+
+impl NumberStage {
+    #[inline]
+    const fn is_accepting(self) -> bool {
+        matches!(
+            self,
+            Self::Zero | Self::IntDigits | Self::FracDigits | Self::ExpDigits
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayStage {
+    OpenBracket,
+    AfterOpenBracket,
+    AfterElement,
+    ExpectNextElement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectStage {
+    OpenBrace,
+    AfterOpenBrace,
+    MatchKey { pos: usize, lo: usize, hi: usize },
+    ExpectColon { prop_idx: usize },
+    AfterValue,
+    ExpectNextKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FreeObjectStage {
+    OpenBrace,
+    AfterOpenBrace,
+    ExpectColon,
+    AfterValue,
+    ExpectNextKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolCallArrayStage {
+    OpenBracket,
+    AfterOpenBracket,
+    ExpectNameKey {
+        pos: usize,
+    },
+    ExpectNameColon,
+    MatchToolName {
+        started: bool,
+        lo: usize,
+        hi: usize,
+        pos: usize,
+    },
+    ExpectArgsComma {
+        tool_idx: usize,
+    },
+    ExpectArgsKey {
+        tool_idx: usize,
+        pos: usize,
+    },
+    ExpectArgsColon {
+        tool_idx: usize,
+    },
+    ExpectCallClose,
+    AfterCallClose,
+    ExpectNextCallOpen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Frame {
+    ExpectValue(SchemaId),
+    String(StringStage),
+    Number {
+        allow_float: bool,
+        stage: NumberStage,
+    },
+    Literal {
+        bytes: &'static [u8],
+        pos: usize,
+    },
+    Enum {
+        schema_id: SchemaId,
+        lo: usize,
+        hi: usize,
+        pos: usize,
+    },
+    Array {
+        item: SchemaId,
+        min_items: usize,
+        max_items: Option<usize>,
+        count: usize,
+        stage: ArrayStage,
+    },
+    Object {
+        schema_id: SchemaId,
+        emitted: PropBitSet,
+        stage: ObjectStage,
+    },
+    FreeObject {
+        stage: FreeObjectStage,
+    },
+    ToolCallArray {
+        schema_id: SchemaId,
+        stage: ToolCallArrayStage,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Branch {
+    stack: Vec<Frame>,
+}
+
+/// Active byte-level parse state for a [`ToolCallGrammar`].
+#[derive(Debug, Clone)]
+pub struct GrammarState {
+    schema: Arc<CompiledSchema>,
+    branches: Vec<Branch>,
+}
+
+impl GrammarState {
+    /// Advances the state by a single byte `b`.
+    ///
+    /// Returns `true` if `b` is valid and the state was updated, or `false` if `b` is
+    /// disallowed (leaving `self` unchanged).
+    pub fn advance_byte(&mut self, b: u8) -> bool {
+        let mut next_branches = Vec::with_capacity(self.branches.len());
+        for branch in &self.branches {
+            step_branch(&self.schema, branch, b, &mut next_branches);
+        }
+        if next_branches.is_empty() {
+            return false;
+        }
+        dedup_branches(&mut next_branches);
+        self.branches = next_branches;
+        true
+    }
+
+    /// Atomically advances the state by all bytes in `bytes`.
+    ///
+    /// If any byte is invalid, `self` is left unchanged and `false` is returned.
+    pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let mut trial = self.clone();
+        for &b in bytes {
+            if !trial.advance_byte(b) {
+                return false;
+            }
+        }
+        *self = trial;
+        true
+    }
+
+    /// Returns `true` iff `bytes` can be accepted from the current state without mutating `self`.
+    #[must_use]
+    pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let mut trial = self.clone();
+        for &b in bytes {
+            if !trial.advance_byte(b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` iff the bytes consumed so far form a complete, valid JSON tool-call array.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.branches
+            .iter()
+            .any(|br| branch_is_complete(&self.schema, br))
+    }
+
+    /// Returns `true` if there is a single active branch currently inside an unconstrained
+    /// JSON string body at a UTF-8 character boundary.
+    fn is_unconstrained_string_body(&self) -> bool {
+        if self.branches.len() != 1 {
+            return false;
+        }
+        matches!(
+            self.branches[0].stack.last(),
+            Some(Frame::String(StringStage::Body {
+                utf8_remaining: 0,
+                ..
+            }))
+        )
+    }
+
+    /// Computes which single bytes `0..=255` are accepted from the current state.
+    fn allowed_first_bytes(&self) -> [bool; 256] {
+        let mut allowed = [false; 256];
+        let mut scratch = Vec::with_capacity(self.branches.len().max(2));
+        for b in 0u8..=255 {
+            scratch.clear();
+            for branch in &self.branches {
+                step_branch(&self.schema, branch, b, &mut scratch);
+                if !scratch.is_empty() {
+                    allowed[b as usize] = true;
+                    break;
+                }
+            }
+        }
+        allowed
+    }
+}
+
+#[inline]
+const fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn dedup_branches(branches: &mut Vec<Branch>) {
+    if branches.len() <= 1 {
+        return;
+    }
+    let mut i = 0;
+    while i < branches.len() {
+        let mut j = i + 1;
+        while j < branches.len() {
+            if branches[i] == branches[j] {
+                branches.swap_remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    if branches.len() > MAX_ACTIVE_BRANCHES {
+        branches.truncate(MAX_ACTIVE_BRANCHES);
+    }
+}
+
+fn branch_is_complete(schema: &CompiledSchema, branch: &Branch) -> bool {
+    for frame in branch.stack.iter().rev() {
+        match frame {
+            Frame::Number { stage, .. } if stage.is_accepting() => {}
+            Frame::Enum {
+                schema_id, lo, pos, ..
+            } => {
+                if let SchemaNode::Enum(choices) = &schema.nodes[*schema_id] {
+                    if choices[*lo].len() != *pos {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn push_branch(out: &mut Vec<Branch>, branch: Branch) {
+    if out.len() < MAX_ACTIVE_BRANCHES {
+        out.push(branch);
+    }
+}
+
+/// Binary-searches the subrange `lo..hi` of sorted byte slices for all slices with `slice.get(pos) == Some(&b)`.
+fn narrow_sorted_prefix<T, F>(
+    items: &[T],
+    lo: usize,
+    hi: usize,
+    pos: usize,
+    b: u8,
+    key_fn: F,
+) -> (usize, usize)
+where
+    F: Fn(&T) -> &[u8],
+{
+    let sub = &items[lo..hi];
+    let start = sub.partition_point(|item| key_fn(item).get(pos).is_none_or(|&c| c < b));
+    let end = sub[start..].partition_point(|item| key_fn(item).get(pos).is_some_and(|&c| c <= b));
+    (lo + start, lo + start + end)
+}
+
+#[allow(clippy::too_many_lines)]
+fn step_branch(schema: &CompiledSchema, branch: &Branch, b: u8, out: &mut Vec<Branch>) {
+    let Some(top) = branch.stack.last() else {
+        // Root value complete: allow trailing JSON whitespace only.
+        if is_json_ws(b) {
+            push_branch(out, branch.clone());
+        }
+        return;
+    };
+
+    match top {
+        Frame::ExpectValue(schema_id) => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            let sid = *schema_id;
+            match &schema.nodes[sid] {
+                SchemaNode::Any => {
+                    let mut next = branch.clone();
+                    next.stack.pop();
+                    match b {
+                        b'{' => {
+                            next.stack.push(Frame::FreeObject {
+                                stage: FreeObjectStage::AfterOpenBrace,
+                            });
+                            push_branch(out, next);
+                        }
+                        b'[' => {
+                            next.stack.push(Frame::Array {
+                                item: schema.any_id,
+                                min_items: 0,
+                                max_items: None,
+                                count: 0,
+                                stage: ArrayStage::AfterOpenBracket,
+                            });
+                            push_branch(out, next);
+                        }
+                        b'"' => {
+                            next.stack.push(Frame::String(StringStage::Body {
+                                utf8_remaining: 0,
+                                utf8_min_next: 0x80,
+                                utf8_max_next: 0xBF,
+                            }));
+                            push_branch(out, next);
+                        }
+                        b'-' | b'0'..=b'9' => {
+                            next.stack.push(Frame::Number {
+                                allow_float: true,
+                                stage: NumberStage::Start,
+                            });
+                            step_branch(schema, &next, b, out);
+                        }
+                        b't' => {
+                            next.stack.push(Frame::Literal {
+                                bytes: b"true",
+                                pos: 1,
+                            });
+                            push_branch(out, next);
+                        }
+                        b'f' => {
+                            next.stack.push(Frame::Literal {
+                                bytes: b"false",
+                                pos: 1,
+                            });
+                            push_branch(out, next);
+                        }
+                        b'n' => {
+                            next.stack.push(Frame::Literal {
+                                bytes: b"null",
+                                pos: 1,
+                            });
+                            push_branch(out, next);
+                        }
+                        _ => {}
+                    }
+                }
+                SchemaNode::String => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String(StringStage::OpenQuote);
+                    step_branch(schema, &next, b, out);
+                }
+                SchemaNode::Integer => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::Number {
+                        allow_float: false,
+                        stage: NumberStage::Start,
+                    };
+                    step_branch(schema, &next, b, out);
+                }
+                SchemaNode::Number => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::Number {
+                        allow_float: true,
+                        stage: NumberStage::Start,
+                    };
+                    step_branch(schema, &next, b, out);
+                }
+                SchemaNode::Boolean => {
+                    let mut next = branch.clone();
+                    match b {
+                        b't' => {
+                            *next.stack.last_mut().unwrap() = Frame::Literal {
+                                bytes: b"true",
+                                pos: 1,
+                            };
+                            push_branch(out, next);
+                        }
+                        b'f' => {
+                            *next.stack.last_mut().unwrap() = Frame::Literal {
+                                bytes: b"false",
+                                pos: 1,
+                            };
+                            push_branch(out, next);
+                        }
+                        _ => {}
+                    }
+                }
+                SchemaNode::Null => {
+                    if b == b'n' {
+                        let mut next = branch.clone();
+                        *next.stack.last_mut().unwrap() = Frame::Literal {
+                            bytes: b"null",
+                            pos: 1,
+                        };
+                        push_branch(out, next);
+                    }
+                }
+                SchemaNode::Enum(choices) => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::Enum {
+                        schema_id: sid,
+                        lo: 0,
+                        hi: choices.len(),
+                        pos: 0,
+                    };
+                    step_branch(schema, &next, b, out);
+                }
+                SchemaNode::Array {
+                    item,
+                    min_items,
+                    max_items,
+                } => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::Array {
+                        item: *item,
+                        min_items: *min_items,
+                        max_items: *max_items,
+                        count: 0,
+                        stage: ArrayStage::OpenBracket,
+                    };
+                    step_branch(schema, &next, b, out);
+                }
+                SchemaNode::Object {
+                    properties,
+                    allow_additional,
+                    ..
+                } => {
+                    let mut next = branch.clone();
+                    if *allow_additional {
+                        *next.stack.last_mut().unwrap() = Frame::FreeObject {
+                            stage: FreeObjectStage::OpenBrace,
+                        };
+                    } else {
+                        *next.stack.last_mut().unwrap() = Frame::Object {
+                            schema_id: sid,
+                            emitted: PropBitSet::new(properties.len()),
+                            stage: ObjectStage::OpenBrace,
+                        };
+                    }
+                    step_branch(schema, &next, b, out);
+                }
+                SchemaNode::Union(members) => {
+                    for &member_id in members {
+                        let mut next = branch.clone();
+                        *next.stack.last_mut().unwrap() = Frame::ExpectValue(member_id);
+                        step_branch(schema, &next, b, out);
+                    }
+                }
+                SchemaNode::ToolCallArray { .. } => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                        schema_id: sid,
+                        stage: ToolCallArrayStage::OpenBracket,
+                    };
+                    step_branch(schema, &next, b, out);
+                }
+            }
+        }
+
+        Frame::String(stage) => {
+            step_string(branch, stage, b, out);
+        }
+
+        Frame::Number { allow_float, stage } => {
+            step_number(schema, branch, *allow_float, *stage, b, out);
+        }
+
+        Frame::Literal { bytes, pos } => {
+            if bytes.get(*pos) == Some(&b) {
+                let mut next = branch.clone();
+                if *pos + 1 == bytes.len() {
+                    next.stack.pop();
+                } else {
+                    *next.stack.last_mut().unwrap() = Frame::Literal {
+                        bytes,
+                        pos: *pos + 1,
+                    };
+                }
+                push_branch(out, next);
+            }
+        }
+
+        Frame::Enum {
+            schema_id,
+            lo,
+            hi,
+            pos,
+        } => {
+            step_enum(schema, branch, *schema_id, *lo, *hi, *pos, b, out);
+        }
+
+        Frame::Array {
+            item,
+            min_items,
+            max_items,
+            count,
+            stage,
+        } => {
+            step_array(
+                schema, branch, *item, *min_items, *max_items, *count, *stage, b, out,
+            );
+        }
+
+        Frame::Object {
+            schema_id,
+            emitted,
+            stage,
+        } => {
+            step_object(schema, branch, *schema_id, emitted, *stage, b, out);
+        }
+
+        Frame::FreeObject { stage } => {
+            step_free_object(schema, branch, *stage, b, out);
+        }
+
+        Frame::ToolCallArray { schema_id, stage } => {
+            step_tool_call_array(schema, branch, *schema_id, *stage, b, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn step_string(branch: &Branch, stage: &StringStage, b: u8, out: &mut Vec<Branch>) {
+    match stage {
+        StringStage::OpenQuote => {
+            if b == b'"' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 0,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+        }
+        StringStage::Body {
+            utf8_remaining: 0, ..
+        } => match b {
+            b'"' => {
+                let mut next = branch.clone();
+                next.stack.pop();
+                push_branch(out, next);
+            }
+            b'\\' => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Escape);
+                push_branch(out, next);
+            }
+            0x20..=0x7F => {
+                push_branch(out, branch.clone());
+            }
+            0xC2..=0xDF => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 1,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+            0xE0 => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 2,
+                    utf8_min_next: 0xA0,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+            0xE1..=0xEC | 0xEE..=0xEF => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 2,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+            0xED => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 2,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0x9F,
+                });
+                push_branch(out, next);
+            }
+            0xF0 => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 3,
+                    utf8_min_next: 0x90,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+            0xF1..=0xF3 => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 3,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+            0xF4 => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 3,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0x8F,
+                });
+                push_branch(out, next);
+            }
+            _ => {}
+        },
+        StringStage::Body {
+            utf8_remaining,
+            utf8_min_next,
+            utf8_max_next,
+        } => {
+            if b >= *utf8_min_next && b <= *utf8_max_next {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: utf8_remaining - 1,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+        }
+        StringStage::Escape => match b {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                    utf8_remaining: 0,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                });
+                push_branch(out, next);
+            }
+            b'u' => {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() =
+                    Frame::String(StringStage::UnicodeHex { remaining: 4 });
+                push_branch(out, next);
+            }
+            _ => {}
+        },
+        StringStage::UnicodeHex { remaining } => {
+            if b.is_ascii_hexdigit() {
+                let mut next = branch.clone();
+                if *remaining == 1 {
+                    *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
+                        utf8_remaining: 0,
+                        utf8_min_next: 0x80,
+                        utf8_max_next: 0xBF,
+                    });
+                } else {
+                    *next.stack.last_mut().unwrap() = Frame::String(StringStage::UnicodeHex {
+                        remaining: remaining - 1,
+                    });
+                }
+                push_branch(out, next);
+            }
+        }
+    }
+}
+
+fn step_number(
+    schema: &CompiledSchema,
+    branch: &Branch,
+    allow_float: bool,
+    stage: NumberStage,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    let next_stage = match stage {
+        NumberStage::Start => match b {
+            b'-' => Some(NumberStage::AfterMinus),
+            b'0' => Some(NumberStage::Zero),
+            b'1'..=b'9' => Some(NumberStage::IntDigits),
+            _ => None,
+        },
+        NumberStage::AfterMinus => match b {
+            b'0' => Some(NumberStage::Zero),
+            b'1'..=b'9' => Some(NumberStage::IntDigits),
+            _ => None,
+        },
+        NumberStage::Zero => match b {
+            b'.' if allow_float => Some(NumberStage::AfterDot),
+            b'e' | b'E' if allow_float => Some(NumberStage::AfterExp),
+            _ => None,
+        },
+        NumberStage::IntDigits => match b {
+            b'0'..=b'9' => Some(NumberStage::IntDigits),
+            b'.' if allow_float => Some(NumberStage::AfterDot),
+            b'e' | b'E' if allow_float => Some(NumberStage::AfterExp),
+            _ => None,
+        },
+        NumberStage::AfterDot => match b {
+            b'0'..=b'9' => Some(NumberStage::FracDigits),
+            _ => None,
+        },
+        NumberStage::FracDigits => match b {
+            b'0'..=b'9' => Some(NumberStage::FracDigits),
+            b'e' | b'E' => Some(NumberStage::AfterExp),
+            _ => None,
+        },
+        NumberStage::AfterExp => match b {
+            b'+' | b'-' => Some(NumberStage::AfterExpSign),
+            b'0'..=b'9' => Some(NumberStage::ExpDigits),
+            _ => None,
+        },
+        NumberStage::AfterExpSign | NumberStage::ExpDigits => match b {
+            b'0'..=b'9' => Some(NumberStage::ExpDigits),
+            _ => None,
+        },
+    };
+
+    if let Some(ns) = next_stage {
+        let mut next = branch.clone();
+        *next.stack.last_mut().unwrap() = Frame::Number {
+            allow_float,
+            stage: ns,
+        };
+        push_branch(out, next);
+    } else if stage.is_accepting() {
+        let mut popped = branch.clone();
+        popped.stack.pop();
+        step_branch(schema, &popped, b, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_enum(
+    schema: &CompiledSchema,
+    branch: &Branch,
+    schema_id: SchemaId,
+    lo: usize,
+    hi: usize,
+    pos: usize,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    let SchemaNode::Enum(choices) = &schema.nodes[schema_id] else {
+        return;
+    };
+
+    // If `choices[lo]` already ended at `pos`, we can finish the enum and re-dispatch `b`.
+    let has_exact_match = pos > 0 && choices[lo].len() == pos;
+
+    let (new_lo, new_hi) = narrow_sorted_prefix(choices, lo, hi, pos, b, Vec::as_slice);
+    if new_lo < new_hi {
+        let new_pos = pos + 1;
+        let mut next = branch.clone();
+        if new_hi == new_lo + 1 && choices[new_lo].len() == new_pos {
+            next.stack.pop();
+        } else {
+            *next.stack.last_mut().unwrap() = Frame::Enum {
+                schema_id,
+                lo: new_lo,
+                hi: new_hi,
+                pos: new_pos,
+            };
+        }
+        push_branch(out, next);
+    }
+
+    if has_exact_match {
+        let mut popped = branch.clone();
+        popped.stack.pop();
+        step_branch(schema, &popped, b, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_array(
+    schema: &CompiledSchema,
+    branch: &Branch,
+    item: SchemaId,
+    min_items: usize,
+    max_items: Option<usize>,
+    count: usize,
+    stage: ArrayStage,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    match stage {
+        ArrayStage::OpenBracket => {
+            if b == b'[' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Array {
+                    item,
+                    min_items,
+                    max_items,
+                    count: 0,
+                    stage: ArrayStage::AfterOpenBracket,
+                };
+                push_branch(out, next);
+            }
+        }
+        ArrayStage::AfterOpenBracket => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b']' {
+                if count >= min_items {
+                    let mut next = branch.clone();
+                    next.stack.pop();
+                    push_branch(out, next);
+                }
+                return;
+            }
+            if max_items.is_none_or(|max| count < max) {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Array {
+                    item,
+                    min_items,
+                    max_items,
+                    count: count + 1,
+                    stage: ArrayStage::AfterElement,
+                };
+                next.stack.push(Frame::ExpectValue(item));
+                step_branch(schema, &next, b, out);
+            }
+        }
+        ArrayStage::AfterElement => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b']' && count >= min_items {
+                let mut next = branch.clone();
+                next.stack.pop();
+                push_branch(out, next);
+            } else if b == b',' && max_items.is_none_or(|max| count < max) {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Array {
+                    item,
+                    min_items,
+                    max_items,
+                    count,
+                    stage: ArrayStage::ExpectNextElement,
+                };
+                push_branch(out, next);
+            }
+        }
+        ArrayStage::ExpectNextElement => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            let mut next = branch.clone();
+            *next.stack.last_mut().unwrap() = Frame::Array {
+                item,
+                min_items,
+                max_items,
+                count: count + 1,
+                stage: ArrayStage::AfterElement,
+            };
+            next.stack.push(Frame::ExpectValue(item));
+            step_branch(schema, &next, b, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn step_object(
+    schema: &CompiledSchema,
+    branch: &Branch,
+    schema_id: SchemaId,
+    emitted: &PropBitSet,
+    stage: ObjectStage,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    let SchemaNode::Object {
+        properties,
+        required_mask,
+        ..
+    } = &schema.nodes[schema_id]
+    else {
+        return;
+    };
+
+    match stage {
+        ObjectStage::OpenBrace => {
+            if b == b'{' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Object {
+                    schema_id,
+                    emitted: emitted.clone(),
+                    stage: ObjectStage::AfterOpenBrace,
+                };
+                push_branch(out, next);
+            }
+        }
+        ObjectStage::AfterOpenBrace => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'}' {
+                if emitted.contains_all(required_mask) {
+                    let mut next = branch.clone();
+                    next.stack.pop();
+                    push_branch(out, next);
+                }
+                return;
+            }
+            if b == b'"' && emitted.count_ones() < properties.len() {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Object {
+                    schema_id,
+                    emitted: emitted.clone(),
+                    stage: ObjectStage::MatchKey {
+                        pos: 1,
+                        lo: 0,
+                        hi: properties.len(),
+                    },
+                };
+                push_branch(out, next);
+            }
+        }
+        ObjectStage::MatchKey { pos, lo, hi } => {
+            let (new_lo, new_hi) =
+                narrow_sorted_prefix(properties, lo, hi, pos, b, |p| p.key_json.as_slice());
+            if new_lo >= new_hi {
+                return;
+            }
+            let has_unemitted = (new_lo..new_hi).any(|i| !emitted.get(i));
+            if !has_unemitted {
+                return;
+            }
+            let new_pos = pos + 1;
+            let mut next = branch.clone();
+            if properties[new_lo].key_json.len() == new_pos {
+                // Closing quote matched: unique property found.
+                let mut next_emitted = emitted.clone();
+                next_emitted.set(new_lo);
+                *next.stack.last_mut().unwrap() = Frame::Object {
+                    schema_id,
+                    emitted: next_emitted,
+                    stage: ObjectStage::ExpectColon { prop_idx: new_lo },
+                };
+            } else {
+                *next.stack.last_mut().unwrap() = Frame::Object {
+                    schema_id,
+                    emitted: emitted.clone(),
+                    stage: ObjectStage::MatchKey {
+                        pos: new_pos,
+                        lo: new_lo,
+                        hi: new_hi,
+                    },
+                };
+            }
+            push_branch(out, next);
+        }
+        ObjectStage::ExpectColon { prop_idx } => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b':' {
+                let prop_schema = properties[prop_idx].schema;
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Object {
+                    schema_id,
+                    emitted: emitted.clone(),
+                    stage: ObjectStage::AfterValue,
+                };
+                next.stack.push(Frame::ExpectValue(prop_schema));
+                push_branch(out, next);
+            }
+        }
+        ObjectStage::AfterValue => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'}' && emitted.contains_all(required_mask) {
+                let mut next = branch.clone();
+                next.stack.pop();
+                push_branch(out, next);
+            } else if b == b',' && emitted.count_ones() < properties.len() {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Object {
+                    schema_id,
+                    emitted: emitted.clone(),
+                    stage: ObjectStage::ExpectNextKey,
+                };
+                push_branch(out, next);
+            }
+        }
+        ObjectStage::ExpectNextKey => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'"' && emitted.count_ones() < properties.len() {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::Object {
+                    schema_id,
+                    emitted: emitted.clone(),
+                    stage: ObjectStage::MatchKey {
+                        pos: 1,
+                        lo: 0,
+                        hi: properties.len(),
+                    },
+                };
+                push_branch(out, next);
+            }
+        }
+    }
+}
+
+fn step_free_object(
+    schema: &CompiledSchema,
+    branch: &Branch,
+    stage: FreeObjectStage,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    match stage {
+        FreeObjectStage::OpenBrace => {
+            if b == b'{' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::FreeObject {
+                    stage: FreeObjectStage::AfterOpenBrace,
+                };
+                push_branch(out, next);
+            }
+        }
+        FreeObjectStage::AfterOpenBrace => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'}' {
+                let mut next = branch.clone();
+                next.stack.pop();
+                push_branch(out, next);
+            } else if b == b'"' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::FreeObject {
+                    stage: FreeObjectStage::ExpectColon,
+                };
+                next.stack.push(Frame::String(StringStage::Body {
+                    utf8_remaining: 0,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                }));
+                push_branch(out, next);
+            }
+        }
+        FreeObjectStage::ExpectColon => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b':' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::FreeObject {
+                    stage: FreeObjectStage::AfterValue,
+                };
+                next.stack.push(Frame::ExpectValue(schema.any_id));
+                push_branch(out, next);
+            }
+        }
+        FreeObjectStage::AfterValue => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'}' {
+                let mut next = branch.clone();
+                next.stack.pop();
+                push_branch(out, next);
+            } else if b == b',' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::FreeObject {
+                    stage: FreeObjectStage::ExpectNextKey,
+                };
+                push_branch(out, next);
+            }
+        }
+        FreeObjectStage::ExpectNextKey => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'"' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::FreeObject {
+                    stage: FreeObjectStage::ExpectColon,
+                };
+                next.stack.push(Frame::String(StringStage::Body {
+                    utf8_remaining: 0,
+                    utf8_min_next: 0x80,
+                    utf8_max_next: 0xBF,
+                }));
+                push_branch(out, next);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn step_tool_call_array(
+    schema: &CompiledSchema,
+    branch: &Branch,
+    schema_id: SchemaId,
+    stage: ToolCallArrayStage,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    const NAME_KEY: &[u8] = b"\"name\"";
+    const ARGS_KEY: &[u8] = b"\"arguments\"";
+
+    let SchemaNode::ToolCallArray { tools } = &schema.nodes[schema_id] else {
+        return;
+    };
+
+    match stage {
+        ToolCallArrayStage::OpenBracket => {
+            if b == b'[' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::AfterOpenBracket,
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::AfterOpenBracket => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b']' {
+                let mut next = branch.clone();
+                next.stack.pop();
+                push_branch(out, next);
+            } else if b == b'{' && !tools.is_empty() {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::ExpectNameKey { pos: 0 },
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::ExpectNameKey { pos } => {
+            if pos == 0 && is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if NAME_KEY.get(pos) == Some(&b) {
+                let mut next = branch.clone();
+                let next_stage = if pos + 1 == NAME_KEY.len() {
+                    ToolCallArrayStage::ExpectNameColon
+                } else {
+                    ToolCallArrayStage::ExpectNameKey { pos: pos + 1 }
+                };
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: next_stage,
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::ExpectNameColon => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b':' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::MatchToolName {
+                        started: false,
+                        lo: 0,
+                        hi: tools.len(),
+                        pos: 0,
+                    },
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::MatchToolName {
+            started,
+            lo,
+            hi,
+            pos,
+        } => {
+            if !started && is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            let (new_lo, new_hi) =
+                narrow_sorted_prefix(tools, lo, hi, pos, b, |t| t.name_json.as_slice());
+            if new_lo >= new_hi {
+                return;
+            }
+            let new_pos = pos + 1;
+            let mut next = branch.clone();
+            let next_stage = if tools[new_lo].name_json.len() == new_pos {
+                ToolCallArrayStage::ExpectArgsComma { tool_idx: new_lo }
+            } else {
+                ToolCallArrayStage::MatchToolName {
+                    started: true,
+                    lo: new_lo,
+                    hi: new_hi,
+                    pos: new_pos,
+                }
+            };
+            *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                schema_id,
+                stage: next_stage,
+            };
+            push_branch(out, next);
+        }
+        ToolCallArrayStage::ExpectArgsComma { tool_idx } => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b',' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::ExpectArgsKey { tool_idx, pos: 0 },
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::ExpectArgsKey { tool_idx, pos } => {
+            if pos == 0 && is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if ARGS_KEY.get(pos) == Some(&b) {
+                let mut next = branch.clone();
+                let next_stage = if pos + 1 == ARGS_KEY.len() {
+                    ToolCallArrayStage::ExpectArgsColon { tool_idx }
+                } else {
+                    ToolCallArrayStage::ExpectArgsKey {
+                        tool_idx,
+                        pos: pos + 1,
+                    }
+                };
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: next_stage,
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::ExpectArgsColon { tool_idx } => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b':' {
+                let args_schema = tools[tool_idx].args_schema;
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::ExpectCallClose,
+                };
+                next.stack.push(Frame::ExpectValue(args_schema));
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::ExpectCallClose => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'}' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::AfterCallClose,
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::AfterCallClose => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b']' {
+                let mut next = branch.clone();
+                next.stack.pop();
+                push_branch(out, next);
+            } else if b == b',' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::ExpectNextCallOpen,
+                };
+                push_branch(out, next);
+            }
+        }
+        ToolCallArrayStage::ExpectNextCallOpen => {
+            if is_json_ws(b) {
+                push_branch(out, branch.clone());
+                return;
+            }
+            if b == b'{' {
+                let mut next = branch.clone();
+                *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
+                    schema_id,
+                    stage: ToolCallArrayStage::ExpectNameKey { pos: 0 },
+                };
+                push_branch(out, next);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VocabToken {
+    Disallowed,
+    ToolCallClose,
+    Bytes(Vec<u8>),
+}
+
+/// Pre-indexed vocabulary mask combining a [`NeedleTokenizer`] with a [`ToolCallGrammar`]
+/// for fast per-step logit masking inside `<tool_call>...</tool_call>`.
+#[derive(Debug, Clone)]
+pub struct TokenGrammarMask {
+    grammar: ToolCallGrammar,
+    vocab: Vec<VocabToken>,
+    /// Token IDs bucketed by their first decoded byte for O(1) first-byte pre-filtering.
+    tokens_by_first_byte: Box<[Vec<u32>; 256]>,
+    /// Tokens whose decoded bytes are valid UTF-8 with no `"`, `\`, or control chars (`< 0x20`).
+    /// Always valid in O(1) when inside an unconstrained JSON string body.
+    plain_string_safe_tokens: Vec<u32>,
+    /// All byte-producing tokens that are NOT in `plain_string_safe_tokens`.
+    non_plain_string_tokens: Vec<u32>,
+}
+
+impl TokenGrammarMask {
+    /// Builds a token-level grammar mask for `tokenizer` and `grammar`.
+    #[must_use]
+    pub fn new(tokenizer: &NeedleTokenizer, grammar: ToolCallGrammar) -> Self {
+        let vocab_size = tokenizer.vocab_size();
+        let mut vocab = Vec::with_capacity(vocab_size);
+        let mut tokens_by_first_byte: Box<[Vec<u32>; 256]> =
+            Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut plain_string_safe_tokens = Vec::with_capacity(vocab_size);
+        let mut non_plain_string_tokens = Vec::new();
+
+        for id in 0..vocab_size {
+            let id_u32 = id as u32;
+            if id_u32 == TOOL_CALL_CLOSE_ID {
+                vocab.push(VocabToken::ToolCallClose);
+                continue;
+            }
+            let Some(piece) = tokenizer.piece(id_u32) else {
+                vocab.push(VocabToken::Disallowed);
+                continue;
+            };
+            let bytes = match piece.piece_type {
+                PieceType::Control | PieceType::Unknown | PieceType::UserDefined => {
+                    vocab.push(VocabToken::Disallowed);
+                    continue;
+                }
+                PieceType::Byte => {
+                    let Some(b) = piece.byte_val else {
+                        vocab.push(VocabToken::Disallowed);
+                        continue;
+                    };
+                    vec![b]
+                }
+                PieceType::Normal => piece.surface.replace('\u{2581}', " ").into_bytes(),
+            };
+
+            if bytes.is_empty() {
+                vocab.push(VocabToken::Disallowed);
+                continue;
+            }
+
+            tokens_by_first_byte[bytes[0] as usize].push(id_u32);
+
+            let is_plain_safe = std::str::from_utf8(&bytes).is_ok()
+                && !bytes.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20);
+            if is_plain_safe {
+                plain_string_safe_tokens.push(id_u32);
+            } else {
+                non_plain_string_tokens.push(id_u32);
+            }
+
+            vocab.push(VocabToken::Bytes(bytes));
+        }
+
+        Self {
+            grammar,
+            vocab,
+            tokens_by_first_byte,
+            plain_string_safe_tokens,
+            non_plain_string_tokens,
+        }
+    }
+
+    /// Returns a reference to the underlying compiled [`ToolCallGrammar`].
+    #[inline]
+    #[must_use]
+    pub const fn grammar(&self) -> &ToolCallGrammar {
+        &self.grammar
+    }
+
+    /// Masks `logits` in-place by setting all tokens disallowed in `state` to `f32::NEG_INFINITY`.
+    ///
+    /// Allows [`TOOL_CALL_CLOSE_ID`] (`11`) if and only if `state.is_complete()`.
+    pub fn mask_logits(&self, state: &GrammarState, logits: &mut [f32]) {
+        let n = logits.len().min(self.vocab.len());
+        let mut allowed = vec![false; n];
+
+        if state.is_complete() && (TOOL_CALL_CLOSE_ID as usize) < n {
+            allowed[TOOL_CALL_CLOSE_ID as usize] = true;
+        }
+
+        if state.is_unconstrained_string_body() {
+            for &tid in &self.plain_string_safe_tokens {
+                let idx = tid as usize;
+                if idx < n {
+                    allowed[idx] = true;
+                }
+            }
+            for &tid in &self.non_plain_string_tokens {
+                let idx = tid as usize;
+                if idx < n {
+                    if let VocabToken::Bytes(bytes) = &self.vocab[idx] {
+                        if state.can_accept_bytes(bytes) {
+                            allowed[idx] = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let first_bytes = state.allowed_first_bytes();
+            for (b, &ok) in first_bytes.iter().enumerate() {
+                if !ok {
+                    continue;
+                }
+                for &tid in &self.tokens_by_first_byte[b] {
+                    let idx = tid as usize;
+                    if idx >= n {
+                        continue;
+                    }
+                    if let VocabToken::Bytes(bytes) = &self.vocab[idx] {
+                        if bytes.len() == 1 || state.can_accept_bytes(bytes) {
+                            allowed[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, logit) in logits.iter_mut().enumerate() {
+            if i >= n || !allowed[i] {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    /// Advances `state` by the decoded bytes of `token`.
+    ///
+    /// For [`TOOL_CALL_CLOSE_ID`] (`11`), returns `state.is_complete()` without mutating `state`.
+    /// For any disallowed token, leaves `state` unchanged and returns `false`.
+    pub fn advance_token(&self, state: &mut GrammarState, token: u32) -> bool {
+        let Some(vtok) = self.vocab.get(token as usize) else {
+            return false;
+        };
+        match vtok {
+            VocabToken::Disallowed => false,
+            VocabToken::ToolCallClose => state.is_complete(),
+            VocabToken::Bytes(bytes) => state.advance_bytes(bytes),
+        }
+    }
+}
+
+/// Runs batched prompt prefill followed by grammar-constrained greedy decoding.
+///
+/// - Works on both cold (`cache.seq_len() == 0`) and prefix-cached (`cache.seq_len() > 0`)
+///   [`KvCache`] instances.
+/// - Forces `opts.forced_first_token` (default `Some(6)` = `<think>`) as the first generated token.
+/// - When `grammar` is `Some(mask)`, activates byte-level JSON schema logit masking after
+///   [`TOOL_CALL_OPEN_ID`] (`10`) until [`TOOL_CALL_CLOSE_ID`] (`11`).
+pub fn generate_constrained(
+    model: &NeedleModel,
+    prompt_tokens: &[u32],
+    opts: &GenerateOptions,
+    grammar: Option<&TokenGrammarMask>,
+    cache: &mut KvCache,
+    ws: &mut DecoderWorkspace,
+) -> Result<GenerateOutput> {
+    let active_layers = model.active_layers(opts.depth)?;
+
+    if opts.max_new_tokens == 0 {
+        if !prompt_tokens.is_empty() {
+            prefill(model, &active_layers, cache, prompt_tokens, ws)?;
+        }
+        return Ok(GenerateOutput {
+            tokens: Vec::new(),
+            stop_token: None,
+        });
+    }
+
+    let mut generated = Vec::with_capacity(opts.max_new_tokens.min(256));
+    let mut grammar_state: Option<GrammarState> = None;
+    let mut masked_logits = Vec::with_capacity(model.out_vocab());
+
+    let select_token = |logits: &[f32],
+                        g: Option<&TokenGrammarMask>,
+                        st: Option<&GrammarState>,
+                        buf: &mut Vec<f32>|
+     -> u32 {
+        if let (Some(mask), Some(state)) = (g, st) {
+            buf.clear();
+            buf.extend_from_slice(logits);
+            mask.mask_logits(state, buf);
+            argmax(buf)
+        } else {
+            argmax(logits)
+        }
+    };
+
+    let update_grammar = |tok: u32, g: Option<&TokenGrammarMask>, st: &mut Option<GrammarState>| {
+        if tok == TOOL_CALL_OPEN_ID {
+            if let Some(mask) = g {
+                *st = Some(mask.grammar().initial_state());
+            }
+        } else if let (Some(mask), Some(state)) = (g, st.as_mut()) {
+            if tok == TOOL_CALL_CLOSE_ID {
+                *st = None;
+            } else {
+                let ok = mask.advance_token(state, tok);
+                debug_assert!(ok, "grammar-selected token {tok} failed to advance state");
+            }
+        }
+    };
+
+    let mut next_token = if let Some(first) = opts.forced_first_token {
+        if !prompt_tokens.is_empty() {
+            prefill(model, &active_layers, cache, prompt_tokens, ws)?;
+        } else if cache.seq_len() == 0 {
+            return Err(NeedleError::EmptyPrompt);
+        }
+        if opts.stop_tokens.contains(&first) {
+            return Ok(GenerateOutput {
+                tokens: generated,
+                stop_token: Some(first),
+            });
+        }
+        generated.push(first);
+        update_grammar(first, grammar, &mut grammar_state);
+        if generated.len() >= opts.max_new_tokens {
+            return Ok(GenerateOutput {
+                tokens: generated,
+                stop_token: None,
+            });
+        }
+        let logits = decode_step(model, &active_layers, cache, first, true, ws)?
+            .ok_or(NeedleError::EmptyPrompt)?;
+        select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits)
+    } else {
+        let logits = prefill(model, &active_layers, cache, prompt_tokens, ws)?;
+        select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits)
+    };
+
+    loop {
+        if opts.stop_tokens.contains(&next_token) {
+            return Ok(GenerateOutput {
+                tokens: generated,
+                stop_token: Some(next_token),
+            });
+        }
+        generated.push(next_token);
+        update_grammar(next_token, grammar, &mut grammar_state);
+        if generated.len() >= opts.max_new_tokens {
+            return Ok(GenerateOutput {
+                tokens: generated,
+                stop_token: None,
+            });
+        }
+        let logits = decode_step(model, &active_layers, cache, next_token, true, ws)?
+            .ok_or(NeedleError::EmptyPrompt)?;
+        next_token = select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits);
+    }
+}
