@@ -4,6 +4,7 @@ members = [
     "crates/cact-core",
     "crates/whistle-engine",
     "crates/needle-engine",
+    "crates/tts-engine",
     "crates/ha-client",
     "crates/quickwah",
     "crates/quickwah-agent",
