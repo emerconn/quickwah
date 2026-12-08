@@ -1004,13 +1004,18 @@ impl ActiveStream {
                     } else {
                         Some(transcript.language)
                     };
+                    let text = if lang == Some(Language::En) {
+                        crate::text_norm::normalize_english_numbers(&transcript.text)
+                    } else {
+                        transcript.text
+                    };
                     info!(
                         language = ?lang,
-                        chars = transcript.text.len(),
-                        text = %transcript.text,
+                        chars = text.len(),
+                        text = %text,
                         "completed streaming transcription"
                     );
-                    (transcript.text, lang)
+                    (text, lang)
                 }
                 Err(err) => {
                     warn!(error = %err, "streaming finalization failed; returning empty transcript");
@@ -1388,13 +1393,18 @@ async fn transcribe_utterance<T: Transcriber>(
             } else {
                 Some(transcript.language)
             };
+            let text = if lang == Some(Language::En) {
+                crate::text_norm::normalize_english_numbers(&transcript.text)
+            } else {
+                transcript.text
+            };
             info!(
                 language = ?lang,
-                chars = transcript.text.len(),
-                text = %transcript.text,
+                chars = text.len(),
+                text = %text,
                 "completed transcription"
             );
-            Ok((transcript.text, lang))
+            Ok((text, lang))
         }
         Err(err) => {
             warn!(error = %err, "transcription failed; returning empty transcript");
