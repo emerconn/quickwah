@@ -1177,8 +1177,29 @@ pub fn qmat_vec_slice(
     }
 }
 
-/// Dequantizes a single row of a `QMat` back into float space (used for `embedding` and `engram.tables`).
-pub fn qmat_row_float(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
+#[inline]
+fn unpack_cq2_scaled_scalar(packed: &[u8], scaled_table: &[f32; 4], dst: &mut [f32]) {
+    for (bi, &b) in packed.iter().enumerate() {
+        let base = bi * 4;
+        dst[base] = scaled_table[(b & 3) as usize];
+        dst[base + 1] = scaled_table[((b >> 2) & 3) as usize];
+        dst[base + 2] = scaled_table[((b >> 4) & 3) as usize];
+        dst[base + 3] = scaled_table[((b >> 6) & 3) as usize];
+    }
+}
+
+#[inline]
+fn unpack_cq4_scaled_scalar(packed: &[u8], scaled_table: &[f32; 16], dst: &mut [f32]) {
+    for (bi, &b) in packed.iter().enumerate() {
+        let base = bi * 2;
+        dst[base] = scaled_table[(b & 0x0F) as usize];
+        dst[base + 1] = scaled_table[((b >> 4) & 0x0F) as usize];
+    }
+}
+
+/// Scalar reference row dequantization with `nf * inv_sqrt_g` folded into the lookup table
+/// before in-place FWHT.
+fn qmat_row_float_scalar(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
     debug_assert!(row < mat.rows);
     debug_assert!(out.len() >= mat.cols);
 
@@ -1189,40 +1210,87 @@ pub fn qmat_row_float(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
     let row_nf = &mat.nf[row * n_g..(row + 1) * n_g];
     let inv_sqrt_g = 1.0 / (g as f32).sqrt();
 
-    let mut buf = [0.0f32; 128];
-    debug_assert!(g <= buf.len());
+    let mut tail_buf = [0.0f32; 128];
+    debug_assert!(g <= tail_buf.len());
 
     for gi in 0..n_g {
-        let nf = row_nf[gi];
+        let scale = row_nf[gi] * inv_sqrt_g;
         let packed = &row_idx[gi * group_bytes..(gi + 1) * group_bytes];
+        let dst_start = gi * g;
+        let full_group = dst_start + g <= mat.cols;
+        let dst = if full_group {
+            &mut out[dst_start..dst_start + g]
+        } else {
+            &mut tail_buf[..g]
+        };
+
         match mat.bits {
             2 => {
-                for (bi, &b) in packed.iter().enumerate() {
-                    let base = bi * 4;
-                    buf[base] = f32::from(mat.table[(b & 3) as usize]) * nf;
-                    buf[base + 1] = f32::from(mat.table[((b >> 2) & 3) as usize]) * nf;
-                    buf[base + 2] = f32::from(mat.table[((b >> 4) & 3) as usize]) * nf;
-                    buf[base + 3] = f32::from(mat.table[((b >> 6) & 3) as usize]) * nf;
-                }
+                let scaled_table = [
+                    f32::from(mat.table[0]) * scale,
+                    f32::from(mat.table[1]) * scale,
+                    f32::from(mat.table[2]) * scale,
+                    f32::from(mat.table[3]) * scale,
+                ];
+                unpack_cq2_scaled_scalar(packed, &scaled_table, dst);
             }
             4 => {
-                for (bi, &b) in packed.iter().enumerate() {
-                    let base = bi * 2;
-                    buf[base] = f32::from(mat.table[(b & 0x0F) as usize]) * nf;
-                    buf[base + 1] = f32::from(mat.table[((b >> 4) & 0x0F) as usize]) * nf;
+                let mut scaled_table = [0.0f32; 16];
+                for i in 0..16 {
+                    scaled_table[i] = f32::from(mat.table[i]) * scale;
                 }
+                unpack_cq4_scaled_scalar(packed, &scaled_table, dst);
             }
             other => unreachable!("unsupported CQ bit width {other}"),
         }
 
-        fwht(&mut buf[..g]);
+        fwht_scalar(dst);
 
-        let dst_start = gi * g;
-        let copy_len = (mat.cols - dst_start).min(g);
-        for k in 0..copy_len {
-            out[dst_start + k] = buf[k] * inv_sqrt_g;
+        if !full_group {
+            let copy_len = mat.cols - dst_start;
+            out[dst_start..dst_start + copy_len].copy_from_slice(&tail_buf[..copy_len]);
         }
     }
+}
+
+/// Dequantizes a single row of a `QMat` back into float space (used for `embedding` and `engram.tables`).
+pub fn qmat_row_float(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
+    debug_assert!(row < mat.rows);
+    debug_assert!(out.len() >= mat.cols);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::qmat_row_float_avx2(mmap, mat, row, out);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+        {
+            // SAFETY: Runtime check confirmed SSSE3 and SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::qmat_row_float_sse41(mmap, mat, row, out);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::qmat_row_float_neon(mmap, mat, row, out);
+            }
+            return;
+        }
+    }
+    qmat_row_float_scalar(mmap, mat, row, out);
 }
 
 /// Scalar reference symmetric int8 fake quantization in-place.
@@ -2529,27 +2597,28 @@ mod simd_x86 {
         __m128, __m128d, __m128i, __m256, __m256i, _CMP_LT_OQ, _MM_FROUND_NO_EXC,
         _MM_FROUND_TO_NEAREST_INT, _mm_abs_epi8, _mm_add_epi32, _mm_add_pd, _mm_add_ps, _mm_add_sd,
         _mm_add_ss, _mm_and_ps, _mm_and_si128, _mm_castsi128_ps, _mm_cmplt_ps, _mm_cvtepi8_epi16,
-        _mm_cvtepi32_pd, _mm_cvtps_epi32, _mm_cvtps_pd, _mm_cvtsd_f64, _mm_cvtsi128_si32,
-        _mm_cvtss_f32, _mm_cvttps_epi32, _mm_div_ps, _mm_floor_ps, _mm_loadu_ps, _mm_loadu_si128,
-        _mm_madd_epi16, _mm_maddubs_epi16, _mm_max_ps, _mm_min_ps, _mm_movehdup_ps, _mm_movehl_ps,
-        _mm_moveldup_ps, _mm_movelh_ps, _mm_mul_pd, _mm_mul_ps, _mm_or_ps, _mm_packs_epi16,
-        _mm_packs_epi32, _mm_round_ps, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_pd,
-        _mm_set1_ps, _mm_setr_epi8, _mm_setr_pd, _mm_setr_ps, _mm_setzero_pd, _mm_setzero_ps,
-        _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_ps, _mm_sign_epi8, _mm_slli_epi32,
-        _mm_srli_epi16, _mm_srli_si128, _mm_storeu_pd, _mm_storeu_ps, _mm_storeu_si128, _mm_sub_ps,
-        _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-        _mm_unpackhi_pd, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
-        _mm_unpacklo_epi64, _mm_xor_ps, _mm256_abs_epi8, _mm256_add_epi32, _mm256_add_pd,
-        _mm256_add_ps, _mm256_and_ps, _mm256_and_si256, _mm256_broadcastsi128_si256,
-        _mm256_castpd256_pd128, _mm256_castps128_ps256, _mm256_castps256_ps128,
-        _mm256_castsi128_si256, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmp_ps,
-        _mm256_cvtepi8_epi16, _mm256_cvtepi32_pd, _mm256_cvtps_epi32, _mm256_cvtps_pd,
-        _mm256_cvttps_epi32, _mm256_div_ps, _mm256_extractf128_pd, _mm256_extractf128_ps,
-        _mm256_extracti128_si256, _mm256_floor_ps, _mm256_fmadd_pd, _mm256_fmadd_ps,
-        _mm256_insertf128_ps, _mm256_inserti128_si256, _mm256_loadu_ps, _mm256_loadu_si256,
-        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_ps, _mm256_min_ps, _mm256_movehdup_ps,
-        _mm256_moveldup_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_or_ps, _mm256_packs_epi16,
-        _mm256_packs_epi32, _mm256_permute_ps, _mm256_permute4x64_epi64,
+        _mm_cvtepi8_epi32, _mm_cvtepi32_pd, _mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_cvtps_pd,
+        _mm_cvtsd_f64, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_cvttps_epi32, _mm_div_ps,
+        _mm_floor_ps, _mm_loadu_ps, _mm_loadu_si128, _mm_madd_epi16, _mm_maddubs_epi16, _mm_max_ps,
+        _mm_min_ps, _mm_movehdup_ps, _mm_movehl_ps, _mm_moveldup_ps, _mm_movelh_ps, _mm_mul_pd,
+        _mm_mul_ps, _mm_or_ps, _mm_packs_epi16, _mm_packs_epi32, _mm_round_ps, _mm_set1_epi8,
+        _mm_set1_epi16, _mm_set1_epi32, _mm_set1_pd, _mm_set1_ps, _mm_setr_epi8, _mm_setr_pd,
+        _mm_setr_ps, _mm_setzero_pd, _mm_setzero_ps, _mm_setzero_si128, _mm_shuffle_epi8,
+        _mm_shuffle_ps, _mm_sign_epi8, _mm_slli_epi32, _mm_srli_epi16, _mm_srli_si128,
+        _mm_storeu_pd, _mm_storeu_ps, _mm_storeu_si128, _mm_sub_ps, _mm_unpackhi_epi8,
+        _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpackhi_pd,
+        _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_ps,
+        _mm256_abs_epi8, _mm256_add_epi32, _mm256_add_pd, _mm256_add_ps, _mm256_and_ps,
+        _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castpd256_pd128,
+        _mm256_castps128_ps256, _mm256_castps256_ps128, _mm256_castsi128_si256,
+        _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmp_ps, _mm256_cvtepi8_epi16,
+        _mm256_cvtepi8_epi32, _mm256_cvtepi32_pd, _mm256_cvtepi32_ps, _mm256_cvtps_epi32,
+        _mm256_cvtps_pd, _mm256_cvttps_epi32, _mm256_div_ps, _mm256_extractf128_pd,
+        _mm256_extractf128_ps, _mm256_extracti128_si256, _mm256_floor_ps, _mm256_fmadd_pd,
+        _mm256_fmadd_ps, _mm256_insertf128_ps, _mm256_inserti128_si256, _mm256_loadu_ps,
+        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_ps, _mm256_min_ps,
+        _mm256_movehdup_ps, _mm256_moveldup_ps, _mm256_mul_pd, _mm256_mul_ps, _mm256_or_ps,
+        _mm256_packs_epi16, _mm256_packs_epi32, _mm256_permute_ps, _mm256_permute4x64_epi64,
         _mm256_permutevar8x32_epi32, _mm256_round_ps, _mm256_set1_epi8, _mm256_set1_epi16,
         _mm256_set1_epi32, _mm256_set1_pd, _mm256_set1_ps, _mm256_setr_epi8, _mm256_setr_epi32,
         _mm256_setr_pd, _mm256_setr_ps, _mm256_setzero_pd, _mm256_setzero_ps, _mm256_setzero_si256,
@@ -2563,7 +2632,8 @@ mod simd_x86 {
     use super::{
         EXP_C2, EXP_C3, EXP_C4, EXP_C5, EXP_C6, EXP_C7, EXP_HI, EXP_LN2_HI, EXP_LN2_LO, EXP_LO,
         EXP_LOG2E, MhcStep, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar,
-        fwht_scalar, round_away_from_zero, sigmoid, silu,
+        fwht_scalar, round_away_from_zero, sigmoid, silu, unpack_cq2_scaled_scalar,
+        unpack_cq4_scaled_scalar,
     };
     use crate::cact::QMat;
 
@@ -7240,6 +7310,402 @@ mod simd_x86 {
             }
         }
     }
+
+    /// Converts 16 signed `i8` lanes in `v` to `f32`, multiplies by `vscale`, and stores 16 floats at `dst`.
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn store_i8x16_scaled_sse41(v: __m128i, vscale: __m128, dst: *mut f32) {
+        // SAFETY: Caller guarantees SSE4.1 support and `dst` writable for 16 floats.
+        unsafe {
+            let f0 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(v)), vscale);
+            let f1 = _mm_mul_ps(
+                _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128::<4>(v))),
+                vscale,
+            );
+            let f2 = _mm_mul_ps(
+                _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128::<8>(v))),
+                vscale,
+            );
+            let f3 = _mm_mul_ps(
+                _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128::<12>(v))),
+                vscale,
+            );
+            _mm_storeu_ps(dst, f0);
+            _mm_storeu_ps(dst.add(4), f1);
+            _mm_storeu_ps(dst.add(8), f2);
+            _mm_storeu_ps(dst.add(12), f3);
+        }
+    }
+
+    /// Converts 16 signed `i8` lanes in `v` to `f32`, multiplies by `vscale`, and stores 16 floats at `dst`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_i8x16_scaled_avx2(v: __m128i, vscale: __m256, dst: *mut f32) {
+        // SAFETY: Caller guarantees AVX2 support and `dst` writable for 16 floats.
+        unsafe {
+            let f_lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)), vscale);
+            let f_hi = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(v))),
+                vscale,
+            );
+            _mm256_storeu_ps(dst, f_lo);
+            _mm256_storeu_ps(dst.add(8), f_hi);
+        }
+    }
+
+    #[target_feature(enable = "ssse3,sse4.1")]
+    #[allow(clippy::too_many_lines)]
+    pub unsafe fn qmat_row_float_sse41(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
+        assert!(row < mat.rows);
+        assert!(out.len() >= mat.cols);
+
+        let g = mat.group_size;
+        let n_g = mat.n_groups;
+        let group_bytes = (g * usize::from(mat.bits)) / 8;
+        let row_idx = mat.row_indices(mmap, row);
+        let row_nf = &mat.nf[row * n_g..(row + 1) * n_g];
+        let inv_sqrt_g = 1.0 / (g as f32).sqrt();
+
+        let mut tail_buf = [0.0f32; 128];
+        assert!(g <= tail_buf.len());
+
+        // SAFETY: SSSE3+SSE4.1 enabled; slice bounds verified above; unaligned loads/stores used throughout.
+        unsafe {
+            let lut = _mm_loadu_si128(mat.table.as_ptr().cast::<__m128i>());
+            let cq2_mask = _mm_set1_epi8(0x03);
+            let nibble_mask = _mm_set1_epi8(0x0F);
+
+            for gi in 0..n_g {
+                let scale = row_nf[gi] * inv_sqrt_g;
+                let vscale = _mm_set1_ps(scale);
+                let packed = &row_idx[gi * group_bytes..(gi + 1) * group_bytes];
+                let dst_start = gi * g;
+                let full_group = dst_start + g <= mat.cols;
+                let dst = if full_group {
+                    &mut out[dst_start..dst_start + g]
+                } else {
+                    &mut tail_buf[..g]
+                };
+
+                let p_ptr = packed.as_ptr();
+                let dst_ptr = dst.as_mut_ptr();
+                let mut byte_idx = 0usize;
+
+                match mat.bits {
+                    2 => {
+                        assert!(dst.len() >= group_bytes * 4);
+                        while byte_idx + 16 <= group_bytes {
+                            let p = _mm_loadu_si128(p_ptr.add(byte_idx).cast::<__m128i>());
+                            let w0 = _mm_shuffle_epi8(lut, _mm_and_si128(p, cq2_mask));
+                            let w1 = _mm_shuffle_epi8(
+                                lut,
+                                _mm_and_si128(_mm_srli_epi16::<2>(p), cq2_mask),
+                            );
+                            let w2 = _mm_shuffle_epi8(
+                                lut,
+                                _mm_and_si128(_mm_srli_epi16::<4>(p), cq2_mask),
+                            );
+                            let w3 = _mm_shuffle_epi8(
+                                lut,
+                                _mm_and_si128(_mm_srli_epi16::<6>(p), cq2_mask),
+                            );
+
+                            let w01_lo = _mm_unpacklo_epi8(w0, w1);
+                            let w23_lo = _mm_unpacklo_epi8(w2, w3);
+                            let w01_hi = _mm_unpackhi_epi8(w0, w1);
+                            let w23_hi = _mm_unpackhi_epi8(w2, w3);
+
+                            let v0 = _mm_unpacklo_epi16(w01_lo, w23_lo);
+                            let v1 = _mm_unpackhi_epi16(w01_lo, w23_lo);
+                            let v2 = _mm_unpacklo_epi16(w01_hi, w23_hi);
+                            let v3 = _mm_unpackhi_epi16(w01_hi, w23_hi);
+
+                            let d = dst_ptr.add(byte_idx * 4);
+                            store_i8x16_scaled_sse41(v0, vscale, d);
+                            store_i8x16_scaled_sse41(v1, vscale, d.add(16));
+                            store_i8x16_scaled_sse41(v2, vscale, d.add(32));
+                            store_i8x16_scaled_sse41(v3, vscale, d.add(48));
+                            byte_idx += 16;
+                        }
+                        if byte_idx < group_bytes {
+                            let scaled_table = [
+                                f32::from(mat.table[0]) * scale,
+                                f32::from(mat.table[1]) * scale,
+                                f32::from(mat.table[2]) * scale,
+                                f32::from(mat.table[3]) * scale,
+                            ];
+                            unpack_cq2_scaled_scalar(
+                                &packed[byte_idx..],
+                                &scaled_table,
+                                &mut dst[byte_idx * 4..],
+                            );
+                        }
+                    }
+                    4 => {
+                        assert!(dst.len() >= group_bytes * 2);
+                        while byte_idx + 16 <= group_bytes {
+                            let p = _mm_loadu_si128(p_ptr.add(byte_idx).cast::<__m128i>());
+                            let w_even = _mm_shuffle_epi8(lut, _mm_and_si128(p, nibble_mask));
+                            let w_odd = _mm_shuffle_epi8(
+                                lut,
+                                _mm_and_si128(_mm_srli_epi16::<4>(p), nibble_mask),
+                            );
+
+                            let v0 = _mm_unpacklo_epi8(w_even, w_odd);
+                            let v1 = _mm_unpackhi_epi8(w_even, w_odd);
+
+                            let d = dst_ptr.add(byte_idx * 2);
+                            store_i8x16_scaled_sse41(v0, vscale, d);
+                            store_i8x16_scaled_sse41(v1, vscale, d.add(16));
+                            byte_idx += 16;
+                        }
+                        if byte_idx < group_bytes {
+                            let mut scaled_table = [0.0f32; 16];
+                            for i in 0..16 {
+                                scaled_table[i] = f32::from(mat.table[i]) * scale;
+                            }
+                            unpack_cq4_scaled_scalar(
+                                &packed[byte_idx..],
+                                &scaled_table,
+                                &mut dst[byte_idx * 2..],
+                            );
+                        }
+                    }
+                    other => unreachable!("unsupported CQ bit width {other}"),
+                }
+
+                fwht_sse41(dst);
+
+                if !full_group {
+                    let copy_len = mat.cols - dst_start;
+                    out[dst_start..dst_start + copy_len].copy_from_slice(&tail_buf[..copy_len]);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_lines)]
+    pub unsafe fn qmat_row_float_avx2(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
+        assert!(row < mat.rows);
+        assert!(out.len() >= mat.cols);
+
+        let g = mat.group_size;
+        let n_g = mat.n_groups;
+        let group_bytes = (g * usize::from(mat.bits)) / 8;
+        let row_idx = mat.row_indices(mmap, row);
+        let row_nf = &mat.nf[row * n_g..(row + 1) * n_g];
+        let inv_sqrt_g = 1.0 / (g as f32).sqrt();
+
+        let mut tail_buf = [0.0f32; 128];
+        assert!(g <= tail_buf.len());
+
+        // SAFETY: AVX2 enabled; slice bounds verified above; unaligned loads/stores used throughout.
+        unsafe {
+            let lut128 = _mm_loadu_si128(mat.table.as_ptr().cast::<__m128i>());
+            let lut256 = _mm256_broadcastsi128_si256(lut128);
+            let cq2_mask_256 = _mm256_set1_epi8(0x03);
+            let nibble_mask_256 = _mm256_set1_epi8(0x0F);
+            let cq2_mask_128 = _mm_set1_epi8(0x03);
+            let nibble_mask_128 = _mm_set1_epi8(0x0F);
+
+            for gi in 0..n_g {
+                let scale = row_nf[gi] * inv_sqrt_g;
+                let vscale = _mm256_set1_ps(scale);
+                let packed = &row_idx[gi * group_bytes..(gi + 1) * group_bytes];
+                let dst_start = gi * g;
+                let full_group = dst_start + g <= mat.cols;
+                let dst = if full_group {
+                    &mut out[dst_start..dst_start + g]
+                } else {
+                    &mut tail_buf[..g]
+                };
+
+                let p_ptr = packed.as_ptr();
+                let dst_ptr = dst.as_mut_ptr();
+                let mut byte_idx = 0usize;
+
+                match mat.bits {
+                    2 => {
+                        assert!(dst.len() >= group_bytes * 4);
+                        while byte_idx + 32 <= group_bytes {
+                            let p = _mm256_loadu_si256(p_ptr.add(byte_idx).cast::<__m256i>());
+                            let w0 = _mm256_shuffle_epi8(lut256, _mm256_and_si256(p, cq2_mask_256));
+                            let w1 = _mm256_shuffle_epi8(
+                                lut256,
+                                _mm256_and_si256(_mm256_srli_epi16::<2>(p), cq2_mask_256),
+                            );
+                            let w2 = _mm256_shuffle_epi8(
+                                lut256,
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(p), cq2_mask_256),
+                            );
+                            let w3 = _mm256_shuffle_epi8(
+                                lut256,
+                                _mm256_and_si256(_mm256_srli_epi16::<6>(p), cq2_mask_256),
+                            );
+
+                            let w01_lo = _mm256_unpacklo_epi8(w0, w1);
+                            let w23_lo = _mm256_unpacklo_epi8(w2, w3);
+                            let w01_hi = _mm256_unpackhi_epi8(w0, w1);
+                            let w23_hi = _mm256_unpackhi_epi8(w2, w3);
+
+                            // In-lane unpacks:
+                            // v0 = [0..16 | 64..80], v1 = [16..32 | 80..96],
+                            // v2 = [32..48 | 96..112], v3 = [48..64 | 112..128]
+                            let v0 = _mm256_unpacklo_epi16(w01_lo, w23_lo);
+                            let v1 = _mm256_unpackhi_epi16(w01_lo, w23_lo);
+                            let v2 = _mm256_unpacklo_epi16(w01_hi, w23_hi);
+                            let v3 = _mm256_unpackhi_epi16(w01_hi, w23_hi);
+
+                            let d = dst_ptr.add(byte_idx * 4);
+                            store_i8x16_scaled_avx2(_mm256_castsi256_si128(v0), vscale, d);
+                            store_i8x16_scaled_avx2(_mm256_castsi256_si128(v1), vscale, d.add(16));
+                            store_i8x16_scaled_avx2(_mm256_castsi256_si128(v2), vscale, d.add(32));
+                            store_i8x16_scaled_avx2(_mm256_castsi256_si128(v3), vscale, d.add(48));
+                            store_i8x16_scaled_avx2(
+                                _mm256_extracti128_si256::<1>(v0),
+                                vscale,
+                                d.add(64),
+                            );
+                            store_i8x16_scaled_avx2(
+                                _mm256_extracti128_si256::<1>(v1),
+                                vscale,
+                                d.add(80),
+                            );
+                            store_i8x16_scaled_avx2(
+                                _mm256_extracti128_si256::<1>(v2),
+                                vscale,
+                                d.add(96),
+                            );
+                            store_i8x16_scaled_avx2(
+                                _mm256_extracti128_si256::<1>(v3),
+                                vscale,
+                                d.add(112),
+                            );
+                            byte_idx += 32;
+                        }
+                        if byte_idx + 16 <= group_bytes {
+                            let p = _mm_loadu_si128(p_ptr.add(byte_idx).cast::<__m128i>());
+                            let w0 = _mm_shuffle_epi8(lut128, _mm_and_si128(p, cq2_mask_128));
+                            let w1 = _mm_shuffle_epi8(
+                                lut128,
+                                _mm_and_si128(_mm_srli_epi16::<2>(p), cq2_mask_128),
+                            );
+                            let w2 = _mm_shuffle_epi8(
+                                lut128,
+                                _mm_and_si128(_mm_srli_epi16::<4>(p), cq2_mask_128),
+                            );
+                            let w3 = _mm_shuffle_epi8(
+                                lut128,
+                                _mm_and_si128(_mm_srli_epi16::<6>(p), cq2_mask_128),
+                            );
+
+                            let w01_lo = _mm_unpacklo_epi8(w0, w1);
+                            let w23_lo = _mm_unpacklo_epi8(w2, w3);
+                            let w01_hi = _mm_unpackhi_epi8(w0, w1);
+                            let w23_hi = _mm_unpackhi_epi8(w2, w3);
+
+                            let v0 = _mm_unpacklo_epi16(w01_lo, w23_lo);
+                            let v1 = _mm_unpackhi_epi16(w01_lo, w23_lo);
+                            let v2 = _mm_unpacklo_epi16(w01_hi, w23_hi);
+                            let v3 = _mm_unpackhi_epi16(w01_hi, w23_hi);
+
+                            let d = dst_ptr.add(byte_idx * 4);
+                            store_i8x16_scaled_avx2(v0, vscale, d);
+                            store_i8x16_scaled_avx2(v1, vscale, d.add(16));
+                            store_i8x16_scaled_avx2(v2, vscale, d.add(32));
+                            store_i8x16_scaled_avx2(v3, vscale, d.add(48));
+                            byte_idx += 16;
+                        }
+                        if byte_idx < group_bytes {
+                            let scaled_table = [
+                                f32::from(mat.table[0]) * scale,
+                                f32::from(mat.table[1]) * scale,
+                                f32::from(mat.table[2]) * scale,
+                                f32::from(mat.table[3]) * scale,
+                            ];
+                            unpack_cq2_scaled_scalar(
+                                &packed[byte_idx..],
+                                &scaled_table,
+                                &mut dst[byte_idx * 4..],
+                            );
+                        }
+                    }
+                    4 => {
+                        assert!(dst.len() >= group_bytes * 2);
+                        while byte_idx + 32 <= group_bytes {
+                            let p = _mm256_loadu_si256(p_ptr.add(byte_idx).cast::<__m256i>());
+                            let w_even =
+                                _mm256_shuffle_epi8(lut256, _mm256_and_si256(p, nibble_mask_256));
+                            let w_odd = _mm256_shuffle_epi8(
+                                lut256,
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(p), nibble_mask_256),
+                            );
+
+                            // In-lane unpacks: u_lo = [0..16 | 32..48], u_hi = [16..32 | 48..64].
+                            let u_lo = _mm256_unpacklo_epi8(w_even, w_odd);
+                            let u_hi = _mm256_unpackhi_epi8(w_even, w_odd);
+
+                            let d = dst_ptr.add(byte_idx * 2);
+                            store_i8x16_scaled_avx2(_mm256_castsi256_si128(u_lo), vscale, d);
+                            store_i8x16_scaled_avx2(
+                                _mm256_castsi256_si128(u_hi),
+                                vscale,
+                                d.add(16),
+                            );
+                            store_i8x16_scaled_avx2(
+                                _mm256_extracti128_si256::<1>(u_lo),
+                                vscale,
+                                d.add(32),
+                            );
+                            store_i8x16_scaled_avx2(
+                                _mm256_extracti128_si256::<1>(u_hi),
+                                vscale,
+                                d.add(48),
+                            );
+                            byte_idx += 32;
+                        }
+                        if byte_idx + 16 <= group_bytes {
+                            let p = _mm_loadu_si128(p_ptr.add(byte_idx).cast::<__m128i>());
+                            let w_even =
+                                _mm_shuffle_epi8(lut128, _mm_and_si128(p, nibble_mask_128));
+                            let w_odd = _mm_shuffle_epi8(
+                                lut128,
+                                _mm_and_si128(_mm_srli_epi16::<4>(p), nibble_mask_128),
+                            );
+
+                            let v0 = _mm_unpacklo_epi8(w_even, w_odd);
+                            let v1 = _mm_unpackhi_epi8(w_even, w_odd);
+
+                            let d = dst_ptr.add(byte_idx * 2);
+                            store_i8x16_scaled_avx2(v0, vscale, d);
+                            store_i8x16_scaled_avx2(v1, vscale, d.add(16));
+                            byte_idx += 16;
+                        }
+                        if byte_idx < group_bytes {
+                            let mut scaled_table = [0.0f32; 16];
+                            for i in 0..16 {
+                                scaled_table[i] = f32::from(mat.table[i]) * scale;
+                            }
+                            unpack_cq4_scaled_scalar(
+                                &packed[byte_idx..],
+                                &scaled_table,
+                                &mut dst[byte_idx * 2..],
+                            );
+                        }
+                    }
+                    other => unreachable!("unsupported CQ bit width {other}"),
+                }
+
+                fwht_avx2(dst);
+
+                if !full_group {
+                    let copy_len = mat.cols - dst_start;
+                    out[dst_start..dst_start + copy_len].copy_from_slice(&tail_buf[..copy_len]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -7248,10 +7714,11 @@ mod simd_aarch64 {
     use std::arch::aarch64::{
         float32x4_t, float64x2_t, int8x16_t, int32x4_t, uint8x16_t, vabsq_f32, vadd_f32, vaddq_f32,
         vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vaddvq_s32, vandq_u8, vandq_u32, vcltzq_f32,
-        vcombine_f32, vcvt_f64_f32, vcvt_high_f64_f32, vcvtq_f64_s64, vcvtq_s32_f32, vdivq_f32,
-        vdotq_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vdupq_n_u8, vdupq_n_u32, vfmaq_f32,
-        vfmaq_f64, vget_high_f32, vget_low_f32, vget_low_s8, vget_low_s32, vld1q_f32, vld1q_s8,
-        vld1q_u8, vld2q_s8, vld4q_s8, vmaxq_f32, vmaxvq_f32, vminq_f32, vmovl_high_s32, vmovl_s32,
+        vcombine_f32, vcvt_f64_f32, vcvt_high_f64_f32, vcvtq_f32_s32, vcvtq_f64_s64, vcvtq_s32_f32,
+        vdivq_f32, vdotq_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vdupq_n_u8, vdupq_n_u32,
+        vfmaq_f32, vfmaq_f64, vget_high_f32, vget_low_f32, vget_low_s8, vget_low_s16, vget_low_s32,
+        vld1q_f32, vld1q_s8, vld1q_u8, vld2q_s8, vld4q_s8, vmaxq_f32, vmaxvq_f32, vminq_f32,
+        vmovl_high_s8, vmovl_high_s16, vmovl_high_s32, vmovl_s8, vmovl_s16, vmovl_s32,
         vmull_high_s8, vmull_s8, vmulq_f32, vmulq_f64, vnegq_f32, vorrq_u32, vpadalq_s16,
         vpaddq_s32, vqmovn_high_s16, vqmovn_high_s32, vqmovn_s16, vqmovn_s32, vqtbl1q_s8,
         vreinterpretq_f32_s32, vreinterpretq_f32_u32, vreinterpretq_s8_s16, vreinterpretq_s16_s8,
@@ -7263,7 +7730,8 @@ mod simd_aarch64 {
     use super::{
         EXP_C2, EXP_C3, EXP_C4, EXP_C5, EXP_C6, EXP_C7, EXP_HI, EXP_LN2_HI, EXP_LN2_LO, EXP_LO,
         EXP_LOG2E, MhcStep, QuantizedActivation, dot_cq2_group_scalar, dot_cq4_group_scalar,
-        fwht_scalar, round_away_from_zero, sigmoid, silu,
+        fwht_scalar, round_away_from_zero, sigmoid, silu, unpack_cq2_scaled_scalar,
+        unpack_cq4_scaled_scalar,
     };
     use crate::cact::QMat;
 
@@ -10042,6 +10510,146 @@ mod simd_aarch64 {
             }
         }
     }
+
+    /// Converts 16 signed `i8` lanes in `v` to `f32`, multiplies by `vscale`, and stores 16 floats at `dst`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store_i8x16_scaled_neon(v: int8x16_t, vscale: float32x4_t, dst: *mut f32) {
+        // SAFETY: Caller guarantees NEON support and `dst` writable for 16 floats.
+        unsafe {
+            let s16_lo = vmovl_s8(vget_low_s8(v));
+            let s16_hi = vmovl_high_s8(v);
+
+            let f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_lo))), vscale);
+            let f1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(s16_lo)), vscale);
+            let f2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_hi))), vscale);
+            let f3 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(s16_hi)), vscale);
+
+            vst1q_f32(dst, f0);
+            vst1q_f32(dst.add(4), f1);
+            vst1q_f32(dst.add(8), f2);
+            vst1q_f32(dst.add(12), f3);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_lines)]
+    pub unsafe fn qmat_row_float_neon(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
+        assert!(row < mat.rows);
+        assert!(out.len() >= mat.cols);
+
+        let g = mat.group_size;
+        let n_g = mat.n_groups;
+        let group_bytes = (g * usize::from(mat.bits)) / 8;
+        let row_idx = mat.row_indices(mmap, row);
+        let row_nf = &mat.nf[row * n_g..(row + 1) * n_g];
+        let inv_sqrt_g = 1.0 / (g as f32).sqrt();
+
+        let mut tail_buf = [0.0f32; 128];
+        assert!(g <= tail_buf.len());
+
+        // SAFETY: NEON enabled; slice bounds verified above.
+        unsafe {
+            let lut = vld1q_s8(mat.table.as_ptr());
+            let cq2_mask = vdupq_n_u8(0x03);
+            let nibble_mask = vdupq_n_u8(0x0F);
+
+            for gi in 0..n_g {
+                let scale = row_nf[gi] * inv_sqrt_g;
+                let vscale = vdupq_n_f32(scale);
+                let packed = &row_idx[gi * group_bytes..(gi + 1) * group_bytes];
+                let dst_start = gi * g;
+                let full_group = dst_start + g <= mat.cols;
+                let dst = if full_group {
+                    &mut out[dst_start..dst_start + g]
+                } else {
+                    &mut tail_buf[..g]
+                };
+
+                let p_ptr = packed.as_ptr();
+                let dst_ptr = dst.as_mut_ptr();
+                let mut byte_idx = 0usize;
+
+                match mat.bits {
+                    2 => {
+                        assert!(dst.len() >= group_bytes * 4);
+                        while byte_idx + 16 <= group_bytes {
+                            let p = vld1q_u8(p_ptr.add(byte_idx));
+                            let w0 = vqtbl1q_s8(lut, vandq_u8(p, cq2_mask));
+                            let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(p), cq2_mask));
+                            let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(p), cq2_mask));
+                            let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(p));
+
+                            let w01_lo = vreinterpretq_s16_s8(vzip1q_s8(w0, w1));
+                            let w23_lo = vreinterpretq_s16_s8(vzip1q_s8(w2, w3));
+                            let w01_hi = vreinterpretq_s16_s8(vzip2q_s8(w0, w1));
+                            let w23_hi = vreinterpretq_s16_s8(vzip2q_s8(w2, w3));
+
+                            let v0 = vreinterpretq_s8_s16(vzip1q_s16(w01_lo, w23_lo));
+                            let v1 = vreinterpretq_s8_s16(vzip2q_s16(w01_lo, w23_lo));
+                            let v2 = vreinterpretq_s8_s16(vzip1q_s16(w01_hi, w23_hi));
+                            let v3 = vreinterpretq_s8_s16(vzip2q_s16(w01_hi, w23_hi));
+
+                            let d = dst_ptr.add(byte_idx * 4);
+                            store_i8x16_scaled_neon(v0, vscale, d);
+                            store_i8x16_scaled_neon(v1, vscale, d.add(16));
+                            store_i8x16_scaled_neon(v2, vscale, d.add(32));
+                            store_i8x16_scaled_neon(v3, vscale, d.add(48));
+                            byte_idx += 16;
+                        }
+                        if byte_idx < group_bytes {
+                            let scaled_table = [
+                                f32::from(mat.table[0]) * scale,
+                                f32::from(mat.table[1]) * scale,
+                                f32::from(mat.table[2]) * scale,
+                                f32::from(mat.table[3]) * scale,
+                            ];
+                            unpack_cq2_scaled_scalar(
+                                &packed[byte_idx..],
+                                &scaled_table,
+                                &mut dst[byte_idx * 4..],
+                            );
+                        }
+                    }
+                    4 => {
+                        assert!(dst.len() >= group_bytes * 2);
+                        while byte_idx + 16 <= group_bytes {
+                            let p = vld1q_u8(p_ptr.add(byte_idx));
+                            let w_even = vqtbl1q_s8(lut, vandq_u8(p, nibble_mask));
+                            let w_odd = vqtbl1q_s8(lut, vshrq_n_u8::<4>(p));
+
+                            let v0 = vzip1q_s8(w_even, w_odd);
+                            let v1 = vzip2q_s8(w_even, w_odd);
+
+                            let d = dst_ptr.add(byte_idx * 2);
+                            store_i8x16_scaled_neon(v0, vscale, d);
+                            store_i8x16_scaled_neon(v1, vscale, d.add(16));
+                            byte_idx += 16;
+                        }
+                        if byte_idx < group_bytes {
+                            let mut scaled_table = [0.0f32; 16];
+                            for i in 0..16 {
+                                scaled_table[i] = f32::from(mat.table[i]) * scale;
+                            }
+                            unpack_cq4_scaled_scalar(
+                                &packed[byte_idx..],
+                                &scaled_table,
+                                &mut dst[byte_idx * 2..],
+                            );
+                        }
+                    }
+                    other => unreachable!("unsupported CQ bit width {other}"),
+                }
+
+                fwht_neon(dst);
+
+                if !full_group {
+                    let copy_len = mat.cols - dst_start;
+                    out[dst_start..dst_start + copy_len].copy_from_slice(&tail_buf[..copy_len]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -12793,6 +13401,185 @@ mod tests {
                                 .map(|v| v.to_bits())
                                 .collect::<Vec<_>>(),
                             "unaligned run_vec_slice_parallel mismatch bits={bits} rows={rows} shards={shards}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reference pre-fold `qmat_row_float` (unpack `* nf`, then `fwht_scalar`, then `* inv_sqrt_g`)
+    /// used to verify folded-scale ULP parity.
+    fn qmat_row_float_unfolded_ref(mmap: &[u8], mat: &QMat, row: usize, out: &mut [f32]) {
+        let g = mat.group_size;
+        let n_g = mat.n_groups;
+        let group_bytes = (g * usize::from(mat.bits)) / 8;
+        let row_idx = mat.row_indices(mmap, row);
+        let row_nf = &mat.nf[row * n_g..(row + 1) * n_g];
+        let inv_sqrt_g = 1.0 / (g as f32).sqrt();
+        let mut buf = [0.0f32; 128];
+
+        for gi in 0..n_g {
+            let nf = row_nf[gi];
+            let packed = &row_idx[gi * group_bytes..(gi + 1) * group_bytes];
+            match mat.bits {
+                2 => {
+                    for (bi, &b) in packed.iter().enumerate() {
+                        let base = bi * 4;
+                        buf[base] = f32::from(mat.table[(b & 3) as usize]) * nf;
+                        buf[base + 1] = f32::from(mat.table[((b >> 2) & 3) as usize]) * nf;
+                        buf[base + 2] = f32::from(mat.table[((b >> 4) & 3) as usize]) * nf;
+                        buf[base + 3] = f32::from(mat.table[((b >> 6) & 3) as usize]) * nf;
+                    }
+                }
+                4 => {
+                    for (bi, &b) in packed.iter().enumerate() {
+                        let base = bi * 2;
+                        buf[base] = f32::from(mat.table[(b & 0x0F) as usize]) * nf;
+                        buf[base + 1] = f32::from(mat.table[((b >> 4) & 0x0F) as usize]) * nf;
+                    }
+                }
+                other => unreachable!("unsupported CQ bit width {other}"),
+            }
+            fwht_scalar(&mut buf[..g]);
+            let dst_start = gi * g;
+            let copy_len = (mat.cols - dst_start).min(g);
+            for k in 0..copy_len {
+                out[dst_start + k] = buf[k] * inv_sqrt_g;
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qmat_row_float_simd_bit_and_ulp_parity() {
+        let mut rng = XorShift64::new(0x0157_40AF_C0DE);
+        let sentinel = f32::from_bits(0x7FC0_1234);
+
+        let cases: &[(u8, usize, usize, usize)] = &[
+            (2, 4, 16, 16),
+            (2, 4, 32, 32),
+            (2, 4, 64, 64),
+            (2, 4, 128, 128),
+            (2, 4, 512, 128),
+            (2, 4, 768, 128),
+            (2, 4, 13, 16),
+            (2, 4, 129, 128),
+            (2, 4, 300, 128),
+            (2, 4, 576, 128),
+            (4, 4, 16, 16),
+            (4, 4, 32, 32),
+            (4, 4, 64, 64),
+            (4, 4, 128, 128),
+            (4, 4, 512, 128),
+            (4, 4, 768, 128),
+            (4, 4, 13, 16),
+            (4, 4, 129, 128),
+            (4, 4, 300, 128),
+            (4, 4, 576, 128),
+        ];
+
+        for &(bits, rows, cols, group_size) in cases {
+            let mut table = [0i8; 16];
+            for slot in &mut table {
+                *slot = rng.next_i8();
+            }
+            let mut mmap = Vec::new();
+            let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
+
+            for row in 0..rows {
+                let mut ref_unfolded = vec![0.0f32; cols];
+                qmat_row_float_unfolded_ref(&mmap, &mat, row, &mut ref_unfolded);
+
+                let mut scalar_out = vec![sentinel; cols + 7];
+                qmat_row_float_scalar(&mmap, &mat, row, &mut scalar_out);
+                assert!(
+                    scalar_out[cols..]
+                        .iter()
+                        .all(|v| v.to_bits() == sentinel.to_bits()),
+                    "scalar overwrote past cols={cols} (bits={bits}, g={group_size})"
+                );
+
+                // Verify folded-scale scalar matches unfolded reference within tight tolerance
+                // (and is bit-exact when inv_sqrt_g is an exact power of 2, i.e., g=16 or g=64).
+                // For non-power-of-2 inv_sqrt_g (g=32, 128), rounding 128 terms before FWHT
+                // cancellation is bounded by O(g * max_abs_term * f32::EPSILON) (~1e-4).
+                let exact_pow2_inv_sqrt = group_size == 16 || group_size == 64;
+                for (i, (&got, &exp)) in scalar_out[..cols]
+                    .iter()
+                    .zip(ref_unfolded.iter())
+                    .enumerate()
+                {
+                    if exact_pow2_inv_sqrt {
+                        assert_eq!(
+                            got.to_bits(),
+                            exp.to_bits(),
+                            "folded scalar not bit-exact for power-of-2 inv_sqrt_g (bits={bits}, cols={cols}, g={group_size}, row={row}, idx={i}): got={got}, exp={exp}"
+                        );
+                    } else {
+                        let diff = (got - exp).abs();
+                        let scale_bound = exp.abs().max(1.0) * 1e-4;
+                        assert!(
+                            diff <= scale_bound,
+                            "folded scalar drift too large (bits={bits}, cols={cols}, g={group_size}, row={row}, idx={i}): got={got}, exp={exp}, diff={diff}"
+                        );
+                    }
+                }
+
+                // Active runtime dispatch must be bit-exact with scalar.
+                let mut active_out = vec![sentinel; cols + 7];
+                qmat_row_float(&mmap, &mat, row, &mut active_out);
+                assert_eq!(
+                    active_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    scalar_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "active qmat_row_float mismatch (bits={bits}, cols={cols}, g={group_size}, row={row})"
+                );
+
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("sse4.1")
+                        && std::arch::is_x86_feature_detected!("ssse3")
+                    {
+                        let mut sse_out = vec![sentinel; cols + 7];
+                        // SAFETY: Feature detected above.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            simd_x86::qmat_row_float_sse41(&mmap, &mat, row, &mut sse_out);
+                        }
+                        assert_eq!(
+                            sse_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            scalar_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "SSE4.1 qmat_row_float mismatch (bits={bits}, cols={cols}, g={group_size}, row={row})"
+                        );
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        let mut avx_out = vec![sentinel; cols + 7];
+                        // SAFETY: Feature detected above.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            simd_x86::qmat_row_float_avx2(&mmap, &mat, row, &mut avx_out);
+                        }
+                        assert_eq!(
+                            avx_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            scalar_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "AVX2 qmat_row_float mismatch (bits={bits}, cols={cols}, g={group_size}, row={row})"
+                        );
+                    }
+                }
+
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if std::arch::is_aarch64_feature_detected!("neon") {
+                        let mut neon_out = vec![sentinel; cols + 7];
+                        // SAFETY: Feature detected above.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            simd_aarch64::qmat_row_float_neon(&mmap, &mat, row, &mut neon_out);
+                        }
+                        assert_eq!(
+                            neon_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            scalar_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "NEON qmat_row_float mismatch (bits={bits}, cols={cols}, g={group_size}, row={row})"
                         );
                     }
                 }
