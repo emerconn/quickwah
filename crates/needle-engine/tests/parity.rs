@@ -413,6 +413,7 @@ fn ladder_greedy_decode_and_tool_call_parity() {
                 max_new_tokens: golden.oracle.max_decode_tokens,
                 forced_first_token: Some(golden.oracle.forced_first_token_id),
                 stop_tokens: vec![EOS_ID, IM_END_ID, TOOL_CALL_CLOSE_ID],
+                ..GenerateOptions::default()
             };
 
             let out = model

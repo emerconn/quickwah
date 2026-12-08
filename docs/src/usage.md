@@ -64,8 +64,8 @@ All options can be configured via CLI flags or environment variables using a uni
 | `--model-path` | `--agent-model-path` | `QUICKWAH_AGENT_MODEL_PATH` | `/models/needle3.cact` | Path to `needle3.cact` |
 | `--depth` | `--agent-depth` | `QUICKWAH_AGENT_DEPTH` | `20` | Active Needle 3 ladder depth (`2..=20`) |
 | `--max-concurrent` | `--agent-max-concurrent` | `QUICKWAH_AGENT_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
-| `--act-threshold` | `--agent-act-threshold` | `QUICKWAH_AGENT_ACT_THRESHOLD` | `0.25` | Confidence threshold to execute tool calls automatically (`0.0..=1.0`) |
-| `--confirm-threshold` | `--agent-confirm-threshold` | `QUICKWAH_AGENT_CONFIRM_THRESHOLD` | `0.10` | Confidence threshold to ask for confirmation; lower refuses |
+| `--act-threshold` | `--agent-act-threshold` | `QUICKWAH_AGENT_ACT_THRESHOLD` | `0.0` | Confidence threshold to execute tool calls automatically (`0.0..=1.0`; `0.0` = opt-in) |
+| `--confirm-threshold` | `--agent-confirm-threshold` | `QUICKWAH_AGENT_CONFIRM_THRESHOLD` | `0.0` | Confidence threshold to ask for confirmation; lower refuses (`0.0` = opt-in) |
 | `--max-tools` | `--agent-max-tools` | `QUICKWAH_AGENT_MAX_TOOLS` | `20` | Max active tools retained after shortlisting (`1..=24`) |
 | `--prefix-cache-capacity` | `--agent-prefix-cache-capacity` | `QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY` | `4` | Max prefilled tool prefixes retained in KV cache |
 | `--api-key` | `--agent-api-key` | `QUICKWAH_AGENT_API_KEY` | *(none)* | Optional bearer API key required on `/v1/*` requests (never logged) |

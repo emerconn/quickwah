@@ -221,11 +221,14 @@ impl AgentBackend for NeedleBackend {
                 (kv_for_turn, acc_for_turn, prefix_len, compiled_mask, false)
             };
 
-        // 2. Generation options: force `<think>` (token 6) first and mask `<tool_call>` JSON.
+        // 2. Generation options: force `<think>` (token 6) first, guard `<think>` against
+        //    greedy repetition loops at reduced ladder depths, and mask `<tool_call>` JSON.
         let opts = GenerateOptions {
             depth: req.depth,
             max_new_tokens: req.max_new_tokens,
             forced_first_token: Some(THINK_OPEN_ID),
+            max_think_tokens: Some(96),
+            think_repetition_penalty: 1.15,
             ..GenerateOptions::default()
         };
         let active_mask = if req.use_grammar {

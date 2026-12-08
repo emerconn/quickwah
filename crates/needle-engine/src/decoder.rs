@@ -46,6 +46,12 @@ pub struct GenerateOptions {
     pub forced_first_token: Option<u32>,
     /// Token IDs that terminate generation when emitted (default `[1, 5]` = `</s>`, `<|im_end|>`).
     pub stop_tokens: Vec<u32>,
+    /// Optional maximum number of tokens allowed inside `<think>...</think>` before forcing `</think>`
+    /// (default `None` = unlimited, preserving exact greedy parity).
+    pub max_think_tokens: Option<usize>,
+    /// Repetition penalty (`> 1.0`) applied to recently generated tokens while inside `<think>...</think>`
+    /// (default `1.0` = disabled, preserving exact greedy parity).
+    pub think_repetition_penalty: f32,
 }
 
 impl Default for GenerateOptions {
@@ -55,6 +61,8 @@ impl Default for GenerateOptions {
             max_new_tokens: 256,
             forced_first_token: Some(THINK_OPEN_ID),
             stop_tokens: STOP_TOKEN_IDS.to_vec(),
+            max_think_tokens: None,
+            think_repetition_penalty: 1.0,
         }
     }
 }

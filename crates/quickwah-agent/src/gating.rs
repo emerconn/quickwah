@@ -66,7 +66,11 @@ pub fn format_confirmation_question(calls: &[ToolCall]) -> String {
     };
 
     let target = extract_target_label(first);
-    let action = match first.name.as_str() {
+    let intent_name = first
+        .name
+        .split_once("__")
+        .map_or(first.name.as_str(), |(_, intent)| intent);
+    let action = match intent_name {
         "HassTurnOn" | "hass_turn_on" | "turn_on" => format!("turn on {target}"),
         "HassTurnOff" | "hass_turn_off" | "turn_off" => format!("turn off {target}"),
         "HassLightSet" | "hass_light_set" | "set_lights" => format!("adjust {target}"),
