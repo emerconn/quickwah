@@ -523,13 +523,30 @@ pub struct HadaMlpWeights {
     pub d3: Vec<f32>,
     pub d4: Vec<f32>,
     pub w1a: Vec<f32>,
+    pub w1a_t: Vec<f32>,
     pub w1b: Vec<f32>,
     pub w2a: Vec<f32>,
+    pub w2a_t: Vec<f32>,
     pub w2b: Vec<f32>,
     pub w3a: Vec<f32>,
+    pub w3a_t: Vec<f32>,
     pub w3b: Vec<f32>,
     pub cond_v: Vec<f32>,
     pub cond_u: Vec<f32>,
+}
+
+/// Transposes a row-major `n × n` matrix (`out[k * n + i] = src[i * n + k]`).
+#[must_use]
+pub(crate) fn transpose_square(src: &[f32], n: usize) -> Vec<f32> {
+    assert_eq!(src.len(), n * n);
+    let mut out = vec![0.0f32; n * n];
+    for i in 0..n {
+        let row = &src[i * n..(i + 1) * n];
+        for (k, &v) in row.iter().enumerate() {
+            out[k * n + i] = v;
+        }
+    }
+    out
 }
 
 /// Multi-lane residual (`mHC`) weights for an 8-layer stack (4 lanes).
@@ -1550,18 +1567,30 @@ impl<'a> TensorLoader<'a> {
                 )));
             }
         };
+        let w1a = self.load_fp16(base + 5, fa * fa)?;
+        let w1a_t = transpose_square(&w1a, fa);
+        let w1b = self.load_fp16(base + 6, fb * fb)?;
+        let w2a = self.load_fp16(base + 7, fa * fa)?;
+        let w2a_t = transpose_square(&w2a, fa);
+        let w2b = self.load_fp16(base + 8, fb * fb)?;
+        let w3a = self.load_fp16(base + 9, fa * fa)?;
+        let w3a_t = transpose_square(&w3a, fa);
+        let w3b = self.load_fp16(base + 10, fb * fb)?;
         Ok(HadaMlpWeights {
             d1: self.load_fp16(base, hada_n)?,
             d2: self.load_fp16(base + 1, hada_n)?,
             b2: self.load_fp16(base + 2, hada_n)?,
             d3: self.load_fp16(base + 3, hada_n)?,
             d4: self.load_fp16(base + 4, hada_n)?,
-            w1a: self.load_fp16(base + 5, fa * fa)?,
-            w1b: self.load_fp16(base + 6, fb * fb)?,
-            w2a: self.load_fp16(base + 7, fa * fa)?,
-            w2b: self.load_fp16(base + 8, fb * fb)?,
-            w3a: self.load_fp16(base + 9, fa * fa)?,
-            w3b: self.load_fp16(base + 10, fb * fb)?,
+            w1a,
+            w1a_t,
+            w1b,
+            w2a,
+            w2a_t,
+            w2b,
+            w3a,
+            w3a_t,
+            w3b,
             cond_v: self.load_fp16(base + 11, d_model * 8)?,
             cond_u: self.load_fp16(base + 12, 8 * hada_n)?,
         })

@@ -2808,7 +2808,7 @@ pub fn conv1d_causal_taps(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
-mod simd_x86 {
+pub(crate) mod simd_x86 {
     use std::arch::x86_64::{
         __m128, __m128d, __m128i, __m256, __m256i, _CMP_LT_OQ, _MM_FROUND_NO_EXC,
         _MM_FROUND_TO_NEAREST_INT, _mm_abs_epi8, _mm_add_epi32, _mm_add_pd, _mm_add_ps, _mm_add_sd,
@@ -6755,7 +6755,7 @@ mod simd_x86 {
     /// 8-wide Cephes/Estrin polynomial `exp(x)` on AVX2+FMA (1-2 ULP accuracy).
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn exp_ps_avx2_fma(x: __m256) -> __m256 {
+    pub(crate) unsafe fn exp_ps_avx2_fma(x: __m256) -> __m256 {
         let xc = _mm256_min_ps(
             _mm256_max_ps(x, _mm256_set1_ps(EXP_LO)),
             _mm256_set1_ps(EXP_HI),
@@ -6786,7 +6786,7 @@ mod simd_x86 {
     /// 4-wide Cephes/Estrin polynomial `exp(x)` on SSE4.1 (1-2 ULP accuracy).
     #[inline]
     #[target_feature(enable = "sse4.1")]
-    unsafe fn exp_ps_sse41(x: __m128) -> __m128 {
+    pub(crate) unsafe fn exp_ps_sse41(x: __m128) -> __m128 {
         let xc = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(EXP_LO)), _mm_set1_ps(EXP_HI));
         let k = _mm_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm_mul_ps(
             xc,
@@ -7996,7 +7996,7 @@ mod simd_x86 {
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
-mod simd_aarch64 {
+pub(crate) mod simd_aarch64 {
     use std::arch::aarch64::{
         float32x4_t, float64x2_t, int8x16_t, int32x4_t, uint8x16_t, vabsq_f32, vadd_f32, vaddq_f32,
         vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vaddvq_s32, vandq_u8, vandq_u32, vcltzq_f32,
@@ -10437,7 +10437,7 @@ mod simd_aarch64 {
     /// 4-wide Cephes/Estrin polynomial `exp(x)` on ARM64 NEON (1-2 ULP accuracy).
     #[inline]
     #[target_feature(enable = "neon")]
-    unsafe fn exp_f32_neon(x: float32x4_t) -> float32x4_t {
+    pub(crate) unsafe fn exp_f32_neon(x: float32x4_t) -> float32x4_t {
         let xc = vminq_f32(vmaxq_f32(x, vdupq_n_f32(EXP_LO)), vdupq_n_f32(EXP_HI));
         let k = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(EXP_LOG2E)));
         let r = vfmaq_f32(xc, k, vdupq_n_f32(-EXP_LN2_HI));
