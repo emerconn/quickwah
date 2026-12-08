@@ -31,7 +31,7 @@ pub const DEFAULT_CONFIRM_THRESHOLD: f32 = 0.10;
 pub const DEFAULT_PREFIX_CACHE_CAPACITY: usize = 4;
 
 /// Default maximum generated tokens per assistant turn.
-pub const DEFAULT_MAX_NEW_TOKENS: usize = 256;
+pub const DEFAULT_MAX_NEW_TOKENS: usize = 384;
 
 /// Confidence thresholds governing act / confirm / refuse gating (`docs/NEEDLE_SPEC.md` §5.1).
 #[derive(Debug, Clone, Copy, PartialEq)]
