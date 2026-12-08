@@ -103,6 +103,16 @@ pub struct LayerKvCache {
     pub(crate) raw_v: Vec<f32>,
 }
 
+#[inline]
+fn copy_vec_reuse<T: Copy>(dst: &mut Vec<T>, src: &[T]) {
+    if dst.len() == src.len() {
+        dst.copy_from_slice(src);
+    } else {
+        dst.clear();
+        dst.extend_from_slice(src);
+    }
+}
+
 impl LayerKvCache {
     fn new(
         is_global: bool,
@@ -266,14 +276,10 @@ impl LayerKvCache {
             return;
         }
         self.allocated = src.allocated;
-        self.k_q.clear();
-        self.k_q.extend_from_slice(&src.k_q);
-        self.k_scales.clear();
-        self.k_scales.extend_from_slice(&src.k_scales);
-        self.v_q.clear();
-        self.v_q.extend_from_slice(&src.v_q);
-        self.v_scales.clear();
-        self.v_scales.extend_from_slice(&src.v_scales);
+        copy_vec_reuse(&mut self.k_q, &src.k_q);
+        copy_vec_reuse(&mut self.k_scales, &src.k_scales);
+        copy_vec_reuse(&mut self.v_q, &src.v_q);
+        copy_vec_reuse(&mut self.v_scales, &src.v_scales);
         self.raw_q.copy_from_slice(&src.raw_q);
         self.raw_k.copy_from_slice(&src.raw_k);
         self.raw_v.copy_from_slice(&src.raw_v);
@@ -418,8 +424,7 @@ impl KvCache {
             return;
         }
         self.seq_len = src.seq_len;
-        self.tokens.clear();
-        self.tokens.extend_from_slice(&src.tokens);
+        copy_vec_reuse(&mut self.tokens, &src.tokens);
         for (dst_layer, src_layer) in self.layers.iter_mut().zip(src.layers.iter()) {
             dst_layer.copy_from(src_layer);
         }

@@ -2288,7 +2288,7 @@ pub fn generate_constrained_with_probe(
                         think_count: &mut usize,
                         closed_think_now: &mut bool| {
         *closed_think_now = false;
-        if tok == THINK_OPEN_ID {
+        if tok == THINK_OPEN_ID && !*in_think_now {
             *in_think_now = true;
             *think_count = 0;
         } else if tok == THINK_CLOSE_ID {

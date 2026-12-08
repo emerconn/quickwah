@@ -49,12 +49,37 @@ impl PrefixKvCache {
         max_seq_len: usize,
         ws: &mut DecoderWorkspace,
     ) -> Result<Self> {
+        Self::build_with_probe(model, prefix_tokens, depth, max_seq_len, true, ws)
+    }
+
+    /// Prefills `prefix_tokens` at ladder `depth` into a reusable snapshot supporting total
+    /// sequences up to `max_seq_len` tokens (clamped to `model.header().max_seq_len`),
+    /// optionally skipping [`ProbeAccumulator`] creation and accumulation when `with_probe` is
+    /// `false`.
+    ///
+    /// # Errors
+    /// Returns [`NeedleError::EmptyPrompt`] if `prefix_tokens` is empty,
+    /// [`NeedleError::InvalidDepth`] if `depth` is outside `2..=num_layers`,
+    /// [`NeedleError::InvalidTokenId`] if any token ID is out of vocabulary range, or
+    /// [`NeedleError::ContextLengthExceeded`] if `prefix_tokens.len() > max_seq_len`.
+    pub fn build_with_probe(
+        model: &NeedleModel,
+        prefix_tokens: &[u32],
+        depth: usize,
+        max_seq_len: usize,
+        with_probe: bool,
+        ws: &mut DecoderWorkspace,
+    ) -> Result<Self> {
         if prefix_tokens.is_empty() {
             return Err(NeedleError::EmptyPrompt);
         }
         let active_layers = model.active_layers(depth)?;
         let mut cache = model.new_kv_cache_with_max_seq(max_seq_len);
-        let mut probe_acc = ProbeAccumulator::new(model, depth)?;
+        let mut probe_acc = if with_probe {
+            ProbeAccumulator::new(model, depth)?
+        } else {
+            None
+        };
         prefill_inner_with_probe(
             model,
             &active_layers,
@@ -118,10 +143,28 @@ impl PrefixKvCache {
                 .map_or(0, ProbeAccumulator::memory_bytes)
     }
 
-    /// Clones the cached [`ProbeAccumulator`] snapshot, if probe heads are present in the model.
+    /// Returns `true` if this prefix snapshot contains a populated [`ProbeAccumulator`].
+    #[inline]
+    #[must_use]
+    pub const fn has_probe(&self) -> bool {
+        self.probe_acc.is_some()
+    }
+
+    /// Clones the cached [`ProbeAccumulator`] snapshot, if probe heads are present in the model
+    /// and probe accumulation was enabled when building this prefix.
     #[must_use]
     pub fn clone_probe_accumulator(&self) -> Option<ProbeAccumulator> {
         self.probe_acc.clone()
+    }
+
+    /// Restores the cached [`ProbeAccumulator`] snapshot into `dst`, reusing existing heap
+    /// allocations when shapes match. Sets `*dst = None` if this prefix has no probe snapshot.
+    pub fn restore_probe_into(&self, dst: &mut Option<ProbeAccumulator>) {
+        match (&self.probe_acc, dst.as_mut()) {
+            (Some(src), Some(existing)) => existing.copy_from(src),
+            (Some(src), None) => *dst = Some(src.clone()),
+            (None, _) => *dst = None,
+        }
     }
 
     /// Clones the cached prefix state into a fresh [`KvCache`] ready to resume at [`Self::prefix_len`].

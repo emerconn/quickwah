@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use crate::kv_cache::{KvCache, axpy_f32_i8, dot_f32_i8};
 use crate::model::{MAX_LAYERS, NeedleModel};
 use crate::probe::ProbeAccumulator;
-use crate::tokenizer::{STOP_TOKEN_IDS, THINK_OPEN_ID};
+use crate::tokenizer::{STOP_TOKEN_IDS, THINK_CLOSE_ID, THINK_OPEN_ID};
 use crate::{NeedleError, Result};
 
 /// Maximum tokens processed per prefill chunk, keeping [`PrefillScratch`] bounded to ~12 MiB
@@ -1115,6 +1115,19 @@ pub fn generate_greedy(
     }
 
     let mut generated = Vec::with_capacity(opts.max_new_tokens.min(256));
+    let mut in_think = false;
+    let mut think_tokens = 0usize;
+
+    let update_think = |tok: u32, in_think_now: &mut bool, think_count: &mut usize| {
+        if tok == THINK_OPEN_ID && !*in_think_now {
+            *in_think_now = true;
+            *think_count = 0;
+        } else if tok == THINK_CLOSE_ID {
+            *in_think_now = false;
+        } else if *in_think_now {
+            *think_count += 1;
+        }
+    };
 
     let mut next_token = if let Some(first) = opts.forced_first_token {
         prefill_inner(model, &active_layers, cache, prompt_tokens, false, ws)?;
@@ -1125,15 +1138,21 @@ pub fn generate_greedy(
             });
         }
         generated.push(first);
+        update_think(first, &mut in_think, &mut think_tokens);
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: None,
             });
         }
-        let logits = decode_step(model, &active_layers, cache, first, true, ws)?
-            .ok_or(NeedleError::EmptyPrompt)?;
-        argmax(logits)
+        if in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap) {
+            decode_step(model, &active_layers, cache, first, false, ws)?;
+            THINK_CLOSE_ID
+        } else {
+            let logits = decode_step(model, &active_layers, cache, first, true, ws)?
+                .ok_or(NeedleError::EmptyPrompt)?;
+            argmax(logits)
+        }
     } else {
         let logits = prefill(model, &active_layers, cache, prompt_tokens, ws)?;
         argmax(logits)
@@ -1147,15 +1166,21 @@ pub fn generate_greedy(
             });
         }
         generated.push(next_token);
+        update_think(next_token, &mut in_think, &mut think_tokens);
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: None,
             });
         }
-        let logits = decode_step(model, &active_layers, cache, next_token, true, ws)?
-            .ok_or(NeedleError::EmptyPrompt)?;
-        next_token = argmax(logits);
+        if in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap) {
+            decode_step(model, &active_layers, cache, next_token, false, ws)?;
+            next_token = THINK_CLOSE_ID;
+        } else {
+            let logits = decode_step(model, &active_layers, cache, next_token, true, ws)?
+                .ok_or(NeedleError::EmptyPrompt)?;
+            next_token = argmax(logits);
+        }
     }
 }
 

@@ -337,12 +337,41 @@ impl ProbeAccumulator {
             + self.weighted_sums.capacity() * size_of::<f32>()
     }
 
-    /// Finalizes the accumulated online-softmax statistics into [`ProbeOutput`]
-    /// (`pooled`, L2-normalized `embedding`, and optional `confidence_head` score).
-    ///
-    /// # Errors
-    /// Returns [`NeedleError::InvalidModelFormat`] if `model` lacks a usable probe head.
-    pub fn finalize(&self, model: &NeedleModel) -> Result<ProbeOutput> {
+    /// Overwrites `self` with a snapshot from `src`, reusing existing heap allocations when
+    /// shapes match.
+    pub fn copy_from(&mut self, src: &Self) {
+        if self.num_rows != src.num_rows
+            || self.num_probes != src.num_probes
+            || self.num_queries != src.num_queries
+            || self.d_model != src.d_model
+            || self.max_scores.len() != src.max_scores.len()
+            || self.denoms.len() != src.denoms.len()
+            || self.weighted_sums.len() != src.weighted_sums.len()
+            || self.row_to_slot.len() != src.row_to_slot.len()
+            || self.active_row_indices.len() != src.active_row_indices.len()
+        {
+            *self = src.clone();
+            return;
+        }
+        self.inv_sqrt_d = src.inv_sqrt_d;
+        self.has_confidence = src.has_confidence;
+        self.row_to_slot.copy_from_slice(&src.row_to_slot);
+        self.active_row_indices
+            .copy_from_slice(&src.active_row_indices);
+        if !Arc::ptr_eq(&self.probe_vecs, &src.probe_vecs) {
+            self.probe_vecs = Arc::clone(&src.probe_vecs);
+        }
+        self.max_scores.copy_from_slice(&src.max_scores);
+        self.denoms.copy_from_slice(&src.denoms);
+        self.weighted_sums.copy_from_slice(&src.weighted_sums);
+    }
+
+    /// Evaluates the cross-layer query attention pooling step from accumulated statistics,
+    /// returning `(pooled, pool_head)`.
+    fn finalize_pooled<'m>(
+        &self,
+        model: &'m NeedleModel,
+    ) -> Result<(Vec<f32>, &'m ProbeHeadWeights)> {
         let heads = model.probe_heads().ok_or_else(|| {
             NeedleError::InvalidModelFormat(
                 "model archive does not contain probe heads (heads.manifest)".into(),
@@ -369,20 +398,7 @@ impl ProbeAccumulator {
 
         let has_any_token = self.denoms.iter().any(|&d| d > 0.0);
         if !has_any_token || self.active_row_indices.is_empty() {
-            let pooled = vec![0.0f32; out_dim];
-            let embedding = l2_normalize(&pooled);
-            let (confidence_logit, confidence) = if self.has_confidence {
-                let (logit, conf) = confidence_score(mmap, pool_head, &pooled);
-                (Some(logit), Some(conf))
-            } else {
-                (None, None)
-            };
-            return Ok(ProbeOutput {
-                pooled,
-                embedding,
-                confidence_logit,
-                confidence,
-            });
+            return Ok((vec![0.0f32; out_dim], pool_head));
         }
 
         let mut r_all = vec![0.0f32; total_probes * d_model];
@@ -442,9 +458,19 @@ impl ProbeAccumulator {
             }
         }
 
+        Ok((pooled, pool_head))
+    }
+
+    /// Finalizes the accumulated online-softmax statistics into [`ProbeOutput`]
+    /// (`pooled`, L2-normalized `embedding`, and optional `confidence_head` score).
+    ///
+    /// # Errors
+    /// Returns [`NeedleError::InvalidModelFormat`] if `model` lacks a usable probe head.
+    pub fn finalize(&self, model: &NeedleModel) -> Result<ProbeOutput> {
+        let (pooled, pool_head) = self.finalize_pooled(model)?;
         let embedding = l2_normalize(&pooled);
         let (confidence_logit, confidence) = if self.has_confidence {
-            let (logit, conf) = confidence_score(mmap, pool_head, &pooled);
+            let (logit, conf) = confidence_score(model.raw_bytes(), pool_head, &pooled);
             (Some(logit), Some(conf))
         } else {
             (None, None)
@@ -457,23 +483,40 @@ impl ProbeAccumulator {
             confidence,
         })
     }
+
+    /// Finalizes only the scalar `confidence_head` (`code = 2`) sigmoid score in `[0, 1]`,
+    /// skipping L2-normalized embedding allocation and computation.
+    ///
+    /// Returns `Ok(None)` when this accumulator was initialized without a `confidence_head`.
+    ///
+    /// # Errors
+    /// Returns [`NeedleError::InvalidModelFormat`] if `model` lacks the expected probe head.
+    pub fn finalize_confidence(&self, model: &NeedleModel) -> Result<Option<f32>> {
+        if !self.has_confidence {
+            return Ok(None);
+        }
+        let (pooled, pool_head) = self.finalize_pooled(model)?;
+        let (_, conf) = confidence_score(model.raw_bytes(), pool_head, &pooled);
+        Ok(Some(conf))
+    }
+
+    /// Finalizes only the L2-normalized `cactus_embed` vector (`[Q * D]`), skipping
+    /// `confidence_head` projection.
+    ///
+    /// # Errors
+    /// Returns [`NeedleError::InvalidModelFormat`] if `model` lacks a usable probe head.
+    pub fn finalize_embedding(&self, model: &NeedleModel) -> Result<Vec<f32>> {
+        let (pooled, _) = self.finalize_pooled(model)?;
+        Ok(l2_normalize(&pooled))
+    }
 }
 
-/// Runs a forward pass over `tokens` at ladder `depth`, streaming residual cells into a
-/// constant-memory [`ProbeAccumulator`] and evaluating `probe_pool`, `cactus_embed`
-/// (L2-normalized 3,072-float embedding), and `confidence_head` (when present in the archive).
-///
-/// Skips the `lm_head` vocabulary projection (`[8192, 768]`) for speed.
-///
-/// # Errors
-/// Returns an error if `tokens` is empty, `depth` is invalid, any token ID is out of range,
-/// `tokens.len() > max_seq_len`, or the archive contains no usable probe head.
-pub fn forward_with_probe(
+fn accumulate_probe(
     model: &NeedleModel,
     tokens: &[u32],
     depth: usize,
     ws: &mut DecoderWorkspace,
-) -> Result<ProbeOutput> {
+) -> Result<ProbeAccumulator> {
     if tokens.is_empty() {
         return Err(NeedleError::EmptyPrompt);
     }
@@ -495,6 +538,25 @@ pub fn forward_with_probe(
         ws,
     )?;
 
+    Ok(acc)
+}
+
+/// Runs a forward pass over `tokens` at ladder `depth`, streaming residual cells into a
+/// constant-memory [`ProbeAccumulator`] and evaluating `probe_pool`, `cactus_embed`
+/// (L2-normalized 3,072-float embedding), and `confidence_head` (when present in the archive).
+///
+/// Skips the `lm_head` vocabulary projection (`[8192, 768]`) for speed.
+///
+/// # Errors
+/// Returns an error if `tokens` is empty, `depth` is invalid, any token ID is out of range,
+/// `tokens.len() > max_seq_len`, or the archive contains no usable probe head.
+pub fn forward_with_probe(
+    model: &NeedleModel,
+    tokens: &[u32],
+    depth: usize,
+    ws: &mut DecoderWorkspace,
+) -> Result<ProbeOutput> {
+    let acc = accumulate_probe(model, tokens, depth, ws)?;
     acc.finalize(model)
 }
 
@@ -508,7 +570,8 @@ pub fn cactus_embed(
     depth: usize,
     ws: &mut DecoderWorkspace,
 ) -> Result<Vec<f32>> {
-    forward_with_probe(model, tokens, depth, ws).map(|out| out.embedding)
+    let acc = accumulate_probe(model, tokens, depth, ws)?;
+    acc.finalize_embedding(model)
 }
 
 /// Computes the scalar `confidence_head` (`code = 2`) sigmoid score in `[0, 1]` for `tokens`
@@ -522,8 +585,8 @@ pub fn score_confidence(
     depth: usize,
     ws: &mut DecoderWorkspace,
 ) -> Result<f32> {
-    let out = forward_with_probe(model, tokens, depth, ws)?;
-    out.confidence.ok_or_else(|| {
+    let acc = accumulate_probe(model, tokens, depth, ws)?;
+    acc.finalize_confidence(model)?.ok_or_else(|| {
         NeedleError::InvalidModelFormat(
             "model archive does not contain confidence_head (code = 2)".into(),
         )
