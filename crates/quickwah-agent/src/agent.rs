@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use ha_client::HaRegistry;
@@ -18,7 +19,7 @@ use ha_client::HaRegistry;
 use needle_engine::prompt::format_tool_result_turn_raw;
 use needle_engine::{format_first_user_turn, format_prefix, normalize_openai_tools};
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::AgentError;
 use crate::backend::{AgentBackend, InferenceRequest, PrefixKey};
@@ -143,9 +144,10 @@ impl ConversationAgent {
     ) -> Result<ChatCompletionResponse, AgentError> {
         match resolve_tool_followup(executed) {
             FollowupResolution::FastConfirmation(reply) => {
-                debug!(
+                info!(
                     tool_count = executed.len(),
-                    "returning fast templated action confirmation (skipped second model pass)"
+                    kind = "fast_confirmation",
+                    "completed agent tool follow-up"
                 );
                 Ok(ChatCompletionResponse::text_reply(
                     completion_id,
@@ -155,9 +157,10 @@ impl ConversationAgent {
                 ))
             }
             FollowupResolution::NaturalQueryReply(reply) => {
-                debug!(
+                info!(
                     tool_count = executed.len(),
-                    "returning formatted natural query reply"
+                    kind = "natural_query_reply",
+                    "completed agent tool follow-up"
                 );
                 Ok(ChatCompletionResponse::text_reply(
                     completion_id,
@@ -180,19 +183,30 @@ impl ConversationAgent {
         completion_id: String,
         model_name: String,
     ) -> Result<ChatCompletionResponse, AgentError> {
-        // 3. Extract static system prompt and latest user utterance.
-        // Keep `system` static in `PrefixKey` so per-utterance `<context>` never busts the
-        // prefix KV cache; inject shortlisted entities into `turn_suffix` only when the
-        // incoming system prompt doesn't already carry Home Assistant's entity catalog.
+        let turn_start = Instant::now();
+
+        // 3. Extract and normalize the static system prompt and latest user utterance.
+        // Move dynamic HA clock lines out of `system` into `turn_suffix` so they never bust
+        // `PrefixKey`, and replace HA's giant static/live entity dump with compact shortlisted
+        // `<context>` whenever we have a live HA entity catalog.
         let utterance = extract_latest_user_utterance(&req.messages).ok_or_else(|| {
             AgentError::InvalidRequest("no user message found in messages".to_owned())
         })?;
-        let system = extract_system_prompt(&req.messages);
         let live_entities = self
             .ha_registry
             .as_ref()
             .map(|reg| EntitySummary::from_ha_registry(&reg.load()));
         let active_entities = live_entities.as_deref().unwrap_or(&self.entities);
+        let raw_system = extract_system_prompt(&req.messages);
+        let normalized_system = raw_system
+            .as_deref()
+            .map(|s| normalize_system_prompt(s, !active_entities.is_empty()));
+        let system = normalized_system
+            .as_ref()
+            .and_then(|ns| ns.static_system.clone());
+        let dynamic_context = normalized_system
+            .as_ref()
+            .and_then(|ns| ns.dynamic_context.as_deref());
         let entity_context = if system.as_deref().is_some_and(system_has_entity_context) {
             None
         } else {
@@ -200,18 +214,27 @@ impl ConversationAgent {
         };
 
         // 4. Shortlist tools when count exceeds cap (<= 20–24) using lexical + optional probe embeddings.
+        let shortlist_start = Instant::now();
         let shortlisted_tools = self.shortlist_request_tools(raw_tools, &utterance)?;
+        let shortlist_elapsed = shortlist_start.elapsed();
 
         // 5. Normalize OpenAI tools: unwrap `function`, `snake_case` + alias table, strip `triggers`/untrained keys.
         let normalized = normalize_openai_tools(&shortlisted_tools)?;
+        let tools_used = normalized.tools.len();
 
         // 6. Format static prefix (`<s>...<tools>[...]</tools>`) and compute deterministic PrefixKey.
         let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
-        let turn_suffix = match entity_context {
-            Some(ctx) => format!("\n{ctx}{}", format_first_user_turn(&utterance)),
-            None => format_first_user_turn(&utterance),
-        };
+        let mut turn_suffix = String::new();
+        if let Some(dyn_ctx) = dynamic_context {
+            turn_suffix.push('\n');
+            turn_suffix.push_str(dyn_ctx);
+        }
+        if let Some(ctx) = entity_context {
+            turn_suffix.push('\n');
+            turn_suffix.push_str(&ctx);
+        }
+        turn_suffix.push_str(&format_first_user_turn(&utterance));
 
         let max_new_tokens = req
             .requested_max_tokens()
@@ -229,15 +252,25 @@ impl ConversationAgent {
             use_grammar: self.config.use_grammar,
         };
 
+        let infer_start = Instant::now();
         let result = self.backend.infer(&infer_req)?;
+        let infer_elapsed = infer_start.elapsed();
         let usage = Usage::new(result.prompt_tokens, result.completion_tokens);
 
-        debug!(
+        info!(
+            prompt_tokens = result.prompt_tokens,
+            completion_tokens = result.completion_tokens,
             prefix_cache_hit = result.prefix_cache_hit,
+            tools_in = raw_tools.len(),
+            tools_used,
+            depth = self.config.depth,
             confidence = ?result.confidence,
             tool_calls = result.parsed.tool_calls.len(),
             is_refusal = result.parsed.is_refusal(),
-            "needle inference completed"
+            shortlist_ms = format_args!("{:.1}", shortlist_elapsed.as_secs_f64() * 1000.0),
+            infer_ms = format_args!("{:.1}", infer_elapsed.as_secs_f64() * 1000.0),
+            elapsed_ms = format_args!("{:.1}", turn_start.elapsed().as_secs_f64() * 1000.0),
+            "completed agent tool-calling turn"
         );
 
         // 7. Handle explicit refusal `<tool_call>[]</tool_call>` or plain text reply.
@@ -356,7 +389,22 @@ impl ConversationAgent {
         completion_id: String,
         model_name: String,
     ) -> Result<ChatCompletionResponse, AgentError> {
-        let system = extract_system_prompt(&req.messages);
+        let turn_start = Instant::now();
+        let live_entities = self
+            .ha_registry
+            .as_ref()
+            .map(|reg| EntitySummary::from_ha_registry(&reg.load()));
+        let active_entities = live_entities.as_deref().unwrap_or(&self.entities);
+        let raw_system = extract_system_prompt(&req.messages);
+        let normalized_system = raw_system
+            .as_deref()
+            .map(|s| normalize_system_prompt(s, !active_entities.is_empty()));
+        let system = normalized_system
+            .as_ref()
+            .and_then(|ns| ns.static_system.clone());
+        let dynamic_context = normalized_system
+            .as_ref()
+            .and_then(|ns| ns.dynamic_context.as_deref());
         let raw_tools = req.tools.as_deref().unwrap_or(&[]);
         let utterance = extract_latest_user_utterance(&req.messages);
         let active_tools = if let Some(ref utt) = utterance {
@@ -369,6 +417,10 @@ impl ConversationAgent {
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
 
         let mut turn_suffix = String::new();
+        if let Some(dyn_ctx) = dynamic_context {
+            turn_suffix.push('\n');
+            turn_suffix.push_str(dyn_ctx);
+        }
         if let Some(ref utt) = utterance {
             turn_suffix.push_str(&format_first_user_turn(utt));
         }
@@ -392,6 +444,16 @@ impl ConversationAgent {
 
         let result = self.backend.infer(&infer_req)?;
         let usage = Usage::new(result.prompt_tokens, result.completion_tokens);
+
+        info!(
+            prompt_tokens = result.prompt_tokens,
+            completion_tokens = result.completion_tokens,
+            prefix_cache_hit = result.prefix_cache_hit,
+            tool_count = executed.len(),
+            depth = self.config.depth,
+            elapsed_ms = format_args!("{:.1}", turn_start.elapsed().as_secs_f64() * 1000.0),
+            "completed agent tool follow-up model pass"
+        );
         let reply = result
             .parsed
             .text
@@ -453,6 +515,106 @@ fn extract_system_prompt(messages: &[ChatMessage]) -> Option<String> {
     } else {
         Some(parts.join("\n"))
     }
+}
+
+/// Result of splitting a raw system prompt into a cacheable static prefix and
+/// per-turn dynamic lines (such as Home Assistant's live clock).
+struct NormalizedSystemPrompt {
+    static_system: Option<String>,
+    dynamic_context: Option<String>,
+}
+
+/// Normalizes a system prompt so dynamic Home Assistant fields do not bust `PrefixKey`:
+///
+/// - Lines starting with `Current time is `, `The current time is `, `Today's date is `,
+///   or `Current date is ` (case-insensitive) are moved into `dynamic_context` (placed in
+///   `turn_suffix` instead of the cached prefix).
+/// - When `strip_entity_catalog` is `true` (a live HA entity registry is available),
+///   Home Assistant's full `Static Context:`, `Live Context:`, and `Available Devices:`
+///   catalog blocks are stripped so `quickwah-agent` can inject its own compact
+///   shortlisted `<context>` in `turn_suffix`.
+fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedSystemPrompt {
+    let mut static_lines: Vec<&str> = Vec::new();
+    let mut dynamic_lines: Vec<&str> = Vec::new();
+    let mut skipping_catalog = false;
+    let mut in_code_fence = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+
+        if skipping_catalog {
+            if trimmed.starts_with("```") {
+                in_code_fence = !in_code_fence;
+                continue;
+            }
+            if in_code_fence || is_catalog_continuation_line(line, trimmed) {
+                continue;
+            }
+            if is_entity_catalog_header(trimmed) {
+                continue;
+            }
+            skipping_catalog = false;
+        }
+
+        if is_dynamic_clock_line(trimmed) {
+            dynamic_lines.push(trimmed);
+            continue;
+        }
+
+        if strip_entity_catalog && is_entity_catalog_header(trimmed) {
+            skipping_catalog = true;
+            in_code_fence = false;
+            continue;
+        }
+
+        static_lines.push(line);
+    }
+
+    let static_joined = static_lines.join("\n");
+    let static_trimmed = static_joined.trim();
+    let static_system = if static_trimmed.is_empty() {
+        None
+    } else {
+        Some(static_trimmed.to_owned())
+    };
+
+    let dynamic_context = if dynamic_lines.is_empty() {
+        None
+    } else {
+        Some(dynamic_lines.join("\n"))
+    };
+
+    NormalizedSystemPrompt {
+        static_system,
+        dynamic_context,
+    }
+}
+
+fn is_dynamic_clock_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("current time is ")
+        || lower.starts_with("the current time is ")
+        || lower.starts_with("today's date is ")
+        || lower.starts_with("current date is ")
+}
+
+fn is_entity_catalog_header(trimmed: &str) -> bool {
+    trimmed.starts_with("Static Context:")
+        || trimmed.starts_with("Live Context:")
+        || trimmed.starts_with("Available Devices:")
+}
+
+fn is_catalog_continuation_line(raw_line: &str, trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || raw_line.starts_with(' ')
+        || raw_line.starts_with('\t')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("names:")
+        || trimmed.starts_with("domain:")
+        || trimmed.starts_with("areas:")
+        || trimmed.starts_with("state:")
+        || trimmed.starts_with("description:")
+        || trimmed.starts_with("aliases:")
 }
 
 /// Returns `true` if the incoming system prompt already carries Home Assistant's static/live
@@ -561,4 +723,66 @@ fn extract_trailing_tool_results(messages: &[ChatMessage]) -> Option<Vec<Execute
         });
     }
     Some(executed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_HA_SYSTEM: &str = "\
+You are a voice assistant for Home Assistant.
+Answer in plain text. Keep it simple and to the point.
+Current time is 17:13:20. Today's date is 2026-12-07.
+Static Context: An overview of the areas and the devices in this smart home:
+- names: Kitchen Light
+  domain: light
+  areas: Kitchen
+- names: Living Room Vacuum
+  domain: vacuum
+  areas: Living Room";
+
+    #[test]
+    fn normalize_system_strips_ha_clock_and_catalog_when_live_entities_present() {
+        let out = normalize_system_prompt(SAMPLE_HA_SYSTEM, true);
+        let static_sys = out.static_system.expect("static system should remain");
+        assert!(static_sys.contains("You are a voice assistant for Home Assistant."));
+        assert!(!static_sys.contains("Current time is"));
+        assert!(!static_sys.contains("Static Context:"));
+        assert!(!static_sys.contains("Kitchen Light"));
+        assert_eq!(
+            out.dynamic_context.as_deref(),
+            Some("Current time is 17:13:20. Today's date is 2026-12-07.")
+        );
+    }
+
+    #[test]
+    fn normalize_system_preserves_catalog_when_no_live_entities() {
+        let out = normalize_system_prompt(SAMPLE_HA_SYSTEM, false);
+        let static_sys = out.static_system.expect("static system should remain");
+        assert!(!static_sys.contains("Current time is"));
+        assert!(static_sys.contains("Static Context:"));
+        assert!(static_sys.contains("Kitchen Light"));
+        assert_eq!(
+            out.dynamic_context.as_deref(),
+            Some("Current time is 17:13:20. Today's date is 2026-12-07.")
+        );
+    }
+
+    #[test]
+    fn normalize_system_handles_fenced_available_devices_and_trailing_prose() {
+        let prompt = "\
+You are a voice assistant.
+Available Devices:
+```csv
+entity_id,name,state
+light.kitchen,Kitchen Light,off
+```
+Always answer concisely.";
+        let out = normalize_system_prompt(prompt, true);
+        let static_sys = out.static_system.expect("static system should remain");
+        assert!(static_sys.contains("You are a voice assistant."));
+        assert!(static_sys.contains("Always answer concisely."));
+        assert!(!static_sys.contains("Available Devices:"));
+        assert!(!static_sys.contains("light.kitchen"));
+    }
 }
