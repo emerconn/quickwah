@@ -36,7 +36,7 @@ const MAX_ACTIVE_BRANCHES: usize = 64;
 
 /// Maximum number of tool call objects permitted in a single `<tool_call>[...]` array.
 /// Prevents greedy decode repetition loops from emitting unbounded duplicate calls.
-const MAX_TOOL_CALLS_PER_TURN: u8 = 4;
+const MAX_TOOL_CALLS_PER_TURN: u8 = 2;
 
 /// Index into [`CompiledSchema::nodes`].
 type SchemaId = usize;

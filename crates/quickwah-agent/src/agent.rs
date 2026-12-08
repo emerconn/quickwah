@@ -307,9 +307,18 @@ impl ConversationAgent {
             ));
         }
 
-        // 8. Restore original Home Assistant tool & argument property names.
+        // 8. Restore original Home Assistant tool & argument property names, sanitize any
+        //    hallucinated `area`/`floor` values against the live HA registry, and deduplicate
+        //    redundant calls to the same `(tool, target)`.
         let mut restored_calls = result.parsed.tool_calls;
         normalized.aliases.restore_calls(&mut restored_calls);
+        if let Some(reg_swap) = &self.ha_registry {
+            let reg = reg_swap.load();
+            if !reg.entities.is_empty() || !reg.areas.is_empty() {
+                sanitize_calls_against_registry(&mut restored_calls, &reg);
+            }
+        }
+        dedupe_tool_calls(&mut restored_calls);
 
         // 9. Apply confidence_head sigmoid gating (act / confirm / refuse).
         match evaluate_confidence(result.confidence, self.config.confidence, &restored_calls) {
@@ -771,11 +780,6 @@ fn format_entity_context(
             out.push_str("; ");
         }
         out.push_str(&ent.name);
-        if !ent.domain.is_empty() {
-            out.push_str(" [");
-            out.push_str(&ent.domain);
-            out.push(']');
-        }
         if let Some(area) = &ent.area {
             out.push_str(" (");
             out.push_str(area);
@@ -784,6 +788,90 @@ fn format_entity_context(
     }
     out.push_str("</context>");
     Some(out)
+}
+
+/// Removes hallucinated `area`/`floor` arguments that do not exist in the synced Home Assistant
+/// registry so HA can match entities cleanly by `name` instead of failing with `MatchFailedError`.
+fn sanitize_calls_against_registry(calls: &mut [needle_engine::ToolCall], registry: &HaRegistry) {
+    let mut valid_areas: Vec<String> = Vec::new();
+    for area in &registry.areas {
+        valid_areas.push(area.name.to_ascii_lowercase());
+        valid_areas.push(area.area_id.to_ascii_lowercase());
+        for alias in &area.aliases {
+            valid_areas.push(alias.to_ascii_lowercase());
+        }
+    }
+    let mut valid_floors: Vec<String> = Vec::new();
+    for floor in &registry.floors {
+        valid_floors.push(floor.name.to_ascii_lowercase());
+        valid_floors.push(floor.floor_id.to_ascii_lowercase());
+        for alias in &floor.aliases {
+            valid_floors.push(alias.to_ascii_lowercase());
+        }
+    }
+
+    for call in calls {
+        let Some(map) = call.arguments.as_object_mut() else {
+            continue;
+        };
+
+        // Drop invalid or non-existent `floor` (e.g. when the HA instance defines 0 floors).
+        if let Some(floor_val) = map.get("floor").and_then(Value::as_str) {
+            let lower = floor_val.trim().to_ascii_lowercase();
+            if valid_floors.is_empty() || !valid_floors.iter().any(|f| f == &lower) {
+                map.remove("floor");
+            }
+        }
+
+        // Drop hallucinated `area`/`area_name` (promoting it to `name` if `name` is absent).
+        if !valid_areas.is_empty() {
+            for area_key in ["area", "area_name", "areaName"] {
+                let invalid_area = map
+                    .get(area_key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|val| {
+                        let lower = val.to_ascii_lowercase();
+                        !valid_areas.iter().any(|a| a == &lower)
+                    })
+                    .map(str::to_owned);
+                if let Some(bad_area) = invalid_area {
+                    map.remove(area_key);
+                    let missing_name = map
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    if missing_name && !bad_area.is_empty() {
+                        map.insert("name".to_owned(), Value::String(bad_area));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Deduplicates redundant calls to the same `(tool_name, target)` within a single turn,
+/// keeping the first emitted call.
+fn dedupe_tool_calls(calls: &mut Vec<needle_engine::ToolCall>) {
+    let mut seen: Vec<(String, String)> = Vec::with_capacity(calls.len());
+    calls.retain(|call| {
+        let target = call
+            .arguments
+            .get("name")
+            .or_else(|| call.arguments.get("area"))
+            .or_else(|| call.arguments.get("area_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let key = (call.name.to_ascii_lowercase(), target);
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
 }
 
 fn extract_latest_user_utterance(messages: &[ChatMessage]) -> Option<String> {
@@ -954,5 +1042,55 @@ Always answer concisely.";
         assert!(static_sys.contains("Always answer concisely."));
         assert!(!static_sys.contains("Available Devices:"));
         assert!(!static_sys.contains("light.kitchen"));
+    }
+
+    #[test]
+    fn sanitize_calls_drops_hallucinated_area_and_floor_and_dedupes() {
+        let registry = HaRegistry {
+            entities: Vec::new(),
+            areas: vec![ha_client::HaArea {
+                area_id: "living_room".to_owned(),
+                name: "Living Room".to_owned(),
+                floor_id: None,
+                aliases: Vec::new(),
+            }],
+            floors: Vec::new(),
+        };
+        let mut calls = vec![
+            needle_engine::ToolCall {
+                name: "climate__HassClimateSetTemperature".to_owned(),
+                arguments: serde_json::json!({
+                    "name": "Thermostat",
+                    "area": "thermostat",
+                    "floor": "main door",
+                    "temperature": 70
+                }),
+            },
+            needle_engine::ToolCall {
+                name: "climate__HassClimateSetTemperature".to_owned(),
+                arguments: serde_json::json!({
+                    "name": "thermostat",
+                    "area": "thermostat",
+                    "temperature": 20
+                }),
+            },
+            needle_engine::ToolCall {
+                name: "HassTurnOn".to_owned(),
+                arguments: serde_json::json!({
+                    "area": "Living Room"
+                }),
+            },
+        ];
+
+        sanitize_calls_against_registry(&mut calls, &registry);
+        dedupe_tool_calls(&mut calls);
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments["name"], "Thermostat");
+        assert_eq!(calls[0].arguments["temperature"], 70);
+        assert!(calls[0].arguments.get("area").is_none());
+        assert!(calls[0].arguments.get("floor").is_none());
+        // Valid area is preserved.
+        assert_eq!(calls[1].arguments["area"], "Living Room");
     }
 }
