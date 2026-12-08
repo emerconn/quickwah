@@ -92,6 +92,8 @@ fn agent_tool_calling_turn_logs_timings_at_info() {
 
     let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("completed agent tool-calling turn"));
+    assert!(logs.contains("utterance=turn my vacuum on"));
+    assert!(logs.contains("calls=[\"hass_turn_on\"]"));
     assert!(logs.contains("prefix_cache_hit=true"));
     assert!(logs.contains("prompt_tokens="));
     assert!(logs.contains("elapsed_ms="));

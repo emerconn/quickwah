@@ -1007,6 +1007,7 @@ impl ActiveStream {
                     info!(
                         language = ?lang,
                         chars = transcript.text.len(),
+                        text = %transcript.text,
                         "completed streaming transcription"
                     );
                     (transcript.text, lang)
@@ -1390,6 +1391,7 @@ async fn transcribe_utterance<T: Transcriber>(
             info!(
                 language = ?lang,
                 chars = transcript.text.len(),
+                text = %transcript.text,
                 "completed transcription"
             );
             Ok((transcript.text, lang))

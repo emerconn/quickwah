@@ -373,6 +373,7 @@ where
 
     let synth = Arc::clone(&state.synthesizer);
     let text_chars = text.chars().count();
+    let text_for_log = text.clone();
     let voice_for_task = resolved_voice.clone();
     let speed = state.speed;
     let started = Instant::now();
@@ -424,6 +425,7 @@ where
         peer = %peer,
         voice = %resolved_voice,
         chars = text_chars,
+        text = %text_for_log,
         samples = output.samples.len(),
         sample_rate = output.sample_rate,
         chunks = chunks_sent,
