@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
-use crate::registry::{HaEntity, HaRegistry};
+use crate::registry::{HaArea, HaEntity, HaEntitySummary, HaFloor, HaRegistry};
 
 /// Default maximum number of tools kept in an active prompt.
 pub const DEFAULT_MAX_TOOLS: usize = 20;
@@ -73,6 +73,73 @@ impl ShortlistConfig {
     #[must_use]
     pub fn effective_max_items(&self) -> usize {
         self.max_items.min(MAX_SHORTLIST_CAP)
+    }
+}
+
+/// A pre-normalized and pre-tokenized phrase for zero-allocation lexical scoring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrecomputedPhrase {
+    /// Normalized lowercase alphanumeric text separated by single spaces.
+    pub normalized: String,
+    /// Pre-split whitespace tokens of `normalized`.
+    pub tokens: Vec<String>,
+}
+
+impl PrecomputedPhrase {
+    /// Normalizes and tokenizes `raw` once.
+    #[must_use]
+    pub fn from_raw(raw: &str) -> Self {
+        let normalized = normalize_text(raw);
+        let tokens = tokenize(&normalized)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        Self { normalized, tokens }
+    }
+}
+
+/// Pre-normalized and pre-tokenized lexical lookup terms for a single entity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntityLexicalTerms {
+    /// Primary searchable phrase (entity names, domain, `entity_id`, aliases, area, floor).
+    pub primary: PrecomputedPhrase,
+    /// Individual non-empty alias phrases (entity names, aliases, area/floor names and aliases).
+    pub aliases: Vec<PrecomputedPhrase>,
+    /// Deduplicated union of all tokens across `primary` and `aliases`.
+    pub dedup_tokens: Vec<String>,
+}
+
+impl EntityLexicalTerms {
+    pub(crate) fn from_fields(primary_text: &str, raw_aliases: &[String]) -> Self {
+        let primary = PrecomputedPhrase::from_raw(primary_text);
+        let mut aliases = Vec::with_capacity(raw_aliases.len());
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut dedup_tokens: Vec<String> = Vec::new();
+
+        for tok in &primary.tokens {
+            if seen.insert(tok.clone()) {
+                dedup_tokens.push(tok.clone());
+            }
+        }
+
+        for raw_alias in raw_aliases {
+            let phrase = PrecomputedPhrase::from_raw(raw_alias);
+            if phrase.normalized.is_empty() {
+                continue;
+            }
+            for tok in &phrase.tokens {
+                if seen.insert(tok.clone()) {
+                    dedup_tokens.push(tok.clone());
+                }
+            }
+            aliases.push(phrase);
+        }
+
+        Self {
+            primary,
+            aliases,
+            dedup_tokens,
+        }
     }
 }
 
@@ -165,6 +232,9 @@ pub fn shortlist_tools<T>(
 /// combining lexical matching across entity names, aliases, domains, areas,
 /// and floors with optional cosine similarity over precomputed entity embeddings.
 ///
+/// Uses the registry's pre-tokenized [`EntityLexicalTerms`] cache to avoid
+/// per-entity string allocations on every turn.
+///
 /// Always returns at most `config.max_items.min(MAX_SHORTLIST_CAP)` entities.
 #[must_use]
 #[allow(clippy::implicit_hasher)]
@@ -175,6 +245,39 @@ pub fn shortlist_entities<'a>(
     entity_embeddings: Option<&HashMap<String, Vec<f32>>>,
     config: &ShortlistConfig,
 ) -> Vec<&'a HaEntity> {
+    shortlist_entity_indices(registry, query, query_embedding, entity_embeddings, config)
+        .into_iter()
+        .map(|idx| &registry.entities[idx])
+        .collect()
+}
+
+/// Shortlists precomputed [`HaEntitySummary`] entries from `registry` for `query`,
+/// using the registry's pre-tokenized lexical lookup terms and optional entity embeddings.
+///
+/// Always returns at most `config.max_items.min(MAX_SHORTLIST_CAP)` summaries.
+#[must_use]
+#[allow(clippy::implicit_hasher)]
+pub fn shortlist_entity_summaries<'a>(
+    registry: &'a HaRegistry,
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    entity_embeddings: Option<&HashMap<String, Vec<f32>>>,
+    config: &ShortlistConfig,
+) -> Vec<&'a HaEntitySummary> {
+    let summaries = registry.entity_summaries_slice();
+    shortlist_entity_indices(registry, query, query_embedding, entity_embeddings, config)
+        .into_iter()
+        .filter_map(|idx| summaries.get(idx))
+        .collect()
+}
+
+fn shortlist_entity_indices(
+    registry: &HaRegistry,
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    entity_embeddings: Option<&HashMap<String, Vec<f32>>>,
+    config: &ShortlistConfig,
+) -> Vec<usize> {
     let cap = config.effective_max_items();
     if cap == 0 || registry.entities.is_empty() {
         return Vec::new();
@@ -182,14 +285,20 @@ pub fn shortlist_entities<'a>(
 
     let query_norm = normalize_text(query);
     let query_tokens = tokenize(&query_norm);
+    let cached_terms = registry.entity_lexical_terms_slice();
+    let use_cache = cached_terms.len() == registry.entities.len();
 
     let mut scored: Vec<(usize, f32)> = registry
         .entities
         .iter()
         .enumerate()
         .map(|(idx, entity)| {
-            let (primary_text, aliases) = build_entity_search_fields(registry, entity);
-            let lex = lexical_score_candidate(&query_norm, &query_tokens, &primary_text, &aliases);
+            let lex = if use_cache {
+                lexical_score_precomputed(&query_norm, &query_tokens, &cached_terms[idx])
+            } else {
+                let (primary_text, aliases) = build_entity_search_fields(registry, entity);
+                lexical_score_candidate(&query_norm, &query_tokens, &primary_text, &aliases)
+            };
             let emb = entity_embeddings
                 .and_then(|map| map.get(&entity.entity_id))
                 .map(Vec::as_slice);
@@ -200,10 +309,7 @@ pub fn shortlist_entities<'a>(
 
     sort_scored_indices(&mut scored);
     scored.truncate(cap);
-    scored
-        .into_iter()
-        .map(|(idx, _)| &registry.entities[idx])
-        .collect()
+    scored.into_iter().map(|(idx, _)| idx).collect()
 }
 
 /// Builds a canonical descriptive string for an entity (incorporating its area
@@ -230,6 +336,71 @@ pub fn embed_registry_entities<E: TextEmbedder>(
         out.insert(entity.entity_id.clone(), vec);
     }
     Ok(out)
+}
+
+pub(crate) fn build_entity_lexical_terms_with_maps(
+    entity: &HaEntity,
+    areas_by_id: &HashMap<&str, &HaArea>,
+    floors_by_id: &HashMap<&str, &HaFloor>,
+) -> EntityLexicalTerms {
+    let (primary_text, aliases) =
+        build_entity_search_fields_with_maps(entity, areas_by_id, floors_by_id);
+    EntityLexicalTerms::from_fields(&primary_text, &aliases)
+}
+
+fn build_entity_search_fields_with_maps(
+    entity: &HaEntity,
+    areas_by_id: &HashMap<&str, &HaArea>,
+    floors_by_id: &HashMap<&str, &HaFloor>,
+) -> (String, Vec<String>) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut aliases: Vec<String> = Vec::new();
+
+    if let Some(name) = &entity.name {
+        parts.push(name.clone());
+        aliases.push(name.clone());
+    }
+    if let Some(friendly) = &entity.friendly_name {
+        parts.push(friendly.clone());
+        aliases.push(friendly.clone());
+    }
+    if let Some(orig) = &entity.original_name {
+        parts.push(orig.clone());
+        aliases.push(orig.clone());
+    }
+
+    parts.push(entity.domain.clone());
+    parts.push(entity.entity_id.replace(['.', '_'], " "));
+
+    for alias in &entity.aliases {
+        parts.push(alias.clone());
+        aliases.push(alias.clone());
+    }
+
+    if let Some(area_id) = &entity.area_id {
+        if let Some(area) = areas_by_id.get(area_id.as_str()).copied() {
+            parts.push(area.name.clone());
+            aliases.push(area.name.clone());
+            for alias in &area.aliases {
+                parts.push(alias.clone());
+                aliases.push(alias.clone());
+            }
+            if let Some(floor_id) = &area.floor_id
+                && let Some(floor) = floors_by_id.get(floor_id.as_str()).copied()
+            {
+                parts.push(floor.name.clone());
+                aliases.push(floor.name.clone());
+                for alias in &floor.aliases {
+                    parts.push(alias.clone());
+                    aliases.push(alias.clone());
+                }
+            }
+        } else {
+            parts.push(area_id.replace('_', " "));
+        }
+    }
+
+    (parts.join(" "), aliases)
 }
 
 fn build_entity_search_fields(registry: &HaRegistry, entity: &HaEntity) -> (String, Vec<String>) {
@@ -343,6 +514,57 @@ fn tokenize(normalized: &str) -> Vec<&str> {
     normalized.split_whitespace().collect()
 }
 
+fn lexical_score_precomputed(
+    query_norm: &str,
+    query_tokens: &[&str],
+    terms: &EntityLexicalTerms,
+) -> f32 {
+    if query_tokens.is_empty() {
+        return 0.0;
+    }
+
+    let mut best = score_precomputed_phrase(query_norm, query_tokens, &terms.primary);
+
+    for alias in &terms.aliases {
+        let alias_score = score_precomputed_phrase(query_norm, query_tokens, alias);
+        if alias_score > best {
+            best = alias_score;
+        }
+    }
+
+    let bag_score = token_overlap_score(query_tokens, &terms.dedup_tokens);
+    if bag_score > best {
+        best = bag_score;
+    }
+
+    best.clamp(0.0, 1.0)
+}
+
+fn score_precomputed_phrase(
+    query_norm: &str,
+    query_tokens: &[&str],
+    phrase: &PrecomputedPhrase,
+) -> f32 {
+    let cand_norm = phrase.normalized.as_str();
+    if cand_norm.is_empty() {
+        return 0.0;
+    }
+    if query_norm == cand_norm {
+        return 1.0;
+    }
+
+    let mut score: f32 = 0.0;
+    if cand_norm.len() >= 2 && contains_phrase(query_norm, cand_norm) {
+        let coverage = (cand_norm.len() as f32 / query_norm.len().max(1) as f32).min(1.0);
+        score = score.max(0.80 + 0.15 * coverage);
+    } else if query_norm.len() >= 2 && contains_phrase(cand_norm, query_norm) {
+        let coverage = (query_norm.len() as f32 / cand_norm.len().max(1) as f32).min(1.0);
+        score = score.max(0.75 + 0.15 * coverage);
+    }
+
+    score.max(token_overlap_score(query_tokens, &phrase.tokens))
+}
+
 fn lexical_score_candidate(
     query_norm: &str,
     query_tokens: &[&str],
@@ -434,7 +656,7 @@ fn contains_phrase(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn token_overlap_score(query_tokens: &[&str], cand_tokens: &[&str]) -> f32 {
+fn token_overlap_score<S: AsRef<str>>(query_tokens: &[&str], cand_tokens: &[S]) -> f32 {
     if query_tokens.is_empty() || cand_tokens.is_empty() {
         return 0.0;
     }
@@ -445,15 +667,16 @@ fn token_overlap_score(query_tokens: &[&str], cand_tokens: &[&str]) -> f32 {
     for &q_tok in query_tokens {
         let best_tok = cand_tokens
             .iter()
-            .map(|&c_tok| single_token_similarity(q_tok, c_tok))
+            .map(|c_tok| single_token_similarity(q_tok, c_tok.as_ref()))
             .fold(0.0_f32, f32::max);
         query_match_sum += best_tok;
     }
 
-    for &c_tok in cand_tokens {
+    for c_tok in cand_tokens {
+        let c_str = c_tok.as_ref();
         if query_tokens
             .iter()
-            .any(|&q_tok| single_token_similarity(q_tok, c_tok) >= 0.6)
+            .any(|&q_tok| single_token_similarity(q_tok, c_str) >= 0.6)
         {
             matched_cand_count += 1;
         }
@@ -647,9 +870,9 @@ mod tests {
             state: Some("21".to_owned()),
         });
 
-        let registry = HaRegistry {
+        let registry = HaRegistry::new(
             entities,
-            areas: vec![
+            vec![
                 HaArea {
                     area_id: "kitchen".to_owned(),
                     name: "Kitchen".to_owned(),
@@ -663,12 +886,12 @@ mod tests {
                     aliases: vec!["Lounge".to_owned()],
                 },
             ],
-            floors: vec![HaFloor {
+            vec![HaFloor {
                 floor_id: "downstairs".to_owned(),
                 name: "Downstairs".to_owned(),
                 aliases: vec!["First Floor".to_owned()],
             }],
-        };
+        );
 
         let cfg = ShortlistConfig::for_entities();
 
@@ -688,8 +911,8 @@ mod tests {
 
     #[test]
     fn shortlist_entities_reranks_with_embeddings() {
-        let registry = HaRegistry {
-            entities: vec![
+        let registry = HaRegistry::new(
+            vec![
                 HaEntity {
                     entity_id: "light.bedroom".to_owned(),
                     domain: "light".to_owned(),
@@ -711,9 +934,9 @@ mod tests {
                     state: None,
                 },
             ],
-            areas: vec![],
-            floors: vec![],
-        };
+            vec![],
+            vec![],
+        );
 
         let mut embs = HashMap::new();
         embs.insert(
@@ -740,5 +963,158 @@ mod tests {
             &cfg,
         );
         assert_eq!(res[0].entity_id, "climate.bedroom");
+    }
+
+    #[test]
+    fn precomputed_lexical_score_matches_uncached_scoring_bit_exact() {
+        let registry = HaRegistry::new(
+            vec![
+                HaEntity {
+                    entity_id: "light.kitchen_ceiling".to_owned(),
+                    domain: "light".to_owned(),
+                    name: Some("Ceiling".to_owned()),
+                    original_name: Some("Kitchen Light".to_owned()),
+                    friendly_name: Some("Kitchen Ceiling".to_owned()),
+                    area_id: Some("kitchen".to_owned()),
+                    aliases: vec!["Counter Lights".to_owned(), "  ".to_owned()],
+                    state: Some("off".to_owned()),
+                },
+                HaEntity {
+                    entity_id: "climate.living_room".to_owned(),
+                    domain: "climate".to_owned(),
+                    name: Some("Main Thermostat".to_owned()),
+                    original_name: None,
+                    friendly_name: None,
+                    area_id: Some("living_room".to_owned()),
+                    aliases: vec!["Heater".to_owned()],
+                    state: Some("21".to_owned()),
+                },
+                HaEntity {
+                    entity_id: "switch.garage_door".to_owned(),
+                    domain: "switch".to_owned(),
+                    name: None,
+                    original_name: None,
+                    friendly_name: None,
+                    area_id: Some("unmapped_garage".to_owned()),
+                    aliases: vec![],
+                    state: None,
+                },
+            ],
+            vec![
+                HaArea {
+                    area_id: "kitchen".to_owned(),
+                    name: "Kitchen".to_owned(),
+                    floor_id: Some("downstairs".to_owned()),
+                    aliases: vec!["Galley".to_owned()],
+                },
+                HaArea {
+                    area_id: "living_room".to_owned(),
+                    name: "Living Room".to_owned(),
+                    floor_id: Some("downstairs".to_owned()),
+                    aliases: vec!["Lounge".to_owned()],
+                },
+            ],
+            vec![HaFloor {
+                floor_id: "downstairs".to_owned(),
+                name: "Downstairs".to_owned(),
+                aliases: vec!["First Floor".to_owned()],
+            }],
+        );
+
+        let queries = [
+            "",
+            "   !!! ",
+            "Kitchen Ceiling",
+            "turn on the galley lights",
+            "dim the counter lights",
+            "set the thermostt to 22",
+            "first floor heater",
+            "unmapped garage switch",
+            "lounge",
+        ];
+
+        let cached_terms = registry.entity_lexical_terms_slice();
+        assert_eq!(cached_terms.len(), registry.entities.len());
+
+        for query in queries {
+            let query_norm = normalize_text(query);
+            let query_tokens = tokenize(&query_norm);
+            for (entity, terms) in registry.entities.iter().zip(cached_terms.iter()) {
+                let (primary_text, aliases) = build_entity_search_fields(&registry, entity);
+                let uncached =
+                    lexical_score_candidate(&query_norm, &query_tokens, &primary_text, &aliases);
+                let cached = lexical_score_precomputed(&query_norm, &query_tokens, terms);
+                assert_eq!(
+                    cached.to_bits(),
+                    uncached.to_bits(),
+                    "score mismatch for query={query:?}, entity={}",
+                    entity.entity_id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortlist_entity_summaries_matches_shortlist_entities_and_updates_on_rebuild() {
+        let mut registry = HaRegistry::new(
+            vec![
+                HaEntity {
+                    entity_id: "light.kitchen".to_owned(),
+                    domain: "light".to_owned(),
+                    name: Some("Kitchen Ceiling".to_owned()),
+                    original_name: None,
+                    friendly_name: None,
+                    area_id: Some("kitchen".to_owned()),
+                    aliases: vec!["Counter Lights".to_owned()],
+                    state: Some("on".to_owned()),
+                },
+                HaEntity {
+                    entity_id: "climate.living_room".to_owned(),
+                    domain: "climate".to_owned(),
+                    name: Some("Main Thermostat".to_owned()),
+                    original_name: None,
+                    friendly_name: None,
+                    area_id: Some("living_room".to_owned()),
+                    aliases: vec!["Heater".to_owned()],
+                    state: Some("21".to_owned()),
+                },
+            ],
+            vec![
+                HaArea {
+                    area_id: "kitchen".to_owned(),
+                    name: "Kitchen".to_owned(),
+                    floor_id: None,
+                    aliases: vec!["Galley".to_owned()],
+                },
+                HaArea {
+                    area_id: "living_room".to_owned(),
+                    name: "Living Room".to_owned(),
+                    floor_id: None,
+                    aliases: vec![],
+                },
+            ],
+            vec![],
+        );
+
+        let cfg = ShortlistConfig::for_entities();
+        let entities = shortlist_entities(&registry, "turn on the galley", None, None, &cfg);
+        let summaries =
+            shortlist_entity_summaries(&registry, "turn on the galley", None, None, &cfg);
+        let entity_ids: Vec<&str> = entities.iter().map(|e| e.entity_id.as_str()).collect();
+        let summary_ids: Vec<&str> = summaries.iter().map(|s| s.entity_id.as_str()).collect();
+        assert_eq!(summary_ids, entity_ids);
+        assert_eq!(summaries[0].entity_id, "light.kitchen");
+        assert_eq!(summaries[0].area.as_deref(), Some("Kitchen"));
+
+        // Update aliases and rebuild cache; new alias must immediately rank first.
+        registry.entities[1]
+            .aliases
+            .push("Fireplace Blower".to_owned());
+        registry.rebuild_cache();
+
+        let updated =
+            shortlist_entity_summaries(&registry, "turn on the fireplace blower", None, None, &cfg);
+        assert_eq!(updated[0].entity_id, "climate.living_room");
+        assert_eq!(updated[0].area.as_deref(), Some("Living Room"));
     }
 }
