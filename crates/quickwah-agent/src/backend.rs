@@ -7,13 +7,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use needle_engine::prompt::{EOS_TAG, IM_END, TOOL_CALL_OPEN};
 use needle_engine::tokenizer::THINK_OPEN_ID;
 use needle_engine::{
     DecoderWorkspace, GenerateOptions, NeedleModel, ParsedResponse, PrefixKvCache,
-    TokenGrammarMask, ToolCallGrammar, cactus_embed, generate_constrained_with_probe,
+    TokenGrammarMask, ToolCall, ToolCallGrammar, cactus_embed, generate_constrained_with_probe,
     parse_response,
 };
 use serde_json::Value;
+use tracing::warn;
 
 use crate::AgentError;
 
@@ -241,8 +243,10 @@ impl AgentBackend for NeedleBackend {
             probe_acc.as_mut(),
             &mut guard.ws,
         )?;
+        let prompt_tokens = prefix_len + suffix_tokens.len();
+        let completion_tokens = generated.tokens.len();
         let raw_output = tokenizer.decode(&generated.tokens);
-        let parsed = parse_response(&raw_output)?;
+        let parsed = parse_response_with_recovery(&raw_output, prompt_tokens, completion_tokens);
 
         // 3. Finalize `confidence_head` (`code = 2`) from the streaming accumulator (<0.1 ms,
         //    zero extra prefill pass).
@@ -257,8 +261,8 @@ impl AgentBackend for NeedleBackend {
             parsed,
             confidence,
             prefix_cache_hit,
-            prompt_tokens: prefix_len + suffix_tokens.len(),
-            completion_tokens: generated.tokens.len(),
+            prompt_tokens,
+            completion_tokens,
         })
     }
 
@@ -284,6 +288,59 @@ impl AgentBackend for NeedleBackend {
     }
 }
 
+/// Parses raw Needle 3 output, recovering complete JSON arrays when `</tool_call>` is missing
+/// and falling back to an explicit refusal (HTTP 200) instead of HTTP 500 when generation was
+/// truncated mid-`<tool_call>` (preventing upstream `OpenAI` clients like Home Assistant `LiteLLM`
+/// from retrying deterministic decodes 3× and surfacing `"Error talking to API"`).
+fn parse_response_with_recovery(
+    raw_output: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> ParsedResponse {
+    match parse_response(raw_output) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if let Some(open_pos) = raw_output.find(TOOL_CALL_OPEN) {
+                let after_open = raw_output[open_pos + TOOL_CALL_OPEN.len()..].trim();
+                let candidate = after_open
+                    .strip_suffix(EOS_TAG)
+                    .unwrap_or(after_open)
+                    .trim_end();
+                let candidate = candidate.strip_suffix(IM_END).unwrap_or(candidate).trim();
+                if let Ok(calls) = serde_json::from_str::<Vec<ToolCall>>(candidate) {
+                    warn!(
+                        prompt_tokens,
+                        completion_tokens,
+                        recovered_calls = calls.len(),
+                        "recovered valid JSON from unclosed <tool_call> tag"
+                    );
+                    return ParsedResponse {
+                        thinking: None,
+                        tool_calls: calls,
+                        has_tool_call_block: true,
+                        text: None,
+                    };
+                }
+            }
+
+            let preview: String = raw_output.chars().take(300).collect();
+            warn!(
+                error = %err,
+                prompt_tokens,
+                completion_tokens,
+                raw_preview = %preview,
+                "failed to parse model <tool_call> output; returning graceful refusal"
+            );
+            ParsedResponse {
+                thinking: None,
+                tool_calls: Vec::new(),
+                has_tool_call_block: true,
+                text: None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +358,24 @@ mod tests {
         assert_ne!(k1.hash, k3.hash);
         assert_ne!(k1, k4);
         assert_ne!(k1.hash, k4.hash);
+    }
+
+    #[test]
+    fn recovery_parses_complete_json_missing_closing_tool_call_tag() {
+        let raw = r#"<think>Set thermostat.</think>
+<tool_call>[{"name":"hass_climate_set_temperature","arguments":{"temperature":70}}]<|im_end|>"#;
+        let parsed = parse_response_with_recovery(raw, 400, 50);
+        assert!(parsed.has_tool_call_block);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "hass_climate_set_temperature");
+    }
+
+    #[test]
+    fn recovery_returns_graceful_refusal_on_truncated_tool_call() {
+        let raw = r#"<think>Long reasoning...</think>
+<tool_call>[{"name":"hass_climate_set_temperature","arguments":{"temp"#;
+        let parsed = parse_response_with_recovery(raw, 400, 384);
+        assert!(parsed.is_refusal());
+        assert_eq!(parsed.tool_calls.len(), 0);
     }
 }
