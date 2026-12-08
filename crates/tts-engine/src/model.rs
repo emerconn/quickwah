@@ -2,6 +2,8 @@
 
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
+use rayon::prelude::*;
+
 use crate::TtsError;
 use crate::config::ArchitectureConfig;
 use crate::kernels::{
@@ -1552,12 +1554,12 @@ impl Generator {
 
         // NOTE: PyTorch F.leaky_relu(x) defaults to negative_slope = 0.01!
         leaky_relu_inplace(&mut x, 0.01);
-        let (post, t_post) = self.conv_post.forward(&x, t);
+        let (mut post, t_post) = self.conv_post.forward(&x, t);
         let freq_bins = self.post_n_fft / 2 + 1;
         let half = freq_bins * t_post;
-        let spec: Vec<f32> = post[..half].iter().map(|&v| v.exp()).collect();
-        let phase: Vec<f32> = post[half..2 * half].iter().map(|&v| v.sin()).collect();
-        self.stft.inverse(&spec, &phase, t_post)
+        post_stft_exp_sin_inplace(&mut post[..2 * half], half);
+        self.stft
+            .inverse(&post[..half], &post[half..2 * half], t_post)
     }
 
     /// Reads `pre_gen` (`[up_ch, t_in]`) from `ws.buf_a` and `f0` (`[f0_len]`) from `ws.f0_buf`,
@@ -1697,12 +1699,7 @@ impl Generator {
             .forward_into(&ws.buf_a[..last_ch * t], t, &mut ws.buf_b);
         let freq_bins = self.post_n_fft / 2 + 1;
         let half = freq_bins * t_post;
-        for v in &mut ws.buf_b[..half] {
-            *v = v.exp();
-        }
-        for v in &mut ws.buf_b[half..2 * half] {
-            *v = v.sin();
-        }
+        post_stft_exp_sin_inplace(&mut ws.buf_b[..2 * half], half);
         let out_pad_len = self.stft.inverse_pad_len(t_post);
         let mut wav = vec![0.0f32; self.stft.inverse_out_len(t_post)];
         self.stft.inverse_into(
@@ -1715,6 +1712,25 @@ impl Generator {
             &mut wav,
         );
         wav
+    }
+}
+
+/// Apply `exp` to `buf[..half]` (log-magnitude -> magnitude) and `sin` to `buf[half..2*half]`
+/// (raw phase -> phase) in-place using runtime-dispatched SIMD.
+///
+/// Shared by `Generator::forward_with_har` and `Generator::forward_into` so traced and
+/// workspace-reusing paths remain bit-identical.
+fn post_stft_exp_sin_inplace(buf: &mut [f32], half: usize) {
+    let (spec, phase) = buf.split_at_mut(half);
+    if half >= 65_536 {
+        spec.par_chunks_mut(16_384)
+            .for_each(crate::simd_math::exp_inplace);
+        phase
+            .par_chunks_mut(16_384)
+            .for_each(crate::simd_math::sin_inplace);
+    } else {
+        crate::simd_math::exp_inplace(spec);
+        crate::simd_math::sin_inplace(phase);
     }
 }
 

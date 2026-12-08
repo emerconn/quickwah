@@ -7,6 +7,7 @@ pub mod config;
 pub mod frontend;
 pub mod kernels;
 pub mod model;
+pub(crate) mod simd_math;
 pub mod stft;
 pub mod weights;
 pub mod workspace;
