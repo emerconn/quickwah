@@ -71,9 +71,12 @@ pub fn classify_intent(tool_name: &str) -> IntentKind {
             | "hass_shopping_list_get_items"
             | "hasslistitems"
             | "hass_list_items"
+            | "getlivecontext"
+            | "get_live_context"
     ) || lower.starts_with("get_")
         || lower.starts_with("hassget")
         || lower.starts_with("hass_get_")
+        || lower.contains("_get_")
         || lower.starts_with("query_")
         || lower.starts_with("fetch_")
         || lower.starts_with("check_")
@@ -324,11 +327,12 @@ pub fn format_query_reply(call: &ExecutedToolCall) -> Option<String> {
         });
     }
 
-    // 5. Simple `{"result": "..."}` or `{"time": "..."}` or `{"date": "..."}`.
+    // 5. Simple single-line `{"result": "..."}` or `{"time": "..."}` or `{"date": "..."}`.
+    //    Multi-line or oversized blobs (e.g. `GetLiveContext` YAML dumps) fall back to the model.
     for key in ["result", "time", "date", "remaining"] {
         if let Some(val) = json.get(key).and_then(Value::as_str) {
-            if !val.trim().is_empty() {
-                let trimmed = val.trim();
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.len() <= 200 {
                 return Some(if trimmed.ends_with('.') {
                     trimmed.to_owned()
                 } else {
@@ -628,6 +632,30 @@ mod tests {
         assert_eq!(
             resolve_tool_followup(&[ok, dup]),
             FollowupResolution::FastConfirmation("Set the thermostat to 70 degrees.".to_owned())
+        );
+    }
+
+    #[test]
+    fn get_live_context_is_classified_as_query_not_action() {
+        assert_eq!(
+            classify_intent("homeassistant_get_live_context"),
+            IntentKind::Query
+        );
+        assert_eq!(classify_intent("GetLiveContext"), IntentKind::Query);
+        assert_eq!(
+            classify_intent("homeassistant__GetLiveContext"),
+            IntentKind::Query
+        );
+
+        let call = ExecutedToolCall {
+            name: "homeassistant_get_live_context".to_owned(),
+            arguments: json!({}),
+            result_raw: r#"{"result":"Live Context:\n- climate.thermostat: 63"}"#.to_owned(),
+            result_json: Some(json!({"result": "Live Context:\n- climate.thermostat: 63"})),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[call]),
+            FollowupResolution::NeedsModelReply
         );
     }
 }

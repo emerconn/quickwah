@@ -221,20 +221,22 @@ impl AgentBackend for NeedleBackend {
                 (kv_for_turn, acc_for_turn, prefix_len, compiled_mask, false)
             };
 
-        // 2. Generation options: force `<think>` (token 6) first, guard `<think>` against
-        //    greedy repetition loops at reduced ladder depths, and mask `<tool_call>` JSON.
+        // 2. Generation options: force `<think>` (token 6) first, guard `<think>` and plain-text
+        //    output against greedy repetition loops at reduced ladder depths, and force + mask
+        //    `<tool_call>[...]</tool_call>` when tools are active (refusals emit `<tool_call>[]</tool_call>`).
+        let active_mask = if req.use_grammar {
+            grammar_mask.as_deref()
+        } else {
+            None
+        };
         let opts = GenerateOptions {
             depth: req.depth,
             max_new_tokens: req.max_new_tokens,
             forced_first_token: Some(THINK_OPEN_ID),
             max_think_tokens: Some(96),
             think_repetition_penalty: 1.15,
+            force_tool_call_after_think: active_mask.is_some(),
             ..GenerateOptions::default()
-        };
-        let active_mask = if req.use_grammar {
-            grammar_mask.as_deref()
-        } else {
-            None
         };
 
         let generated = generate_constrained_with_probe(

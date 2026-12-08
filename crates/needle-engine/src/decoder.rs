@@ -49,9 +49,15 @@ pub struct GenerateOptions {
     /// Optional maximum number of tokens allowed inside `<think>...</think>` before forcing `</think>`
     /// (default `None` = unlimited, preserving exact greedy parity).
     pub max_think_tokens: Option<usize>,
-    /// Repetition penalty (`> 1.0`) applied to recently generated tokens while inside `<think>...</think>`
+    /// Repetition penalty (`> 1.0`) applied to recently generated unconstrained tokens
+    /// (inside `<think>...</think>` and plain-text replies, never penalizing control/stop tokens)
     /// (default `1.0` = disabled, preserving exact greedy parity).
     pub think_repetition_penalty: f32,
+    /// When `true` and a [`crate::TokenGrammarMask`] is active, forces `<tool_call>` immediately
+    /// after `</think>` and terminates immediately upon `</tool_call>` so tool-calling turns never
+    /// drift into unconstrained plain-text repetition loops (default `false`, preserving exact
+    /// greedy parity). Refusals remain supported via `<tool_call>[]</tool_call>`.
+    pub force_tool_call_after_think: bool,
 }
 
 impl Default for GenerateOptions {
@@ -63,6 +69,7 @@ impl Default for GenerateOptions {
             stop_tokens: STOP_TOKEN_IDS.to_vec(),
             max_think_tokens: None,
             think_repetition_penalty: 1.0,
+            force_tool_call_after_think: false,
         }
     }
 }
