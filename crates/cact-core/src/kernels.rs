@@ -690,6 +690,15 @@ impl QMatBackend {
         acts: &[&QuantizedActivation],
         outs: &mut [&mut [f32]],
     ) {
+        match acts.len() {
+            0 => return,
+            1 => {
+                self.run_slice(mmap, mat, row_start, row_count, acts[0], outs[0]);
+                return;
+            }
+            _ if row_count == 0 => return,
+            _ => {}
+        }
         match self {
             #[cfg(target_arch = "x86_64")]
             Self::Avx2Fma => {
@@ -1012,25 +1021,36 @@ pub fn qmat_mat_serial(mmap: &[u8], mat: &QMat, acts: &[QuantizedActivation], ou
             while batch_start < m_total {
                 let batch_end = (batch_start + 8).min(m_total);
                 let batch_len = batch_end - batch_start;
-                let mut act_refs: [&QuantizedActivation; 8] = [&acts[batch_start]; 8];
-                for i in 0..batch_len {
-                    act_refs[i] = &acts[batch_start + i];
+                if batch_len == 1 {
+                    backend.run_slice(
+                        mmap,
+                        mat,
+                        0,
+                        rows,
+                        &acts[batch_start],
+                        &mut out[batch_start * rows..batch_end * rows],
+                    );
+                } else {
+                    let mut act_refs: [&QuantizedActivation; 8] = [&acts[batch_start]; 8];
+                    for i in 0..batch_len {
+                        act_refs[i] = &acts[batch_start + i];
+                    }
+                    let mut out_slices: [&mut [f32]; 8] = Default::default();
+                    let mut rem = &mut out[batch_start * rows..batch_end * rows];
+                    for slice in out_slices.iter_mut().take(batch_len) {
+                        let (head, tail) = rem.split_at_mut(rows);
+                        *slice = head;
+                        rem = tail;
+                    }
+                    backend.run_mat_slice(
+                        mmap,
+                        mat,
+                        0,
+                        rows,
+                        &act_refs[..batch_len],
+                        &mut out_slices[..batch_len],
+                    );
                 }
-                let mut out_slices: [&mut [f32]; 8] = Default::default();
-                let mut rem = &mut out[batch_start * rows..batch_end * rows];
-                for slice in out_slices.iter_mut().take(batch_len) {
-                    let (head, tail) = rem.split_at_mut(rows);
-                    *slice = head;
-                    rem = tail;
-                }
-                backend.run_mat_slice(
-                    mmap,
-                    mat,
-                    0,
-                    rows,
-                    &act_refs[..batch_len],
-                    &mut out_slices[..batch_len],
-                );
                 batch_start = batch_end;
             }
         }
@@ -13549,6 +13569,188 @@ mod tests {
                 serial_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "qmat_mat mismatch for m={m}"
             );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qmat_mat_exhaustive_rows_1_to_17_m_1_to_17_parity() {
+        let mut rng = XorShift64::new(0x1550_4800_C024);
+        let group_size = 128usize;
+        let max_m = 17usize;
+        let cols = 512usize; // 4 groups -> multi-group K accumulation
+
+        let mut acts_owned = Vec::with_capacity(max_m);
+        for _ in 0..max_m {
+            let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+            let mut act = QuantizedActivation::default();
+            act.set(&x, group_size);
+            acts_owned.push(act);
+        }
+
+        for bits in [2u8, 4u8] {
+            let mut table = [0i8; 16];
+            for slot in &mut table {
+                let mut v = rng.next_i8();
+                if v == i8::MIN {
+                    v = -127;
+                }
+                *slot = v;
+            }
+
+            for rows in 1..=17usize {
+                let mut mmap = Vec::new();
+                let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
+
+                // Compute scalar reference for all 17 activations once per (bits, rows).
+                let all_refs: Vec<&QuantizedActivation> = acts_owned.iter().collect();
+                let mut expected = vec![vec![0.0f32; rows]; max_m];
+                {
+                    let mut exp_slices: Vec<&mut [f32]> =
+                        expected.iter_mut().map(Vec::as_mut_slice).collect();
+                    qmat_mat_slice_scalar(&mmap, &mat, 0, rows, &all_refs, &mut exp_slices);
+                }
+
+                for m in 1..=max_m {
+                    let act_refs = &all_refs[..m];
+
+                    let check_slices = |label: &str, got: &[Vec<f32>]| {
+                        for mi in 0..m {
+                            for r in 0..rows {
+                                assert_eq!(
+                                    got[mi][r].to_bits(),
+                                    expected[mi][r].to_bits(),
+                                    "{label} mismatch bits={bits} rows={rows} m={m} mi={mi} row={r}: got={}, expected={}",
+                                    got[mi][r],
+                                    expected[mi][r]
+                                );
+                            }
+                        }
+                    };
+
+                    // 1. Public parallel `qmat_mat` (covers M=1..=17 including parallel threshold at M>=16)
+                    let mut got_par = vec![0.0f32; m * rows];
+                    qmat_mat(&mmap, &mat, &acts_owned[..m], &mut got_par);
+                    for mi in 0..m {
+                        for r in 0..rows {
+                            assert_eq!(
+                                got_par[mi * rows + r].to_bits(),
+                                expected[mi][r].to_bits(),
+                                "qmat_mat mismatch bits={bits} rows={rows} m={m} mi={mi} row={r}: got={}, expected={}",
+                                got_par[mi * rows + r],
+                                expected[mi][r]
+                            );
+                        }
+                    }
+
+                    // 2. Public serial `qmat_mat_serial` (chunks by 8 + 1..=7 tails)
+                    let mut got_serial = vec![0.0f32; m * rows];
+                    qmat_mat_serial(&mmap, &mat, &acts_owned[..m], &mut got_serial);
+                    for mi in 0..m {
+                        for r in 0..rows {
+                            assert_eq!(
+                                got_serial[mi * rows + r].to_bits(),
+                                expected[mi][r].to_bits(),
+                                "qmat_mat_serial mismatch bits={bits} rows={rows} m={m} mi={mi} row={r}: got={}, expected={}",
+                                got_serial[mi * rows + r],
+                                expected[mi][r]
+                            );
+                        }
+                    }
+
+                    // 3. Direct `qmat_mat_slice_serial` passing all M tokens at once
+                    let mut got_slice = vec![vec![0.0f32; rows]; m];
+                    let mut slices: Vec<&mut [f32]> =
+                        got_slice.iter_mut().map(Vec::as_mut_slice).collect();
+                    qmat_mat_slice_serial(&mmap, &mat, 0, rows, act_refs, &mut slices);
+                    check_slices("qmat_mat_slice_serial", &got_slice);
+
+                    // 4. Every available explicit SIMD backend on the host CPU
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if std::arch::is_x86_feature_detected!("sse4.1")
+                            && std::arch::is_x86_feature_detected!("ssse3")
+                        {
+                            let mut got_sse = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_sse.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed SSSE3+SSE4.1.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_x86::qmat_mat_slice_sse41(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("SSE4.1", &got_sse);
+                        }
+                        if std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("fma")
+                        {
+                            let mut got_avx = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_avx.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed AVX2+FMA.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_x86::qmat_mat_slice_avx2_fma(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("AVX2+FMA", &got_avx);
+                        }
+                    }
+
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        if std::arch::is_aarch64_feature_detected!("neon") {
+                            let mut got_neon = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_neon.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed NEON.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_aarch64::qmat_mat_slice_neon(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("NEON", &got_neon);
+                        }
+                        if std::arch::is_aarch64_feature_detected!("dotprod") {
+                            let mut got_dp = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_dp.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed dotprod.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_aarch64::qmat_mat_slice_dotprod(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("dotprod", &got_dp);
+                        }
+                    }
+                }
+            }
         }
     }
 
