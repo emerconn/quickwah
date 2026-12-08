@@ -2085,15 +2085,20 @@ pub fn generate_constrained_with_probe(
     let mut masked_logits = Vec::with_capacity(model.out_vocab());
     let mut in_think = false;
     let mut think_tokens = 0usize;
+    let mut just_closed_think = false;
 
     let select_token = |logits: &[f32],
                         g: Option<&TokenGrammarMask>,
                         st: Option<&GrammarState>,
                         in_think_now: bool,
                         think_count: usize,
+                        closed_think_now: bool,
                         history: &[u32],
                         buf: &mut Vec<f32>|
      -> u32 {
+        if closed_think_now && opts.force_tool_call_after_think && g.is_some() {
+            return TOOL_CALL_OPEN_ID;
+        }
         if in_think_now && opts.max_think_tokens.is_some_and(|cap| think_count >= cap) {
             return THINK_CLOSE_ID;
         }
@@ -2102,7 +2107,7 @@ pub fn generate_constrained_with_probe(
             buf.extend_from_slice(logits);
             mask.mask_logits(state, buf);
             argmax(buf)
-        } else if in_think_now && opts.think_repetition_penalty > 1.0 && !history.is_empty() {
+        } else if opts.think_repetition_penalty > 1.0 && !history.is_empty() {
             buf.clear();
             buf.extend_from_slice(logits);
             apply_think_repetition_penalty(
@@ -2121,12 +2126,15 @@ pub fn generate_constrained_with_probe(
                         g: Option<&TokenGrammarMask>,
                         st: &mut Option<GrammarState>,
                         in_think_now: &mut bool,
-                        think_count: &mut usize| {
+                        think_count: &mut usize,
+                        closed_think_now: &mut bool| {
+        *closed_think_now = false;
         if tok == THINK_OPEN_ID {
             *in_think_now = true;
             *think_count = 0;
         } else if tok == THINK_CLOSE_ID {
             *in_think_now = false;
+            *closed_think_now = true;
         } else if *in_think_now {
             *think_count += 1;
         }
@@ -2172,6 +2180,7 @@ pub fn generate_constrained_with_probe(
             &mut grammar_state,
             &mut in_think,
             &mut think_tokens,
+            &mut just_closed_think,
         );
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
@@ -2195,6 +2204,7 @@ pub fn generate_constrained_with_probe(
             grammar_state.as_ref(),
             in_think,
             think_tokens,
+            just_closed_think,
             &generated,
             &mut masked_logits,
         )
@@ -2215,6 +2225,7 @@ pub fn generate_constrained_with_probe(
             grammar_state.as_ref(),
             in_think,
             think_tokens,
+            just_closed_think,
             &generated,
             &mut masked_logits,
         )
@@ -2228,13 +2239,23 @@ pub fn generate_constrained_with_probe(
             });
         }
         generated.push(next_token);
+        let closed_forced_tool_call = next_token == TOOL_CALL_CLOSE_ID
+            && opts.force_tool_call_after_think
+            && grammar.is_some();
         update_state(
             next_token,
             grammar,
             &mut grammar_state,
             &mut in_think,
             &mut think_tokens,
+            &mut just_closed_think,
         );
+        if closed_forced_tool_call {
+            return Ok(GenerateOutput {
+                tokens: generated,
+                stop_token: Some(TOOL_CALL_CLOSE_ID),
+            });
+        }
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
                 tokens: generated,
@@ -2257,6 +2278,7 @@ pub fn generate_constrained_with_probe(
             grammar_state.as_ref(),
             in_think,
             think_tokens,
+            just_closed_think,
             &generated,
             &mut masked_logits,
         );
