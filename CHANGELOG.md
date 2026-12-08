@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/emerconn/quickwah/compare/v0.7.0...v0.7.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **agent:** normalize HA dynamic system prompt for prefix caching and log turn timings at INFO ([#137](https://github.com/emerconn/quickwah/issues/137)) ([0df0176](https://github.com/emerconn/quickwah/commit/0df01762bdf03745e5e54f9359c8fcda34f4d3eb))
+
 ## [0.7.0](https://github.com/emerconn/quickwah/compare/v0.6.0...v0.7.0) (2026-12-07)
 
 
