@@ -19,8 +19,7 @@ use cact_core::cact::PieceType;
 use serde_json::Value;
 
 use crate::decoder::{
-    DecoderWorkspace, GenerateOptions, GenerateOutput, argmax, decode_step_with_probe,
-    prefill_inner_with_probe,
+    DecoderWorkspace, GenerateOptions, GenerateOutput, argmax, prefill_inner_with_probe,
 };
 use crate::kv_cache::KvCache;
 use crate::model::NeedleModel;
@@ -705,6 +704,13 @@ impl GrammarState {
             .any(|br| branch_is_complete(&self.schema, br))
     }
 
+    /// Returns `true` iff every active branch has closed the root JSON value (so only optional
+    /// trailing JSON whitespace and [`TOOL_CALL_CLOSE_ID`] remain).
+    #[must_use]
+    pub fn is_root_complete(&self) -> bool {
+        !self.branches.is_empty() && self.branches.iter().all(|br| br.stack.is_empty())
+    }
+
     /// Returns `true` if there is a single active branch currently inside an unconstrained
     /// JSON string body at a UTF-8 character boundary.
     fn is_unconstrained_string_body(&self) -> bool {
@@ -718,23 +724,6 @@ impl GrammarState {
                 ..
             }))
         )
-    }
-
-    /// Computes which single bytes `0..=255` are accepted from the current state.
-    fn allowed_first_bytes(&self) -> [bool; 256] {
-        let mut allowed = [false; 256];
-        let mut scratch = Vec::with_capacity(self.branches.len().max(2));
-        for b in 0u8..=255 {
-            scratch.clear();
-            for branch in &self.branches {
-                step_branch(&self.schema, branch, b, &mut scratch);
-                if !scratch.is_empty() {
-                    allowed[b as usize] = true;
-                    break;
-                }
-            }
-        }
-        allowed
     }
 }
 
@@ -1959,22 +1948,39 @@ impl TokenGrammarMask {
         &self.grammar
     }
 
-    /// Masks `logits` in-place by setting all tokens disallowed in `state` to `f32::NEG_INFINITY`.
-    ///
-    /// Allows [`TOOL_CALL_CLOSE_ID`] (`11`) if and only if `state.is_complete()`.
-    pub fn mask_logits(&self, state: &GrammarState, logits: &mut [f32]) {
-        let n = logits.len().min(self.vocab.len());
-        let mut allowed = vec![false; n];
+    /// Populates `allowed[0..n]` (where `n = out_vocab.min(self.vocab.len())`) with `true` for
+    /// every token accepted by `state`, returning `(allowed_count, first_allowed)`.
+    fn populate_allowed_mask(
+        &self,
+        state: &GrammarState,
+        out_vocab: usize,
+        allowed: &mut Vec<bool>,
+    ) -> (usize, u32) {
+        let n = out_vocab.min(self.vocab.len());
+        allowed.clear();
+        allowed.resize(n, false);
+
+        let mut count = 0usize;
+        let mut first = 0u32;
+        let mut mark = |idx: usize| {
+            if !allowed[idx] {
+                allowed[idx] = true;
+                if count == 0 {
+                    first = idx as u32;
+                }
+                count += 1;
+            }
+        };
 
         if state.is_complete() && (TOOL_CALL_CLOSE_ID as usize) < n {
-            allowed[TOOL_CALL_CLOSE_ID as usize] = true;
+            mark(TOOL_CALL_CLOSE_ID as usize);
         }
 
         if state.is_unconstrained_string_body() {
             for &tid in &self.plain_string_safe_tokens {
                 let idx = tid as usize;
                 if idx < n {
-                    allowed[idx] = true;
+                    mark(idx);
                 }
             }
             for &tid in &self.non_plain_string_tokens {
@@ -1982,36 +1988,186 @@ impl TokenGrammarMask {
                 if idx < n {
                     if let VocabToken::Bytes(bytes) = &self.vocab[idx] {
                         if state.can_accept_bytes(bytes) {
-                            allowed[idx] = true;
+                            mark(idx);
                         }
                     }
                 }
             }
         } else {
-            let first_bytes = state.allowed_first_bytes();
-            for (b, &ok) in first_bytes.iter().enumerate() {
-                if !ok {
+            let mut scratch = Vec::with_capacity(state.branches.len().max(2));
+            for b in 0u8..=255 {
+                let bucket = &self.tokens_by_first_byte[b as usize];
+                if bucket.is_empty() {
                     continue;
                 }
-                for &tid in &self.tokens_by_first_byte[b] {
+                scratch.clear();
+                let mut byte_allowed = false;
+                for branch in &state.branches {
+                    step_branch(&state.schema, branch, b, &mut scratch);
+                    if !scratch.is_empty() {
+                        byte_allowed = true;
+                        break;
+                    }
+                }
+                if !byte_allowed {
+                    continue;
+                }
+                for &tid in bucket {
                     let idx = tid as usize;
                     if idx >= n {
                         continue;
                     }
                     if let VocabToken::Bytes(bytes) = &self.vocab[idx] {
                         if bytes.len() == 1 || state.can_accept_bytes(bytes) {
-                            allowed[idx] = true;
+                            mark(idx);
                         }
                     }
                 }
             }
         }
 
+        (count, first)
+    }
+
+    /// Populates `allowed` for `state` in a single pass and returns the deterministically forced
+    /// token ID if one exists:
+    ///
+    /// - Returns `Some(TOOL_CALL_CLOSE_ID)` immediately when `state.is_root_complete()` and
+    ///   `TOOL_CALL_CLOSE_ID < out_vocab.min(vocab_size)` (without touching `allowed`).
+    /// - Otherwise populates `allowed[0..n]` and returns `Some(tid)` iff `allowed` has popcount
+    ///   == 1; when `None` is returned, `allowed` is ready to mask model logits with zero re-scan.
+    pub(crate) fn fill_allowed_mask(
+        &self,
+        state: &GrammarState,
+        out_vocab: usize,
+        allowed: &mut Vec<bool>,
+    ) -> Option<u32> {
+        let n = out_vocab.min(self.vocab.len());
+        if state.is_root_complete() {
+            return ((TOOL_CALL_CLOSE_ID as usize) < n).then_some(TOOL_CALL_CLOSE_ID);
+        }
+        let (count, first) = self.populate_allowed_mask(state, out_vocab, allowed);
+        (count == 1).then_some(first)
+    }
+
+    /// Masks `logits` in-place by setting all tokens disallowed in `state` to `f32::NEG_INFINITY`.
+    ///
+    /// Allows [`TOOL_CALL_CLOSE_ID`] (`11`) if and only if `state.is_complete()`.
+    pub fn mask_logits(&self, state: &GrammarState, logits: &mut [f32]) {
+        let mut allowed = Vec::new();
+        self.populate_allowed_mask(state, logits.len(), &mut allowed);
+        let n = allowed.len();
         for (i, logit) in logits.iter_mut().enumerate() {
             if i >= n || !allowed[i] {
                 *logit = f32::NEG_INFINITY;
             }
         }
+    }
+
+    /// Returns the deterministically forced next token ID `< out_vocab` for `state`, if any.
+    ///
+    /// - Returns `Some(TOOL_CALL_CLOSE_ID)` once `state.is_root_complete()` and
+    ///   `TOOL_CALL_CLOSE_ID < out_vocab`, since only optional trailing JSON whitespace and
+    ///   `</tool_call>` remain after the root JSON array closes.
+    /// - Otherwise, returns `Some(tid)` if and only if `tid` is the unique token in
+    ///   `0..out_vocab.min(vocab_size)` accepted by `state` (allowed-set popcount == 1).
+    /// - Returns `None` if zero or multiple tokens are allowed.
+    #[must_use]
+    pub fn peek_forced_token(&self, state: &GrammarState, out_vocab: usize) -> Option<u32> {
+        let n = out_vocab.min(self.vocab.len());
+        if state.is_root_complete() {
+            return ((TOOL_CALL_CLOSE_ID as usize) < n).then_some(TOOL_CALL_CLOSE_ID);
+        }
+
+        let mut forced: Option<u32> = None;
+        if state.is_complete() && (TOOL_CALL_CLOSE_ID as usize) < n {
+            forced = Some(TOOL_CALL_CLOSE_ID);
+        }
+
+        if state.is_unconstrained_string_body() {
+            for &tid in &self.plain_string_safe_tokens {
+                if (tid as usize) < n {
+                    if forced.is_some() {
+                        return None;
+                    }
+                    forced = Some(tid);
+                }
+            }
+            for &tid in &self.non_plain_string_tokens {
+                let idx = tid as usize;
+                if idx < n {
+                    if let VocabToken::Bytes(bytes) = &self.vocab[idx] {
+                        if state.can_accept_bytes(bytes) {
+                            if forced.is_some() {
+                                return None;
+                            }
+                            forced = Some(tid);
+                        }
+                    }
+                }
+            }
+            return forced;
+        }
+
+        let mut scratch = Vec::with_capacity(state.branches.len().max(2));
+        for b in 0u8..=255 {
+            let bucket = &self.tokens_by_first_byte[b as usize];
+            if bucket.is_empty() {
+                continue;
+            }
+            scratch.clear();
+            let mut byte_allowed = false;
+            for branch in &state.branches {
+                step_branch(&state.schema, branch, b, &mut scratch);
+                if !scratch.is_empty() {
+                    byte_allowed = true;
+                    break;
+                }
+            }
+            if !byte_allowed {
+                continue;
+            }
+            for &tid in bucket {
+                let idx = tid as usize;
+                if idx >= n {
+                    continue;
+                }
+                if let VocabToken::Bytes(bytes) = &self.vocab[idx] {
+                    if bytes.len() == 1 || state.can_accept_bytes(bytes) {
+                        if forced.is_some() {
+                            return None;
+                        }
+                        forced = Some(tid);
+                    }
+                }
+            }
+        }
+        forced
+    }
+
+    /// Repeatedly drains deterministically forced tokens from `state` via
+    /// [`Self::peek_forced_token`], advancing `state` in place until a non-forced state is
+    /// reached, [`TOOL_CALL_CLOSE_ID`] is emitted, or `max_tokens` tokens have been drained.
+    #[must_use]
+    pub fn drain_forced_tokens(
+        &self,
+        state: &mut GrammarState,
+        out_vocab: usize,
+        max_tokens: usize,
+    ) -> Vec<u32> {
+        let mut drained = Vec::new();
+        while drained.len() < max_tokens {
+            let Some(tok) = self.peek_forced_token(state, out_vocab) else {
+                break;
+            };
+            drained.push(tok);
+            if tok == TOOL_CALL_CLOSE_ID {
+                break;
+            }
+            let ok = self.advance_token(state, tok);
+            debug_assert!(ok, "forced grammar token {tok} failed to advance state");
+        }
+        drained
     }
 
     /// Advances `state` by the decoded bytes of `token`.
@@ -2080,9 +2236,12 @@ pub fn generate_constrained_with_probe(
         });
     }
 
+    let out_vocab = model.out_vocab();
     let mut generated = Vec::with_capacity(opts.max_new_tokens.min(256));
+    let mut batch: Vec<u32> = Vec::with_capacity(16);
     let mut grammar_state: Option<GrammarState> = None;
-    let mut masked_logits = Vec::with_capacity(model.out_vocab());
+    let mut masked_logits = Vec::with_capacity(out_vocab);
+    let mut allowed_buf = Vec::with_capacity(out_vocab);
     let mut in_think = false;
     let mut think_tokens = 0usize;
     let mut just_closed_think = false;
@@ -2167,47 +2326,7 @@ pub fn generate_constrained_with_probe(
         } else if cache.seq_len() == 0 {
             return Err(NeedleError::EmptyPrompt);
         }
-        if opts.stop_tokens.contains(&first) {
-            return Ok(GenerateOutput {
-                tokens: generated,
-                stop_token: Some(first),
-            });
-        }
-        generated.push(first);
-        update_state(
-            first,
-            grammar,
-            &mut grammar_state,
-            &mut in_think,
-            &mut think_tokens,
-            &mut just_closed_think,
-        );
-        if generated.len() >= opts.max_new_tokens {
-            return Ok(GenerateOutput {
-                tokens: generated,
-                stop_token: None,
-            });
-        }
-        let logits = decode_step_with_probe(
-            model,
-            &active_layers,
-            cache,
-            first,
-            true,
-            probe_acc.as_deref_mut(),
-            ws,
-        )?
-        .ok_or(NeedleError::EmptyPrompt)?;
-        select_token(
-            logits,
-            grammar,
-            grammar_state.as_ref(),
-            in_think,
-            think_tokens,
-            just_closed_think,
-            &generated,
-            &mut masked_logits,
-        )
+        first
     } else {
         let logits = prefill_inner_with_probe(
             model,
@@ -2232,57 +2351,137 @@ pub fn generate_constrained_with_probe(
     };
 
     loop {
-        if opts.stop_tokens.contains(&next_token) {
-            return Ok(GenerateOutput {
-                tokens: generated,
-                stop_token: Some(next_token),
-            });
+        batch.clear();
+        let mut cur = next_token;
+        let mut allowed_mask_ready = false;
+        loop {
+            if opts.stop_tokens.contains(&cur) {
+                return Ok(GenerateOutput {
+                    tokens: generated,
+                    stop_token: Some(cur),
+                });
+            }
+            generated.push(cur);
+            batch.push(cur);
+
+            let closed_forced_tool_call =
+                cur == TOOL_CALL_CLOSE_ID && opts.force_tool_call_after_think && grammar.is_some();
+            update_state(
+                cur,
+                grammar,
+                &mut grammar_state,
+                &mut in_think,
+                &mut think_tokens,
+                &mut just_closed_think,
+            );
+            if closed_forced_tool_call {
+                return Ok(GenerateOutput {
+                    tokens: generated,
+                    stop_token: Some(TOOL_CALL_CLOSE_ID),
+                });
+            }
+            if generated.len() >= opts.max_new_tokens {
+                return Ok(GenerateOutput {
+                    tokens: generated,
+                    stop_token: None,
+                });
+            }
+
+            if let Some(forced) = next_forced_token(
+                opts,
+                grammar,
+                grammar_state.as_ref(),
+                in_think,
+                think_tokens,
+                just_closed_think,
+                out_vocab,
+                &mut allowed_buf,
+                &mut allowed_mask_ready,
+            ) {
+                cur = forced;
+            } else {
+                break;
+            }
         }
-        generated.push(next_token);
-        let closed_forced_tool_call = next_token == TOOL_CALL_CLOSE_ID
-            && opts.force_tool_call_after_think
-            && grammar.is_some();
-        update_state(
-            next_token,
-            grammar,
-            &mut grammar_state,
-            &mut in_think,
-            &mut think_tokens,
-            &mut just_closed_think,
-        );
-        if closed_forced_tool_call {
-            return Ok(GenerateOutput {
-                tokens: generated,
-                stop_token: Some(TOOL_CALL_CLOSE_ID),
-            });
-        }
-        if generated.len() >= opts.max_new_tokens {
-            return Ok(GenerateOutput {
-                tokens: generated,
-                stop_token: None,
-            });
-        }
-        let logits = decode_step_with_probe(
+
+        let logits = prefill_inner_with_probe(
             model,
             &active_layers,
             cache,
-            next_token,
+            &batch,
             true,
             probe_acc.as_deref_mut(),
             ws,
         )?
         .ok_or(NeedleError::EmptyPrompt)?;
-        next_token = select_token(
-            logits,
-            grammar,
-            grammar_state.as_ref(),
-            in_think,
-            think_tokens,
-            just_closed_think,
-            &generated,
-            &mut masked_logits,
-        );
+        next_token = if allowed_mask_ready {
+            argmax_masked(logits, &allowed_buf)
+        } else {
+            select_token(
+                logits,
+                grammar,
+                grammar_state.as_ref(),
+                in_think,
+                think_tokens,
+                just_closed_think,
+                &generated,
+                &mut masked_logits,
+            )
+        };
     }
+}
+
+/// Returns the next deterministically forced token ID (if any) without consulting model logits.
+///
+/// When a grammar state is active and not forced, populates `allowed_buf` in a single pass and
+/// sets `*allowed_mask_ready = true` so the caller can mask logits without re-scanning the grammar.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn next_forced_token(
+    opts: &GenerateOptions,
+    grammar: Option<&TokenGrammarMask>,
+    grammar_state: Option<&GrammarState>,
+    in_think: bool,
+    think_tokens: usize,
+    just_closed_think: bool,
+    out_vocab: usize,
+    allowed_buf: &mut Vec<bool>,
+    allowed_mask_ready: &mut bool,
+) -> Option<u32> {
+    *allowed_mask_ready = false;
+    if just_closed_think && opts.force_tool_call_after_think && grammar.is_some() {
+        return Some(TOOL_CALL_OPEN_ID);
+    }
+    if in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap) {
+        return Some(THINK_CLOSE_ID);
+    }
+    if let (Some(mask), Some(state)) = (grammar, grammar_state) {
+        let forced = mask.fill_allowed_mask(state, out_vocab, allowed_buf);
+        if forced.is_none() {
+            *allowed_mask_ready = true;
+        }
+        return forced;
+    }
+    None
+}
+
+/// Returns the token ID with the largest logit among indices where `allowed[i]` is `true`
+/// (ties broken to the lowest ID, matching `mask_logits` + `argmax`).
+#[inline]
+fn argmax_masked(logits: &[f32], allowed: &[bool]) -> u32 {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    let n = logits.len().min(allowed.len());
+    for i in 0..n {
+        if allowed[i] {
+            let v = logits[i];
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+    }
+    best_idx as u32
 }
 
 /// Applies a mild repetition penalty to recently generated tokens while inside `<think>...</think>`
