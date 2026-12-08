@@ -16,12 +16,16 @@ pub const HARD_MAX_TOOLS: usize = 24;
 pub const DEFAULT_MAX_ENTITIES: usize = 20;
 
 /// Default confidence threshold at or above which tool calls execute automatically.
-pub const DEFAULT_ACT_THRESHOLD: f32 = 0.70;
+///
+/// Calibrated for `needle3.cact`'s `confidence_head` sigmoid range (where valid single- and
+/// multi-tool turns typically score `0.25–0.60` while explicit `<tool_call>[]</tool_call>`
+/// handles out-of-scope refusals).
+pub const DEFAULT_ACT_THRESHOLD: f32 = 0.25;
 
 /// Default confidence threshold at or above which the agent asks the user to confirm.
 ///
 /// Scores below this threshold are refused.
-pub const DEFAULT_CONFIRM_THRESHOLD: f32 = 0.35;
+pub const DEFAULT_CONFIRM_THRESHOLD: f32 = 0.10;
 
 /// Default maximum number of prefilled tool-schema prefixes kept in the KV cache.
 pub const DEFAULT_PREFIX_CACHE_CAPACITY: usize = 4;

@@ -218,8 +218,10 @@ impl ConversationAgent {
         let shortlisted_tools = self.shortlist_request_tools(raw_tools, &utterance)?;
         let shortlist_elapsed = shortlist_start.elapsed();
 
-        // 5. Normalize OpenAI tools: unwrap `function`, `snake_case` + alias table, strip `triggers`/untrained keys.
-        let normalized = normalize_openai_tools(&shortlisted_tools)?;
+        // 5. Normalize OpenAI tools: unwrap `function`, `snake_case` + alias table, strip `triggers`/untrained keys,
+        //    and compact verbose HA parameter schemas to stay well inside Needle 3's 1,024-token sliding window.
+        let mut normalized = normalize_openai_tools(&shortlisted_tools)?;
+        compact_normalized_tools(&mut normalized.tools);
         let tools_used = normalized.tools.len();
 
         // 6. Format static prefix (`<s>...<tools>[...]</tools>`) and compute deterministic PrefixKey.
@@ -257,7 +259,14 @@ impl ConversationAgent {
         let infer_elapsed = infer_start.elapsed();
         let usage = Usage::new(result.prompt_tokens, result.completion_tokens);
 
+        let call_names: Vec<&str> = result
+            .parsed
+            .tool_calls
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         info!(
+            utterance = %utterance,
             prompt_tokens = result.prompt_tokens,
             completion_tokens = result.completion_tokens,
             prefix_cache_hit = result.prefix_cache_hit,
@@ -266,6 +275,7 @@ impl ConversationAgent {
             depth = self.config.depth,
             confidence = ?result.confidence,
             tool_calls = result.parsed.tool_calls.len(),
+            calls = ?call_names,
             is_refusal = result.parsed.is_refusal(),
             shortlist_ms = format_args!("{:.1}", shortlist_elapsed.as_secs_f64() * 1000.0),
             infer_ms = format_args!("{:.1}", infer_elapsed.as_secs_f64() * 1000.0),
@@ -412,7 +422,8 @@ impl ConversationAgent {
         } else {
             raw_tools.to_vec()
         };
-        let normalized = normalize_openai_tools(&active_tools)?;
+        let mut normalized = normalize_openai_tools(&active_tools)?;
+        compact_normalized_tools(&mut normalized.tools);
         let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
 
@@ -517,6 +528,104 @@ fn extract_system_prompt(messages: &[ChatMessage]) -> Option<String> {
     }
 }
 
+/// Concise static system prompt used when replacing Home Assistant's verbose Assist
+/// boilerplate so prompts stay well inside Needle 3's 1,024-token sliding window.
+const COMPACT_HA_SYSTEM_PROMPT: &str = "You are a Home Assistant voice assistant. Call the matching tool to control devices or query state.";
+
+/// Maximum characters kept for a tool's top-level `description` after compaction.
+const MAX_TOOL_DESCRIPTION_CHARS: usize = 120;
+
+/// Maximum `enum` entries retained on a parameter schema before dropping the list to a plain type.
+const MAX_ENUM_ITEMS: usize = 12;
+
+/// Noisy JSON Schema metadata keys stripped during tool schema compaction.
+const COMPACT_STRIP_SCHEMA_KEYS: &[&str] = &[
+    "default",
+    "examples",
+    "format",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "pattern",
+    "uniqueItems",
+    "readOnly",
+    "writeOnly",
+];
+
+/// Compacts normalized Needle 3 tool schemas so verbose Home Assistant parameter descriptions
+/// and huge `enum` lists (e.g. 40+ `device_class` values) do not overflow Needle 3's
+/// 1,024-token sliding window.
+fn compact_normalized_tools(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(obj) = tool.as_object_mut() else {
+            continue;
+        };
+        if let Some(Value::String(desc)) = obj.get_mut("description") {
+            truncate_description(desc, MAX_TOOL_DESCRIPTION_CHARS);
+        }
+        if let Some(params) = obj.get_mut("parameters") {
+            compact_schema_value(params, true);
+        }
+    }
+}
+
+fn truncate_description(desc: &mut String, max_chars: usize) {
+    let trimmed = desc.trim();
+    if trimmed.chars().count() <= max_chars {
+        if trimmed.len() != desc.len() {
+            *desc = trimmed.to_owned();
+        }
+        return;
+    }
+    let mut end = 0;
+    for (idx, (byte_pos, _)) in trimmed.char_indices().enumerate() {
+        if idx == max_chars {
+            end = byte_pos;
+            break;
+        }
+    }
+    let slice = &trimmed[..end];
+    let cut = slice.rfind(' ').unwrap_or(end);
+    *desc = slice[..cut].trim_end().to_owned();
+}
+
+fn compact_schema_value(schema: &mut Value, is_root: bool) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    for &key in COMPACT_STRIP_SCHEMA_KEYS {
+        obj.remove(key);
+    }
+    if !is_root {
+        obj.remove("description");
+    }
+    if let Some(Value::Array(items)) = obj.get("enum") {
+        if items.len() > MAX_ENUM_ITEMS {
+            obj.remove("enum");
+        }
+    }
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        for prop_schema in props.values_mut() {
+            compact_schema_value(prop_schema, false);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        compact_schema_value(items, false);
+    }
+    for combiner in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(variants)) = obj.get_mut(combiner) {
+            for variant in variants {
+                compact_schema_value(variant, false);
+            }
+        }
+    }
+}
+
 /// Result of splitting a raw system prompt into a cacheable static prefix and
 /// per-turn dynamic lines (such as Home Assistant's live clock).
 struct NormalizedSystemPrompt {
@@ -530,17 +639,32 @@ struct NormalizedSystemPrompt {
 ///   or `Current date is ` (case-insensitive) are moved into `dynamic_context` (placed in
 ///   `turn_suffix` instead of the cached prefix).
 /// - When `strip_entity_catalog` is `true` (a live HA entity registry is available),
-///   Home Assistant's full `Static Context:`, `Live Context:`, and `Available Devices:`
-///   catalog blocks are stripped so `quickwah-agent` can inject its own compact
-///   shortlisted `<context>` in `turn_suffix`.
+///   Home Assistant's multi-paragraph Assist boilerplate and full `Static Context:`,
+///   `Live Context:`, and `Available Devices:` catalog blocks are replaced with a compact
+///   static prompt so `quickwah-agent` can inject its own compact shortlisted `<context>`
+///   in `turn_suffix`.
 fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedSystemPrompt {
     let mut static_lines: Vec<&str> = Vec::new();
     let mut dynamic_lines: Vec<&str> = Vec::new();
     let mut skipping_catalog = false;
     let mut in_code_fence = false;
 
+    let is_ha_boilerplate = strip_entity_catalog
+        && (raw.contains("You ARE equipped to answer questions about the current state of")
+            || raw.contains("Static Context: An overview of the areas")
+            || raw.contains("Live Context: An overview of the areas"));
+
     for line in raw.lines() {
         let trimmed = line.trim();
+
+        if is_dynamic_clock_line(trimmed) {
+            dynamic_lines.push(trimmed);
+            continue;
+        }
+
+        if is_ha_boilerplate {
+            continue;
+        }
 
         if skipping_catalog {
             if trimmed.starts_with("```") {
@@ -556,11 +680,6 @@ fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedS
             skipping_catalog = false;
         }
 
-        if is_dynamic_clock_line(trimmed) {
-            dynamic_lines.push(trimmed);
-            continue;
-        }
-
         if strip_entity_catalog && is_entity_catalog_header(trimmed) {
             skipping_catalog = true;
             in_code_fence = false;
@@ -570,12 +689,16 @@ fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedS
         static_lines.push(line);
     }
 
-    let static_joined = static_lines.join("\n");
-    let static_trimmed = static_joined.trim();
-    let static_system = if static_trimmed.is_empty() {
-        None
+    let static_system = if is_ha_boilerplate {
+        Some(COMPACT_HA_SYSTEM_PROMPT.to_owned())
     } else {
-        Some(static_trimmed.to_owned())
+        let static_joined = static_lines.join("\n");
+        let static_trimmed = static_joined.trim();
+        if static_trimmed.is_empty() {
+            None
+        } else {
+            Some(static_trimmed.to_owned())
+        }
     };
 
     let dynamic_context = if dynamic_lines.is_empty() {
@@ -745,7 +868,7 @@ Static Context: An overview of the areas and the devices in this smart home:
     fn normalize_system_strips_ha_clock_and_catalog_when_live_entities_present() {
         let out = normalize_system_prompt(SAMPLE_HA_SYSTEM, true);
         let static_sys = out.static_system.expect("static system should remain");
-        assert!(static_sys.contains("You are a voice assistant for Home Assistant."));
+        assert_eq!(static_sys, COMPACT_HA_SYSTEM_PROMPT);
         assert!(!static_sys.contains("Current time is"));
         assert!(!static_sys.contains("Static Context:"));
         assert!(!static_sys.contains("Kitchen Light"));
@@ -753,6 +876,48 @@ Static Context: An overview of the areas and the devices in this smart home:
             out.dynamic_context.as_deref(),
             Some("Current time is 17:13:20. Today's date is 2026-12-07.")
         );
+    }
+
+    #[test]
+    fn compact_normalized_tools_strips_verbose_property_descriptions_and_huge_enums() {
+        let mut tools = vec![serde_json::json!({
+            "name": "hass_turn_on",
+            "description": "Turns on/opens a device or entity in Home Assistant. This is a very long multi-sentence description that should be truncated cleanly at a word boundary.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The friendly name of the target entity",
+                        "minLength": 1
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": ["on", "off"]
+                    },
+                    "device_class": {
+                        "type": "string",
+                        "description": "Device class filter",
+                        "enum": [
+                            "awning", "blind", "curtain", "damper", "door", "garage",
+                            "gate", "shade", "shutter", "window", "outlet", "switch", "light"
+                        ]
+                    }
+                }
+            }
+        })];
+
+        compact_normalized_tools(&mut tools);
+        let desc = tools[0]["description"].as_str().unwrap();
+        assert!(desc.chars().count() <= MAX_TOOL_DESCRIPTION_CHARS);
+        let props = &tools[0]["parameters"]["properties"];
+        assert!(props["name"].get("description").is_none());
+        assert!(props["name"].get("minLength").is_none());
+        // Small enum (<= 12) is preserved.
+        assert_eq!(props["state"]["enum"], serde_json::json!(["on", "off"]));
+        // Oversized enum (> 12) and property description are stripped.
+        assert!(props["device_class"].get("enum").is_none());
+        assert!(props["device_class"].get("description").is_none());
     }
 
     #[test]
