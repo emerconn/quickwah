@@ -1189,6 +1189,8 @@ pub fn ada_layer_norm_inplace(
 }
 
 /// `gelu_new` (Hendrycks & Gimpel tanh approximation used by ALBERT).
+///
+/// Kept scalar so 12-layer ALBERT + `ProsodyPredictor` preserves `< 1e-4` golden parity.
 pub fn gelu_new_inplace(x: &mut [f32]) {
     const SQRT_2_OVER_PI: f32 = 0.797_884_6;
     for v in x.iter_mut() {
@@ -1209,13 +1211,11 @@ pub fn leaky_relu_inplace(x: &mut [f32], slope: f32) {
 
 /// In-place `Snake1D`: `x[c, t] += (1 / alpha[c]) * sin(alpha[c] * x[c, t])^2`.
 pub fn snake1d_inplace(x: &mut [f32], c: usize, t: usize, alpha: &[f32]) {
+    if c == 0 || t == 0 {
+        return;
+    }
     let apply = |ch: usize, row: &mut [f32]| {
-        let a = alpha[ch];
-        let inv_a = 1.0 / a;
-        for v in row.iter_mut() {
-            let s = (a * *v).sin();
-            *v += inv_a * s * s;
-        }
+        crate::simd_math::snake1d_row_inplace(row, alpha[ch]);
     };
     if c * t >= 32_768 && c >= 8 {
         x.par_chunks_mut(t)
@@ -1230,6 +1230,9 @@ pub fn snake1d_inplace(x: &mut [f32], c: usize, t: usize, alpha: &[f32]) {
 
 /// In-place softmax over a slice.
 pub fn softmax_inplace(x: &mut [f32]) {
+    if x.is_empty() {
+        return;
+    }
     let max_v = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for v in x.iter_mut() {
@@ -1325,4 +1328,78 @@ pub fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * cols];
     transpose_2d_into(x, rows, cols, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gelu_new_matches_scalar_reference() {
+        const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+        let mut x: Vec<f32> = (-200..=200).map(|i| (i as f32) * 0.05).collect();
+        let expected: Vec<f32> = x
+            .iter()
+            .map(|&v| {
+                let inner = SQRT_2_OVER_PI * (v + 0.044_715 * v * v * v);
+                0.5 * v * (1.0 + inner.tanh())
+            })
+            .collect();
+        gelu_new_inplace(&mut x);
+        for (i, (&got, &want)) in x.iter().zip(expected.iter()).enumerate() {
+            let err = (got - want).abs();
+            assert!(
+                err <= 1e-5,
+                "gelu_new mismatch at {i}: got={got}, want={want}, err={err}"
+            );
+        }
+    }
+
+    #[test]
+    fn snake1d_matches_scalar_reference_small_and_parallel() {
+        for (c, t) in [(4, 37), (16, 2051)] {
+            let alpha: Vec<f32> = (0..c).map(|ch| 0.25 + (ch as f32) * 0.17).collect();
+            let mut x: Vec<f32> = (0..c * t)
+                .map(|i| ((i as f32) * 0.013).sin() * 6.0)
+                .collect();
+            let mut expected = x.clone();
+            for ch in 0..c {
+                let a = alpha[ch];
+                let inv_a = 1.0 / a;
+                for v in &mut expected[ch * t..(ch + 1) * t] {
+                    let s = (a * *v).sin();
+                    *v += inv_a * s * s;
+                }
+            }
+            snake1d_inplace(&mut x, c, t, &alpha);
+            for (i, (&got, &want)) in x.iter().zip(expected.iter()).enumerate() {
+                let err = (got - want).abs();
+                assert!(
+                    err <= 1e-5,
+                    "snake1d ({c}x{t}) mismatch at {i}: got={got}, want={want}, err={err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn softmax_matches_scalar_reference() {
+        let mut x: Vec<f32> = (-30..=30).map(|i| (i as f32) * 0.2).collect();
+        let max_v = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut expected: Vec<f32> = x.iter().map(|&v| (v - max_v).exp()).collect();
+        let sum: f32 = expected.iter().sum();
+        for v in &mut expected {
+            *v /= sum;
+        }
+        softmax_inplace(&mut x);
+        let got_sum: f32 = x.iter().sum();
+        assert!((got_sum - 1.0).abs() <= 1e-5, "softmax sum={got_sum}");
+        for (i, (&got, &want)) in x.iter().zip(expected.iter()).enumerate() {
+            let err = (got - want).abs();
+            assert!(
+                err <= 1e-5,
+                "softmax mismatch at {i}: got={got}, want={want}, err={err}"
+            );
+        }
+    }
 }
