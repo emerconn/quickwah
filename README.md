@@ -81,7 +81,7 @@ services:
     ports:
       - "127.0.0.1:10300:10300" # Wyoming STT
       - "127.0.0.1:10301:8080"  # OpenAI-compatible Conversation Agent
-      - "127.0.0.1:10302:10200" # Wyoming TTS
+      - "127.0.0.1:10200:10200" # Wyoming TTS
     environment:
       QUICKWAH_STT_LANGUAGE: en
       QUICKWAH_HA_URL: http://homeassistant.local:8123
