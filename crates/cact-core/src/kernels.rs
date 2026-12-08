@@ -1910,6 +1910,222 @@ pub fn rope_inplace(x: &mut [f32], pos: usize, rope_theta: f32) {
     }
 }
 
+/// Fills `f32` `(cos_out, sin_out)` for position `pos` using `f64` `inv_freq`.
+///
+/// Angles and trigonometric values are evaluated in `f64` for accuracy at large
+/// sequence positions and rounded once to `f32`.
+#[inline]
+pub fn fill_rope_trig_f32(pos: usize, inv_freq: &[f64], cos_out: &mut [f32], sin_out: &mut [f32]) {
+    debug_assert_eq!(inv_freq.len(), cos_out.len());
+    debug_assert_eq!(inv_freq.len(), sin_out.len());
+    let pos_f = pos as f64;
+    for ((&freq, c), s) in inv_freq
+        .iter()
+        .zip(cos_out.iter_mut())
+        .zip(sin_out.iter_mut())
+    {
+        let (sin_a, cos_a) = (pos_f * freq).sin_cos();
+        *c = cos_a as f32;
+        *s = sin_a as f32;
+    }
+}
+
+/// Fills contiguous `f32` `(cos_out, sin_out)` tables for positions `start_pos..start_pos + count`.
+///
+/// Each position occupies `inv_freq.len()` elements in both `cos_out` and `sin_out`.
+pub fn fill_rope_trig_f32_range(
+    start_pos: usize,
+    count: usize,
+    inv_freq: &[f64],
+    cos_out: &mut [f32],
+    sin_out: &mut [f32],
+) {
+    let half = inv_freq.len();
+    debug_assert_eq!(cos_out.len(), count * half);
+    debug_assert_eq!(sin_out.len(), count * half);
+    for offset in 0..count {
+        let base = offset * half;
+        fill_rope_trig_f32(
+            start_pos + offset,
+            inv_freq,
+            &mut cos_out[base..base + half],
+            &mut sin_out[base..base + half],
+        );
+    }
+}
+
+/// Monotonically growing cache of precomputed `f32` `RoPE` `(cos, sin)` tables
+/// indexed by sequence position `0..len`.
+///
+/// Angles are evaluated in `f64` via precomputed inverse frequencies and stored
+/// as contiguous `f32` slices of length `head_dim / 2` per position so callers
+/// can hoist trigonometric precomputation outside layer loops and reuse tables
+/// across decode steps.
+#[derive(Debug, Clone, Default)]
+pub struct RopeTableF32 {
+    head_dim: usize,
+    half_dim: usize,
+    rope_theta: f32,
+    inv_freq: Vec<f64>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    len: usize,
+}
+
+impl RopeTableF32 {
+    /// Creates a new `f32` `RoPE` table configured for `head_dim` and `rope_theta`.
+    #[must_use]
+    pub fn new(head_dim: usize, rope_theta: f32) -> Self {
+        let mut table = Self::default();
+        table.ensure_configured(head_dim, rope_theta);
+        table
+    }
+
+    /// Configures the table for `(head_dim, rope_theta)`, resetting cached
+    /// positions only when either parameter changes.
+    pub fn ensure_configured(&mut self, head_dim: usize, rope_theta: f32) {
+        debug_assert_eq!(head_dim % 2, 0, "RoPE head_dim must be even");
+        let half = head_dim / 2;
+        if self.head_dim == head_dim
+            && self.rope_theta.to_bits() == rope_theta.to_bits()
+            && self.inv_freq.len() == half
+        {
+            return;
+        }
+        self.head_dim = head_dim;
+        self.half_dim = half;
+        self.rope_theta = rope_theta;
+        self.inv_freq = compute_rope_inv_freq(head_dim, rope_theta);
+        self.cos.clear();
+        self.sin.clear();
+        self.len = 0;
+    }
+
+    /// Ensures `(cos, sin)` entries are precomputed for all positions `0..len`.
+    pub fn ensure_len(&mut self, len: usize) {
+        if len <= self.len {
+            return;
+        }
+        let half = self.half_dim;
+        let old_len = self.len;
+        let new_elems = len * half;
+        self.cos.resize(new_elems, 0.0);
+        self.sin.resize(new_elems, 0.0);
+        if half > 0 {
+            let start_elem = old_len * half;
+            fill_rope_trig_f32_range(
+                old_len,
+                len - old_len,
+                &self.inv_freq,
+                &mut self.cos[start_elem..new_elems],
+                &mut self.sin[start_elem..new_elems],
+            );
+        }
+        self.len = len;
+    }
+
+    /// Returns precomputed `(cos, sin)` slices of length `head_dim / 2` for `pos`.
+    #[inline]
+    #[must_use]
+    pub fn trig_at(&self, pos: usize) -> (&[f32], &[f32]) {
+        debug_assert!(
+            pos < self.len,
+            "RopeTableF32 position {pos} out of bounds (len={})",
+            self.len
+        );
+        let base = pos * self.half_dim;
+        let end = base + self.half_dim;
+        (&self.cos[base..end], &self.sin[base..end])
+    }
+
+    /// Configured `RoPE` head dimension.
+    #[inline]
+    #[must_use]
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    /// Configured `RoPE` base frequency `theta`.
+    #[inline]
+    #[must_use]
+    pub fn rope_theta(&self) -> f32 {
+        self.rope_theta
+    }
+
+    /// Number of cached sequence positions (`0..len`).
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no sequence positions are cached yet.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Scalar reference split-half `RoPE` in-place using precomputed `f32` `(cos, sin)`.
+#[inline]
+fn rope_inplace_with_trig_f32_scalar(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let half = (x.len() / 2).min(cos.len()).min(sin.len());
+    debug_assert_eq!(x.len() % 2, 0);
+    debug_assert_eq!(cos.len(), x.len() / 2);
+    debug_assert_eq!(sin.len(), x.len() / 2);
+    let (lo, hi) = x.split_at_mut(half);
+    for i in 0..half {
+        let x0 = lo[i];
+        let x1 = hi[i];
+        let c = cos[i];
+        let s = sin[i];
+        lo[i] = x0 * c - x1 * s;
+        hi[i] = x1 * c + x0 * s;
+    }
+}
+
+/// Applies split-half `RoPE` in-place using precomputed `f32` `(cos, sin)` tables
+/// of length `x.len() / 2` with runtime SIMD dispatch (`AVX2`, `SSE4.1`, `NEON`, scalar).
+#[inline]
+pub fn rope_inplace_with_trig_f32(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+    debug_assert_eq!(x.len() % 2, 0);
+    debug_assert_eq!(cos.len(), x.len() / 2);
+    debug_assert_eq!(sin.len(), x.len() / 2);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: Runtime check confirmed AVX2 and FMA support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::rope_inplace_with_trig_f32_avx2_fma(x, cos, sin);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: Runtime check confirmed SSE4.1 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::rope_inplace_with_trig_f32_sse41(x, cos, sin);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: Runtime check confirmed NEON support.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_aarch64::rope_inplace_with_trig_f32_neon(x, cos, sin);
+            }
+            return;
+        }
+    }
+    rope_inplace_with_trig_f32_scalar(x, cos, sin);
+}
+
 /// Scalar reference `dst[i] += w * src[i]`.
 #[inline]
 fn axpy_f32_scalar(dst: &mut [f32], src: &[f32], w: f32) {
@@ -5989,6 +6205,76 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn rope_inplace_with_trig_f32_avx2_fma(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+        let half = (x.len() / 2).min(cos.len()).min(sin.len());
+        let lo_ptr = x.as_mut_ptr();
+        // SAFETY: `2 * half <= x.len()`, so `lo_ptr[0..half]` and `hi_ptr[0..half]` are disjoint
+        // and valid for reads/writes; `c_ptr` and `s_ptr` are valid for `half` reads.
+        // Uses IEEE-754 `sub(mul, mul)` / `add(mul, mul)` to preserve bit-exact parity with
+        // scalar, SSE4.1, and NEON across architectures.
+        unsafe {
+            let hi_ptr = lo_ptr.add(half);
+            let c_ptr = cos.as_ptr();
+            let s_ptr = sin.as_ptr();
+            let mut i = 0usize;
+            while i + 8 <= half {
+                let x0 = _mm256_loadu_ps(lo_ptr.add(i));
+                let x1 = _mm256_loadu_ps(hi_ptr.add(i));
+                let c = _mm256_loadu_ps(c_ptr.add(i));
+                let s = _mm256_loadu_ps(s_ptr.add(i));
+                let out0 = _mm256_sub_ps(_mm256_mul_ps(x0, c), _mm256_mul_ps(x1, s));
+                let out1 = _mm256_add_ps(_mm256_mul_ps(x1, c), _mm256_mul_ps(x0, s));
+                _mm256_storeu_ps(lo_ptr.add(i), out0);
+                _mm256_storeu_ps(hi_ptr.add(i), out1);
+                i += 8;
+            }
+            while i < half {
+                let x0 = *lo_ptr.add(i);
+                let x1 = *hi_ptr.add(i);
+                let c = *c_ptr.add(i);
+                let s = *s_ptr.add(i);
+                *lo_ptr.add(i) = x0 * c - x1 * s;
+                *hi_ptr.add(i) = x1 * c + x0 * s;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub unsafe fn rope_inplace_with_trig_f32_sse41(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+        let half = (x.len() / 2).min(cos.len()).min(sin.len());
+        let lo_ptr = x.as_mut_ptr();
+        // SAFETY: `2 * half <= x.len()`, so `lo_ptr[0..half]` and `hi_ptr[0..half]` are disjoint
+        // and valid for reads/writes; `c_ptr` and `s_ptr` are valid for `half` reads.
+        unsafe {
+            let hi_ptr = lo_ptr.add(half);
+            let c_ptr = cos.as_ptr();
+            let s_ptr = sin.as_ptr();
+            let mut i = 0usize;
+            while i + 4 <= half {
+                let x0 = _mm_loadu_ps(lo_ptr.add(i));
+                let x1 = _mm_loadu_ps(hi_ptr.add(i));
+                let c = _mm_loadu_ps(c_ptr.add(i));
+                let s = _mm_loadu_ps(s_ptr.add(i));
+                let out0 = _mm_sub_ps(_mm_mul_ps(x0, c), _mm_mul_ps(x1, s));
+                let out1 = _mm_add_ps(_mm_mul_ps(x1, c), _mm_mul_ps(x0, s));
+                _mm_storeu_ps(lo_ptr.add(i), out0);
+                _mm_storeu_ps(hi_ptr.add(i), out1);
+                i += 4;
+            }
+            while i < half {
+                let x0 = *lo_ptr.add(i);
+                let x1 = *hi_ptr.add(i);
+                let c = *c_ptr.add(i);
+                let s = *s_ptr.add(i);
+                *lo_ptr.add(i) = x0 * c - x1 * s;
+                *hi_ptr.add(i) = x1 * c + x0 * s;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
     pub unsafe fn fma_slice_f32_avx2_fma(dst: &mut [f32], a: &[f32], b: &[f32]) {
         let len = dst.len().min(a.len()).min(b.len());
         let d_ptr = dst.as_mut_ptr();
@@ -10002,6 +10288,41 @@ mod simd_aarch64 {
     }
 
     #[target_feature(enable = "neon")]
+    pub unsafe fn rope_inplace_with_trig_f32_neon(x: &mut [f32], cos: &[f32], sin: &[f32]) {
+        let half = (x.len() / 2).min(cos.len()).min(sin.len());
+        let lo_ptr = x.as_mut_ptr();
+        // SAFETY: `2 * half <= x.len()`, so `lo_ptr[0..half]` and `hi_ptr[0..half]` are disjoint
+        // and valid for reads/writes; `c_ptr` and `s_ptr` are valid for `half` reads.
+        // Uses IEEE-754 `sub(mul, mul)` / `add(mul, mul)` to match scalar/SSE4.1/AVX2 bit-exactness.
+        unsafe {
+            let hi_ptr = lo_ptr.add(half);
+            let c_ptr = cos.as_ptr();
+            let s_ptr = sin.as_ptr();
+            let mut i = 0usize;
+            while i + 4 <= half {
+                let x0 = vld1q_f32(lo_ptr.add(i));
+                let x1 = vld1q_f32(hi_ptr.add(i));
+                let c = vld1q_f32(c_ptr.add(i));
+                let s = vld1q_f32(s_ptr.add(i));
+                let out0 = vsubq_f32(vmulq_f32(x0, c), vmulq_f32(x1, s));
+                let out1 = vaddq_f32(vmulq_f32(x1, c), vmulq_f32(x0, s));
+                vst1q_f32(lo_ptr.add(i), out0);
+                vst1q_f32(hi_ptr.add(i), out1);
+                i += 4;
+            }
+            while i < half {
+                let x0 = *lo_ptr.add(i);
+                let x1 = *hi_ptr.add(i);
+                let c = *c_ptr.add(i);
+                let s = *s_ptr.add(i);
+                *lo_ptr.add(i) = x0 * c - x1 * s;
+                *hi_ptr.add(i) = x1 * c + x0 * s;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
     pub unsafe fn fma_slice_f32_neon(dst: &mut [f32], a: &[f32], b: &[f32]) {
         let len = dst.len().min(a.len()).min(b.len());
         let d_ptr = dst.as_mut_ptr();
@@ -11745,6 +12066,197 @@ mod tests {
                     e.to_bits(),
                     "rope_inplace_with_trig bit mismatch pos={pos} idx={i}: got={g}, expected={e}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn rope_table_f32_monotonic_cache_and_reconfigure() {
+        let mut table = RopeTableF32::default();
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.head_dim(), 0);
+
+        let dim = 48usize;
+        let theta = 10_000.0f32;
+        table.ensure_configured(dim, theta);
+        assert_eq!(table.head_dim(), dim);
+        assert_eq!(table.rope_theta().to_bits(), theta.to_bits());
+        assert!(table.is_empty());
+
+        table.ensure_len(64);
+        assert_eq!(table.len(), 64);
+        let (cos0_ptr, sin0_ptr) = {
+            let (c, s) = table.trig_at(0);
+            (c.as_ptr(), s.as_ptr())
+        };
+
+        // Re-configuring with identical params or requesting smaller len is a no-op.
+        table.ensure_configured(dim, theta);
+        table.ensure_len(16);
+        assert_eq!(table.len(), 64);
+        assert_eq!(table.trig_at(0).0.as_ptr(), cos0_ptr);
+        assert_eq!(table.trig_at(0).1.as_ptr(), sin0_ptr);
+
+        // Extending monotonically fills remaining positions accurately up to 1024.
+        table.ensure_len(1024);
+        assert_eq!(table.len(), 1024);
+
+        let ref_inv = compute_rope_inv_freq(dim, theta);
+        let mut ref_cos = vec![0.0f64; dim / 2];
+        let mut ref_sin = vec![0.0f64; dim / 2];
+        for pos in 0..1024 {
+            fill_rope_trig(pos, &ref_inv, &mut ref_cos, &mut ref_sin);
+            let (cos_f32, sin_f32) = table.trig_at(pos);
+            assert_eq!(cos_f32.len(), dim / 2);
+            assert_eq!(sin_f32.len(), dim / 2);
+            for i in 0..dim / 2 {
+                assert_eq!(
+                    cos_f32[i].to_bits(),
+                    (ref_cos[i] as f32).to_bits(),
+                    "cos_f32 mismatch pos={pos} idx={i}"
+                );
+                assert_eq!(
+                    sin_f32[i].to_bits(),
+                    (ref_sin[i] as f32).to_bits(),
+                    "sin_f32 mismatch pos={pos} idx={i}"
+                );
+            }
+        }
+
+        // Changing head_dim or rope_theta resets cached entries.
+        table.ensure_configured(64, theta);
+        assert_eq!(table.head_dim(), 64);
+        assert!(table.is_empty());
+        table.ensure_len(4);
+        assert_eq!(table.len(), 4);
+        assert_eq!(table.trig_at(3).0.len(), 32);
+
+        table.ensure_configured(64, 100_000.0);
+        assert!(table.is_empty());
+        assert_eq!(table.rope_theta().to_bits(), 100_000.0f32.to_bits());
+    }
+
+    fn assert_rope_f32_backends_match(
+        input: &[f32],
+        cos_f32: &[f32],
+        sin_f32: &[f32],
+        ref_f64: &[f32],
+        pos: usize,
+    ) {
+        let dim = input.len();
+        let mut scalar_out = input.to_vec();
+        rope_inplace_with_trig_f32_scalar(&mut scalar_out, cos_f32, sin_f32);
+
+        let mut dispatch_out = input.to_vec();
+        rope_inplace_with_trig_f32(&mut dispatch_out, cos_f32, sin_f32);
+
+        for i in 0..dim {
+            assert_eq!(
+                dispatch_out[i].to_bits(),
+                scalar_out[i].to_bits(),
+                "dispatched f32 RoPE bit mismatch dim={dim} pos={pos} idx={i}"
+            );
+            let diff = (dispatch_out[i] - ref_f64[i]).abs();
+            assert!(
+                diff <= 2e-6,
+                "f32 vs f64 RoPE drift too large dim={dim} pos={pos} idx={i}: f32={} f64={} diff={diff}",
+                dispatch_out[i],
+                ref_f64[i]
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                let mut avx2_out = input.to_vec();
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_x86::rope_inplace_with_trig_f32_avx2_fma(&mut avx2_out, cos_f32, sin_f32);
+                }
+                for i in 0..dim {
+                    assert_eq!(
+                        avx2_out[i].to_bits(),
+                        scalar_out[i].to_bits(),
+                        "avx2 RoPE bit mismatch dim={dim} pos={pos} idx={i}"
+                    );
+                }
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                let mut sse_out = input.to_vec();
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_x86::rope_inplace_with_trig_f32_sse41(&mut sse_out, cos_f32, sin_f32);
+                }
+                for i in 0..dim {
+                    assert_eq!(
+                        sse_out[i].to_bits(),
+                        scalar_out[i].to_bits(),
+                        "sse4.1 RoPE bit mismatch dim={dim} pos={pos} idx={i}"
+                    );
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                let mut neon_out = input.to_vec();
+                #[allow(unsafe_code)]
+                unsafe {
+                    simd_aarch64::rope_inplace_with_trig_f32_neon(&mut neon_out, cos_f32, sin_f32);
+                }
+                for i in 0..dim {
+                    assert_eq!(
+                        neon_out[i].to_bits(),
+                        scalar_out[i].to_bits(),
+                        "neon RoPE bit mismatch dim={dim} pos={pos} idx={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rope_inplace_with_trig_f32_matches_f64_reference_and_all_simd_backends() {
+        let mut rng = XorShift64::new(0x0000_0000_709E_F320);
+        let theta = 10_000.0f32;
+
+        // 1. Exhaustive positions 0..1024 for Needle's HEAD_DIM = 48.
+        let dim = 48usize;
+        let inv_freq = compute_rope_inv_freq(dim, theta);
+        let mut ref_cos = vec![0.0f64; dim / 2];
+        let mut ref_sin = vec![0.0f64; dim / 2];
+        let mut table = RopeTableF32::new(dim, theta);
+        table.ensure_len(1024);
+
+        for pos in 0..1024 {
+            let input: Vec<f32> = (0..dim).map(|_| rng.next_f32() * 4.0).collect();
+            let mut ref_f64 = input.clone();
+            fill_rope_trig(pos, &inv_freq, &mut ref_cos, &mut ref_sin);
+            rope_inplace_with_trig(&mut ref_f64, &ref_cos, &ref_sin);
+
+            let (cos_f32, sin_f32) = table.trig_at(pos);
+            assert_rope_f32_backends_match(&input, cos_f32, sin_f32, &ref_f64, pos);
+        }
+
+        // 2. Other even head dims (including SIMD tail lengths) across positions up to 1023.
+        for dim in [2usize, 4, 6, 8, 12, 14, 16, 20, 24, 30, 32, 48, 64, 96, 128] {
+            let inv_freq = compute_rope_inv_freq(dim, theta);
+            let mut ref_cos = vec![0.0f64; dim / 2];
+            let mut ref_sin = vec![0.0f64; dim / 2];
+            let mut cos_f32 = vec![0.0f32; dim / 2];
+            let mut sin_f32 = vec![0.0f32; dim / 2];
+
+            for pos in [0usize, 1, 7, 31, 64, 255, 512, 1023] {
+                let input: Vec<f32> = (0..dim).map(|_| rng.next_f32() * 4.0).collect();
+                let mut ref_f64 = input.clone();
+                fill_rope_trig(pos, &inv_freq, &mut ref_cos, &mut ref_sin);
+                rope_inplace_with_trig(&mut ref_f64, &ref_cos, &ref_sin);
+
+                fill_rope_trig_f32(pos, &inv_freq, &mut cos_f32, &mut sin_f32);
+                assert_rope_f32_backends_match(&input, &cos_f32, &sin_f32, &ref_f64, pos);
             }
         }
     }

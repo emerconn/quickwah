@@ -13,14 +13,17 @@
 use cact_core::cact::{MhcWeights, QMat};
 use cact_core::hada_1024::{HadaMlp1024Scratch, hada_mlp_768_1024};
 use cact_core::kernels::{
-    MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, engram_hash_row, fake_quant8,
-    fill_rope_trig, fma_slice_f32, mhc_finish, mul_sigmoid_slice, qmat_mat, qmat_row_float,
-    qmat_vec, qmat_vec_slice, rms_norm_unscaled, rope_inplace_with_trig, sigmoid, softmax_inplace,
+    MhcStep, QuantizedActivation, RopeTableF32, axpy_f32, engram_hash_row, fake_quant8,
+    fma_slice_f32, mhc_finish, mul_sigmoid_slice, qmat_mat, qmat_row_float, qmat_vec,
+    qmat_vec_slice, rms_norm_unscaled, rope_inplace_with_trig_f32, sigmoid, softmax_inplace,
     zc_rms_norm, zc_rms_norm_inplace,
 };
 use rayon::prelude::*;
 
-use crate::kv_cache::{KvCache, axpy_f32_i8, dot_f32_i8};
+use crate::kv_cache::{
+    KvCache, LayerKvCache, axpy_f32_i8, axpy_f32_i8_6q, dot_i8_i8, dot_i8_i8_6q,
+    quantize_symmetric_i8,
+};
 use crate::model::{MAX_LAYERS, NeedleModel};
 use crate::probe::ProbeAccumulator;
 use crate::tokenizer::{STOP_TOKEN_IDS, THINK_CLOSE_ID, THINK_OPEN_ID};
@@ -151,6 +154,8 @@ pub struct DecoderWorkspace {
     h_norm: Vec<f32>,
     qkvg: Vec<f32>,
     qv: Vec<f32>,
+    q_i8: Vec<i8>,
+    q_scales: Vec<f32>,
     kv: Vec<f32>,
     vv: Vec<f32>,
     attn_out: Vec<f32>,
@@ -165,9 +170,7 @@ pub struct DecoderWorkspace {
     out_vocab: usize,
     quant: QuantizedActivation,
     hada_scratch: HadaMlp1024Scratch,
-    rope_inv_freq: Vec<f64>,
-    rope_cos: Vec<f64>,
-    rope_sin: Vec<f64>,
+    rope: RopeTableF32,
     prefill: PrefillScratch,
 }
 
@@ -189,6 +192,8 @@ impl DecoderWorkspace {
         self.h_norm.resize(d_model, 0.0);
         self.qkvg.resize(qkvg_stride, 0.0);
         self.qv.resize(q_stride, 0.0);
+        self.q_i8.resize(q_stride, 0);
+        self.q_scales.resize(h.num_heads, 0.0);
         self.kv.resize(k_stride, 0.0);
         self.vv.resize(v_stride, 0.0);
         self.attn_out.resize(d_model, 0.0);
@@ -218,12 +223,7 @@ impl DecoderWorkspace {
             self.logits.resize(out_vocab, 0.0);
         }
 
-        let half_qk = h.qk_head_dim / 2;
-        if self.rope_inv_freq.len() != half_qk {
-            self.rope_inv_freq = compute_rope_inv_freq(h.qk_head_dim, h.rope_theta);
-        }
-        self.rope_cos.resize(half_qk, 0.0);
-        self.rope_sin.resize(half_qk, 0.0);
+        self.rope.ensure_configured(h.qk_head_dim, h.rope_theta);
     }
 
     /// Returns the most recently computed output logits (`[out_vocab]`).
@@ -332,11 +332,13 @@ fn decode_step_inner<'ws>(
     cache.tokens.push(token);
     cache.seq_len = pos + 1;
 
-    if ws.scores.len() < pos + 1 {
-        ws.scores.resize(pos + 1, 0.0);
+    let scores_needed = group_rep * (pos + 1);
+    if ws.scores.len() < scores_needed {
+        ws.scores.resize(scores_needed, 0.0);
     }
 
-    fill_rope_trig(pos, &ws.rope_inv_freq, &mut ws.rope_cos, &mut ws.rope_sin);
+    ws.rope.ensure_len(pos + 1);
+    let (rope_cos, rope_sin) = ws.rope.trig_at(pos);
 
     // 1. Input embedding scaled by sqrt(d_model), broadcast across all 4 mHC lanes.
     qmat_row_float(mmap, &archive.embedding, token as usize, &mut ws.x);
@@ -497,13 +499,14 @@ fn decode_step_inner<'ws>(
         for qh in 0..num_heads {
             let slice = &mut ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
             zc_rms_norm_inplace(slice, &blk.q_norm);
-            rope_inplace_with_trig(slice, &ws.rope_cos, &ws.rope_sin);
-            fake_quant8(slice);
+            rope_inplace_with_trig_f32(slice, rope_cos, rope_sin);
+            ws.q_scales[qh] =
+                quantize_symmetric_i8(slice, &mut ws.q_i8[qh * qk_dim..(qh + 1) * qk_dim]);
         }
         for kh in 0..num_kv_heads {
             let k_slice = &mut ws.kv[kh * qk_dim..(kh + 1) * qk_dim];
             zc_rms_norm_inplace(k_slice, &blk.k_norm);
-            rope_inplace_with_trig(k_slice, &ws.rope_cos, &ws.rope_sin);
+            rope_inplace_with_trig_f32(k_slice, rope_cos, rope_sin);
         }
 
         // Quantizes each K head (48) and V head (64) symmetrically to int8 + f32 scale.
@@ -514,22 +517,21 @@ fn decode_step_inner<'ws>(
         let win_len = pos - win_start + 1;
 
         ws.attn_out.fill(0.0);
-        for qh in 0..num_heads {
-            let kh = qh / group_rep;
-            let q_head = &ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
-            for (idx, t) in win_range.clone().enumerate() {
-                let slot = lcache.slot_for(t);
-                let (k_q, k_scale) = lcache.k_head(slot, kh);
-                ws.scores[idx] = dot_f32_i8(q_head, k_q, k_scale) * attn_scale;
-            }
-            softmax_inplace(&mut ws.scores[..win_len]);
-            let out_head = &mut ws.attn_out[qh * v_dim..(qh + 1) * v_dim];
-            for (idx, t) in win_range.clone().enumerate() {
-                let slot = lcache.slot_for(t);
-                let (v_q, v_scale) = lcache.v_head(slot, kh);
-                axpy_f32_i8(out_head, v_q, ws.scores[idx] * v_scale);
-            }
-        }
+        attend_heads_serial(
+            lcache,
+            &ws.q_i8,
+            &ws.q_scales,
+            num_heads,
+            num_kv_heads,
+            group_rep,
+            qk_dim,
+            v_dim,
+            attn_scale,
+            win_range,
+            win_len,
+            &mut ws.scores,
+            &mut ws.attn_out,
+        );
 
         mul_sigmoid_slice(&mut ws.attn_out, gate);
         ws.quant.set(&ws.attn_out, blk.out_proj.group_size);
@@ -717,9 +719,13 @@ fn prefill_chunk<'ws>(
     cache.tokens.extend_from_slice(tokens);
     cache.seq_len = end_pos;
 
-    if ws.scores.len() < end_pos {
-        ws.scores.resize(end_pos, 0.0);
+    let scores_needed = group_rep * end_pos;
+    if ws.scores.len() < scores_needed {
+        ws.scores.resize(scores_needed, 0.0);
     }
+
+    // Hoist f32 (cos, sin) RoPE table precomputation outside the 20-layer loop.
+    ws.rope.ensure_len(end_pos);
 
     ws.prefill.ensure_sized(model, t_len);
 
@@ -931,17 +937,18 @@ fn prefill_chunk<'ws>(
                 &mut ws.vv,
             );
 
-            fill_rope_trig(pos, &ws.rope_inv_freq, &mut ws.rope_cos, &mut ws.rope_sin);
+            let (rope_cos, rope_sin) = ws.rope.trig_at(pos);
             for qh in 0..num_heads {
                 let slice = &mut ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
                 zc_rms_norm_inplace(slice, &blk.q_norm);
-                rope_inplace_with_trig(slice, &ws.rope_cos, &ws.rope_sin);
-                fake_quant8(slice);
+                rope_inplace_with_trig_f32(slice, rope_cos, rope_sin);
+                ws.q_scales[qh] =
+                    quantize_symmetric_i8(slice, &mut ws.q_i8[qh * qk_dim..(qh + 1) * qk_dim]);
             }
             for kh in 0..num_kv_heads {
                 let k_slice = &mut ws.kv[kh * qk_dim..(kh + 1) * qk_dim];
                 zc_rms_norm_inplace(k_slice, &blk.k_norm);
-                rope_inplace_with_trig(k_slice, &ws.rope_cos, &ws.rope_sin);
+                rope_inplace_with_trig_f32(k_slice, rope_cos, rope_sin);
             }
 
             lcache.write_kv(pos, &ws.kv, &ws.vv);
@@ -952,18 +959,48 @@ fn prefill_chunk<'ws>(
 
             let attn_out_t = &mut ws.prefill.attn_out[ti * d_model..(ti + 1) * d_model];
             attn_out_t.fill(0.0);
-            if win_len >= PARALLEL_ATTN_WINDOW_THRESHOLD && rayon::current_num_threads() > 1 {
-                let qv = &ws.qv;
-                let lcache_ref: &crate::kv_cache::LayerKvCache = lcache;
+            if win_len >= PARALLEL_ATTN_WINDOW_THRESHOLD
+                && rayon::current_num_threads() > 1
+                && group_rep == 6
+            {
+                let q_i8 = &ws.q_i8;
+                let q_scales = &ws.q_scales;
+                let lcache_ref: &LayerKvCache = lcache;
+                attn_out_t
+                    .par_chunks_mut(6 * v_dim)
+                    .enumerate()
+                    .for_each_init(
+                        || vec![0.0f32; 6 * win_len],
+                        |scores, (kv_h, out_group)| {
+                            attend_kv_group_6q(
+                                lcache_ref,
+                                kv_h,
+                                &q_i8[kv_h * 6 * qk_dim..(kv_h + 1) * 6 * qk_dim],
+                                &q_scales[kv_h * 6..(kv_h + 1) * 6],
+                                attn_scale,
+                                win_range.clone(),
+                                win_len,
+                                scores,
+                                out_group,
+                            );
+                        },
+                    );
+            } else if win_len >= PARALLEL_ATTN_WINDOW_THRESHOLD && rayon::current_num_threads() > 1
+            {
+                let q_i8 = &ws.q_i8;
+                let q_scales = &ws.q_scales;
+                let lcache_ref: &LayerKvCache = lcache;
                 attn_out_t.par_chunks_mut(v_dim).enumerate().for_each_init(
                     || vec![0.0f32; win_len],
                     |scores, (qh, out_head)| {
                         let kh = qh / group_rep;
-                        let q_head = &qv[qh * qk_dim..(qh + 1) * qk_dim];
+                        let q_head = &q_i8[qh * qk_dim..(qh + 1) * qk_dim];
+                        let q_scale_attn = q_scales[qh] * attn_scale;
                         for (idx, t) in win_range.clone().enumerate() {
                             let slot = lcache_ref.slot_for(t);
                             let (k_q, k_scale) = lcache_ref.k_head(slot, kh);
-                            scores[idx] = dot_f32_i8(q_head, k_q, k_scale) * attn_scale;
+                            scores[idx] =
+                                (dot_i8_i8(q_head, k_q) as f32) * (q_scale_attn * k_scale);
                         }
                         softmax_inplace(&mut scores[..win_len]);
                         for (idx, t) in win_range.clone().enumerate() {
@@ -974,22 +1011,21 @@ fn prefill_chunk<'ws>(
                     },
                 );
             } else {
-                for qh in 0..num_heads {
-                    let kh = qh / group_rep;
-                    let q_head = &ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
-                    for (idx, t) in win_range.clone().enumerate() {
-                        let slot = lcache.slot_for(t);
-                        let (k_q, k_scale) = lcache.k_head(slot, kh);
-                        ws.scores[idx] = dot_f32_i8(q_head, k_q, k_scale) * attn_scale;
-                    }
-                    softmax_inplace(&mut ws.scores[..win_len]);
-                    let out_head = &mut attn_out_t[qh * v_dim..(qh + 1) * v_dim];
-                    for (idx, t) in win_range.clone().enumerate() {
-                        let slot = lcache.slot_for(t);
-                        let (v_q, v_scale) = lcache.v_head(slot, kh);
-                        axpy_f32_i8(out_head, v_q, ws.scores[idx] * v_scale);
-                    }
-                }
+                attend_heads_serial(
+                    lcache,
+                    &ws.q_i8,
+                    &ws.q_scales,
+                    num_heads,
+                    num_kv_heads,
+                    group_rep,
+                    qk_dim,
+                    v_dim,
+                    attn_scale,
+                    win_range,
+                    win_len,
+                    &mut ws.scores,
+                    attn_out_t,
+                );
             }
 
             let gate_t = &qkvg_t[g_off..g_off + d_model];
@@ -1180,6 +1216,131 @@ pub fn generate_greedy(
             let logits = decode_step(model, &active_layers, cache, next_token, true, ws)?
                 .ok_or(NeedleError::EmptyPrompt)?;
             next_token = argmax(logits);
+        }
+    }
+}
+
+/// Computes 6:1 GQA causal attention for one KV head (`kv_h`) and its 6 grouped query heads:
+/// single pass over `k_q` (1 K load -> 6 exact `i8 × i8 -> i32` dot products), 6 softmaxes,
+/// and single pass over `v_q` (1 SIMD `i8 -> f32` V load -> 6 `f32` accumulators).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn attend_kv_group_6q(
+    lcache: &LayerKvCache,
+    kv_h: usize,
+    q6: &[i8],
+    q6_scales: &[f32],
+    attn_scale: f32,
+    win_range: std::ops::RangeInclusive<usize>,
+    win_len: usize,
+    scores: &mut [f32],
+    out_group: &mut [f32],
+) {
+    let q_scale_attn = [
+        q6_scales[0] * attn_scale,
+        q6_scales[1] * attn_scale,
+        q6_scales[2] * attn_scale,
+        q6_scales[3] * attn_scale,
+        q6_scales[4] * attn_scale,
+        q6_scales[5] * attn_scale,
+    ];
+
+    let (s0, rest) = scores[..6 * win_len].split_at_mut(win_len);
+    let (s1, rest) = rest.split_at_mut(win_len);
+    let (s2, rest) = rest.split_at_mut(win_len);
+    let (s3, rest) = rest.split_at_mut(win_len);
+    let (s4, s5) = rest.split_at_mut(win_len);
+
+    for (idx, t) in win_range.clone().enumerate() {
+        let slot = lcache.slot_for(t);
+        let (k_q, k_scale) = lcache.k_head(slot, kv_h);
+        let dots = dot_i8_i8_6q(q6, k_q);
+        s0[idx] = (dots[0] as f32) * (q_scale_attn[0] * k_scale);
+        s1[idx] = (dots[1] as f32) * (q_scale_attn[1] * k_scale);
+        s2[idx] = (dots[2] as f32) * (q_scale_attn[2] * k_scale);
+        s3[idx] = (dots[3] as f32) * (q_scale_attn[3] * k_scale);
+        s4[idx] = (dots[4] as f32) * (q_scale_attn[4] * k_scale);
+        s5[idx] = (dots[5] as f32) * (q_scale_attn[5] * k_scale);
+    }
+
+    softmax_inplace(s0);
+    softmax_inplace(s1);
+    softmax_inplace(s2);
+    softmax_inplace(s3);
+    softmax_inplace(s4);
+    softmax_inplace(s5);
+
+    for (idx, t) in win_range.enumerate() {
+        let slot = lcache.slot_for(t);
+        let (v_q, v_scale) = lcache.v_head(slot, kv_h);
+        axpy_f32_i8_6q(
+            out_group,
+            v_q,
+            [
+                s0[idx] * v_scale,
+                s1[idx] * v_scale,
+                s2[idx] * v_scale,
+                s3[idx] * v_scale,
+                s4[idx] * v_scale,
+                s5[idx] * v_scale,
+            ],
+        );
+    }
+}
+
+/// Computes causal GQA attention across all query heads serially (grouped 6:1 when `group_rep == 6`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn attend_heads_serial(
+    lcache: &LayerKvCache,
+    q_i8: &[i8],
+    q_scales: &[f32],
+    num_heads: usize,
+    num_kv_heads: usize,
+    group_rep: usize,
+    qk_dim: usize,
+    v_dim: usize,
+    attn_scale: f32,
+    win_range: std::ops::RangeInclusive<usize>,
+    win_len: usize,
+    scores: &mut [f32],
+    attn_out: &mut [f32],
+) {
+    if group_rep == 6 {
+        let q_group_stride = 6 * qk_dim;
+        let out_group_stride = 6 * v_dim;
+        for kv_h in 0..num_kv_heads {
+            attend_kv_group_6q(
+                lcache,
+                kv_h,
+                &q_i8[kv_h * q_group_stride..(kv_h + 1) * q_group_stride],
+                &q_scales[kv_h * 6..(kv_h + 1) * 6],
+                attn_scale,
+                win_range.clone(),
+                win_len,
+                scores,
+                &mut attn_out[kv_h * out_group_stride..(kv_h + 1) * out_group_stride],
+            );
+        }
+        return;
+    }
+
+    for qh in 0..num_heads {
+        let kh = qh / group_rep;
+        let q_head = &q_i8[qh * qk_dim..(qh + 1) * qk_dim];
+        let q_scale_attn = q_scales[qh] * attn_scale;
+        let sc = &mut scores[..win_len];
+        for (idx, t) in win_range.clone().enumerate() {
+            let slot = lcache.slot_for(t);
+            let (k_q, k_scale) = lcache.k_head(slot, kh);
+            sc[idx] = (dot_i8_i8(q_head, k_q) as f32) * (q_scale_attn * k_scale);
+        }
+        softmax_inplace(sc);
+        let out_head = &mut attn_out[qh * v_dim..(qh + 1) * v_dim];
+        for (idx, t) in win_range.clone().enumerate() {
+            let slot = lcache.slot_for(t);
+            let (v_q, v_scale) = lcache.v_head(slot, kh);
+            axpy_f32_i8(out_head, v_q, sc[idx] * v_scale);
         }
     }
 }

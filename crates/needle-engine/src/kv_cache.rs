@@ -8,7 +8,8 @@
 
 use std::ops::RangeInclusive;
 
-use cact_core::kernels::round_away_from_zero;
+#[path = "kv_simd.rs"]
+mod kv_simd;
 
 use crate::model::NeedleModel;
 
@@ -21,24 +22,22 @@ const INITIAL_ALLOC_SLOTS: usize = 256;
 /// `f32::from(dst[i]) * scale`.
 #[inline]
 pub fn quantize_symmetric_i8(src: &[f32], dst: &mut [i8]) -> f32 {
-    debug_assert_eq!(src.len(), dst.len());
-    let mut mx = 0.0f32;
-    for &v in src {
-        let av = v.abs();
-        if av > mx {
-            mx = av;
-        }
-    }
-    if mx == 0.0 {
-        dst.fill(0);
-        return 0.0;
-    }
-    let scale = mx / 127.0;
-    let inv_scale = 1.0 / scale;
-    for (out, &v) in dst.iter_mut().zip(src.iter()) {
-        *out = round_away_from_zero(v * inv_scale).clamp(-127.0, 127.0) as i8;
-    }
-    scale
+    kv_simd::quantize_symmetric_i8(src, dst)
+}
+
+/// Computes the exact signed `i8 * i8 -> i32` dot product over the full `[-128, 127]` range.
+#[inline]
+#[must_use]
+pub fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
+    kv_simd::dot_i8_i8(a, b)
+}
+
+/// Computes 6 grouped exact signed `i8 * i8 -> i32` dot products (`q6[h * dim..(h + 1) * dim] · k`)
+/// with a single SIMD load of `k` (`q6.len() == 6 * k.len()`).
+#[inline]
+#[must_use]
+pub fn dot_i8_i8_6q(q6: &[i8], k: &[i8]) -> [i32; 6] {
+    kv_simd::dot_i8_i8_6q(q6, k)
 }
 
 /// Computes `k_scale * sum_i(q[i] * f32::from(k_q[i]))`.
@@ -70,10 +69,14 @@ pub fn dot_f32_i8(q: &[f32], k_q: &[i8], k_scale: f32) -> f32 {
 /// Computes `dst[i] += weight_times_scale * f32::from(v_q[i])`.
 #[inline]
 pub fn axpy_f32_i8(dst: &mut [f32], v_q: &[i8], weight_times_scale: f32) {
-    debug_assert_eq!(dst.len(), v_q.len());
-    for (d, &v) in dst.iter_mut().zip(v_q.iter()) {
-        *d += weight_times_scale * f32::from(v);
-    }
+    kv_simd::axpy_f32_i8(dst, v_q, weight_times_scale);
+}
+
+/// Computes 6 grouped `dst6[h * dim + i] += weights_times_scale[h] * f32::from(v_q[i])`
+/// with a single SIMD `i8 -> f32` load of `v_q` (`dst6.len() == 6 * v_q.len()`).
+#[inline]
+pub fn axpy_f32_i8_6q(dst6: &mut [f32], v_q: &[i8], weights_times_scale: [f32; 6]) {
+    kv_simd::axpy_f32_i8_6q(dst6, v_q, weights_times_scale);
 }
 
 /// Per-layer symmetric int8 KV cache and 3-tap causal Q/K/V conv ring buffers.
@@ -589,6 +592,339 @@ mod tests {
             let (kq, ksc) = layer.k_head(0, 0);
             let val = f32::from(kq[0]) * ksc;
             assert!((val - 1.0).abs() < 1e-4, "layer {l} val={val}");
+        }
+    }
+
+    fn lcg_next(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+
+    fn ulp_distance(a: f32, b: f32) -> u32 {
+        if a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0) {
+            return 0;
+        }
+        assert!(a.is_finite() && b.is_finite(), "non-finite: a={a}, b={b}");
+        let to_ordered = |x: f32| -> i32 {
+            let bits = x.to_bits().cast_signed();
+            if bits < 0 { i32::MIN - bits } else { bits }
+        };
+        to_ordered(a).abs_diff(to_ordered(b))
+    }
+
+    #[test]
+    fn quantize_symmetric_i8_matches_scalar_all_backends() {
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 48, 64, 73] {
+            let src: Vec<f32> = (0..len)
+                .map(|i| {
+                    let r = (lcg_next(&mut rng) >> 40) as f32 / ((1u64 << 24) as f32);
+                    if i % 11 == 0 {
+                        0.0
+                    } else if i % 13 == 0 {
+                        -0.0
+                    } else {
+                        (r * 2.0 - 1.0) * 5.25
+                    }
+                })
+                .collect();
+
+            let mut ref_dst = vec![0i8; len];
+            let ref_scale = kv_simd::quantize_symmetric_i8_scalar(&src, &mut ref_dst);
+
+            let mut disp_dst = vec![0i8; len];
+            let disp_scale = quantize_symmetric_i8(&src, &mut disp_dst);
+            assert_eq!(disp_scale.to_bits(), ref_scale.to_bits(), "len={len}");
+            assert_eq!(disp_dst, ref_dst, "len={len}");
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut dst = vec![0i8; len];
+                    #[allow(unsafe_code)]
+                    let sc =
+                        unsafe { kv_simd::simd_x86::quantize_symmetric_i8_avx2(&src, &mut dst) };
+                    assert_eq!(sc.to_bits(), ref_scale.to_bits(), "avx2 len={len}");
+                    assert_eq!(dst, ref_dst, "avx2 len={len}");
+                }
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    let mut dst = vec![0i8; len];
+                    #[allow(unsafe_code)]
+                    let sc =
+                        unsafe { kv_simd::simd_x86::quantize_symmetric_i8_sse41(&src, &mut dst) };
+                    assert_eq!(sc.to_bits(), ref_scale.to_bits(), "sse41 len={len}");
+                    assert_eq!(dst, ref_dst, "sse41 len={len}");
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("neon") {
+                    let mut dst = vec![0i8; len];
+                    #[allow(unsafe_code)]
+                    let sc = unsafe {
+                        kv_simd::simd_aarch64::quantize_symmetric_i8_neon(&src, &mut dst)
+                    };
+                    assert_eq!(sc.to_bits(), ref_scale.to_bits(), "neon len={len}");
+                    assert_eq!(dst, ref_dst, "neon len={len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dot_i8_i8_and_6q_exact_all_backends_including_min_i8() {
+        let mut rng = 0xdead_beef_cafe_babeu64;
+        for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 47, 48, 49, 64, 128] {
+            let k: Vec<i8> = (0..len)
+                .map(|i| match i % 7 {
+                    0 => i8::MIN,
+                    1 => -127,
+                    2 => 127,
+                    3 => 0,
+                    _ => (lcg_next(&mut rng) >> 56) as i8,
+                })
+                .collect();
+            let q6: Vec<i8> = (0..6 * len)
+                .map(|i| match i % 9 {
+                    0 => i8::MIN,
+                    1 => -127,
+                    2 => 127,
+                    3 => 0,
+                    _ => (lcg_next(&mut rng) >> 56) as i8,
+                })
+                .collect();
+
+            let ref_single = kv_simd::dot_i8_i8_scalar(&q6[..len], &k);
+            let ref_6q = kv_simd::dot_i8_i8_6q_scalar(&q6, &k);
+            assert_eq!(ref_6q[0], ref_single, "len={len}");
+
+            assert_eq!(dot_i8_i8(&q6[..len], &k), ref_single, "dispatch len={len}");
+            assert_eq!(dot_i8_i8_6q(&q6, &k), ref_6q, "dispatch 6q len={len}");
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        assert_eq!(
+                            kv_simd::simd_x86::dot_i8_i8_avx2(&q6[..len], &k),
+                            ref_single,
+                            "avx2 len={len}"
+                        );
+                        assert_eq!(
+                            kv_simd::simd_x86::dot_i8_i8_6q_avx2(&q6, &k),
+                            ref_6q,
+                            "avx2 6q len={len}"
+                        );
+                    }
+                }
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        assert_eq!(
+                            kv_simd::simd_x86::dot_i8_i8_sse41(&q6[..len], &k),
+                            ref_single,
+                            "sse41 len={len}"
+                        );
+                        assert_eq!(
+                            kv_simd::simd_x86::dot_i8_i8_6q_sse41(&q6, &k),
+                            ref_6q,
+                            "sse41 6q len={len}"
+                        );
+                    }
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        assert_eq!(
+                            kv_simd::simd_aarch64::dot_i8_i8_dotprod(&q6[..len], &k),
+                            ref_single,
+                            "dotprod len={len}"
+                        );
+                        assert_eq!(
+                            kv_simd::simd_aarch64::dot_i8_i8_6q_dotprod(&q6, &k),
+                            ref_6q,
+                            "dotprod 6q len={len}"
+                        );
+                    }
+                }
+                if std::arch::is_aarch64_feature_detected!("neon") {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        assert_eq!(
+                            kv_simd::simd_aarch64::dot_i8_i8_neon(&q6[..len], &k),
+                            ref_single,
+                            "neon len={len}"
+                        );
+                        assert_eq!(
+                            kv_simd::simd_aarch64::dot_i8_i8_6q_neon(&q6, &k),
+                            ref_6q,
+                            "neon 6q len={len}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // All -128 * -128 stress case at HEAD_DIM = 48.
+        let min_k = [-128i8; 48];
+        let min_q6 = [-128i8; 6 * 48];
+        let expected = 48 * 128 * 128;
+        assert_eq!(dot_i8_i8(&min_q6[..48], &min_k), expected);
+        assert_eq!(dot_i8_i8_6q(&min_q6, &min_k), [expected; 6]);
+    }
+
+    #[test]
+    fn quantized_qk_dot_matches_fake_quant_within_1_ulp() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        for trial in 0..64 {
+            let mut q_f32 = [0.0f32; 48];
+            let mut k_f32 = [0.0f32; 48];
+            for i in 0..48 {
+                let rq = (lcg_next(&mut rng) >> 40) as f32 / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                let rk = (lcg_next(&mut rng) >> 40) as f32 / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                q_f32[i] = rq * (1.0 + (trial % 7) as f32);
+                k_f32[i] = rk * (0.5 + (trial % 5) as f32);
+            }
+
+            let mut q_i8 = [0i8; 48];
+            let mut k_i8 = [0i8; 48];
+            let q_scale = quantize_symmetric_i8(&q_f32, &mut q_i8);
+            let k_scale = quantize_symmetric_i8(&k_f32, &mut k_i8);
+
+            let mut q_fq = q_f32;
+            fake_quant8(&mut q_fq);
+
+            // Exact integer dot scaled once vs exact f64 reference (q_i8 · k_i8) * q_scale * k_scale.
+            let int_dot = dot_i8_i8(&q_i8, &k_i8);
+            let exact_f32 = (int_dot as f32) * (q_scale * k_scale);
+            let exact_f64_ref =
+                (f64::from(int_dot) * f64::from(q_scale) * f64::from(k_scale)) as f32;
+            let ulps = ulp_distance(exact_f32, exact_f64_ref);
+            assert!(
+                ulps <= 1,
+                "trial {trial}: exact_f32={exact_f32}, exact_f64_ref={exact_f64_ref}, ulps={ulps}"
+            );
+
+            // Also verify close agreement against float dot_f32_i8(q_fake_quant_f32, k_i8, k_scale).
+            let fq_dot = dot_f32_i8(&q_fq, &k_i8, k_scale);
+            let abs_sum: f32 = q_fq
+                .iter()
+                .zip(k_i8.iter())
+                .map(|(&qf, &ki)| qf.abs() * f32::from(ki).abs())
+                .sum::<f32>()
+                * k_scale;
+            let tol = abs_sum * 1e-5 + 1e-6;
+            assert!(
+                (exact_f32 - fq_dot).abs() <= tol,
+                "trial {trial}: exact_f32={exact_f32}, fq_dot={fq_dot}, tol={tol}"
+            );
+        }
+
+        // With exact power-of-two scales (no per-element f32 rounding in q_fq),
+        // (q_i8 · k_i8) * (q_scale * k_scale) matches f64-accumulated q_fq · k_i8 * k_scale within 1 ULP.
+        let mut q_pow2 = [0.0f32; 48];
+        let mut k_pow2 = [0.0f32; 48];
+        for i in 0..48 {
+            q_pow2[i] = ((i as f32) * 5.0 - 127.0) * 0.0625;
+            k_pow2[i] = ((i as f32) * 3.0 - 70.0) * 0.125;
+        }
+        q_pow2[0] = 127.0 * 0.0625; // forces exact q_scale = 0.0625 (2^-4)
+        k_pow2[0] = 127.0 * 0.125; // forces exact k_scale = 0.125 (2^-3)
+        let mut q_i8 = [0i8; 48];
+        let mut k_i8 = [0i8; 48];
+        let q_scale = quantize_symmetric_i8(&q_pow2, &mut q_i8);
+        let k_scale = quantize_symmetric_i8(&k_pow2, &mut k_i8);
+        let mut q_fq = q_pow2;
+        fake_quant8(&mut q_fq);
+        let exact_f32 = (dot_i8_i8(&q_i8, &k_i8) as f32) * (q_scale * k_scale);
+        let ref_f32 = (q_fq
+            .iter()
+            .zip(k_i8.iter())
+            .map(|(&qf, &ki)| f64::from(qf) * f64::from(ki))
+            .sum::<f64>()
+            * f64::from(k_scale)) as f32;
+        assert!(
+            ulp_distance(exact_f32, ref_f32) <= 1,
+            "pow2 exact_f32={exact_f32}, ref_f32={ref_f32}"
+        );
+    }
+
+    #[test]
+    fn axpy_f32_i8_and_6q_match_scalar_bit_exact_all_backends() {
+        let mut rng = 0xfeed_face_0123_4567u64;
+        let weights = [0.125f32, -0.375, 0.0, 0.5, -0.0625, 0.25];
+        for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 48, 64, 73] {
+            let v_q: Vec<i8> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => i8::MIN,
+                    1 => -127,
+                    2 => 127,
+                    _ => (lcg_next(&mut rng) >> 56) as i8,
+                })
+                .collect();
+            let init6: Vec<f32> = (0..6 * len)
+                .map(|_| (lcg_next(&mut rng) >> 40) as f32 / ((1u64 << 24) as f32) * 2.0 - 1.0)
+                .collect();
+
+            let mut ref_single = init6[..len].to_vec();
+            kv_simd::axpy_f32_i8_scalar(&mut ref_single, &v_q, weights[0]);
+            let mut ref_6q = init6.clone();
+            kv_simd::axpy_f32_i8_6q_scalar(&mut ref_6q, &v_q, weights);
+            assert_eq!(ref_6q[..len], ref_single, "len={len}");
+
+            let mut disp_single = init6[..len].to_vec();
+            axpy_f32_i8(&mut disp_single, &v_q, weights[0]);
+            assert_eq!(disp_single, ref_single, "dispatch single len={len}");
+
+            let mut disp_6q = init6.clone();
+            axpy_f32_i8_6q(&mut disp_6q, &v_q, weights);
+            assert_eq!(disp_6q, ref_6q, "dispatch 6q len={len}");
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut s = init6[..len].to_vec();
+                    let mut g = init6.clone();
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        kv_simd::simd_x86::axpy_f32_i8_avx2(&mut s, &v_q, weights[0]);
+                        kv_simd::simd_x86::axpy_f32_i8_6q_avx2(&mut g, &v_q, weights);
+                    }
+                    assert_eq!(s, ref_single, "avx2 single len={len}");
+                    assert_eq!(g, ref_6q, "avx2 6q len={len}");
+                }
+                if std::arch::is_x86_feature_detected!("sse4.1") {
+                    let mut s = init6[..len].to_vec();
+                    let mut g = init6.clone();
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        kv_simd::simd_x86::axpy_f32_i8_sse41(&mut s, &v_q, weights[0]);
+                        kv_simd::simd_x86::axpy_f32_i8_6q_sse41(&mut g, &v_q, weights);
+                    }
+                    assert_eq!(s, ref_single, "sse41 single len={len}");
+                    assert_eq!(g, ref_6q, "sse41 6q len={len}");
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("neon") {
+                    let mut s = init6[..len].to_vec();
+                    let mut g = init6.clone();
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        kv_simd::simd_aarch64::axpy_f32_i8_neon(&mut s, &v_q, weights[0]);
+                        kv_simd::simd_aarch64::axpy_f32_i8_6q_neon(&mut g, &v_q, weights);
+                    }
+                    assert_eq!(s, ref_single, "neon single len={len}");
+                    assert_eq!(g, ref_6q, "neon 6q len={len}");
+                }
+            }
         }
     }
 }
