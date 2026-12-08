@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use needle_engine::decoder::{decode_step, prefill_inner};
 use needle_engine::prompt::{
     ToolCall, format_single_turn_prompt, normalize_openai_tools, parse_response,
 };
@@ -12,7 +13,8 @@ use needle_engine::tokenizer::{
     TOOL_RESULT_CLOSE_ID, TOOL_RESULT_OPEN_ID, TOOLS_CLOSE_ID, TOOLS_OPEN_ID, UNK_ID,
 };
 use needle_engine::{
-    GenerateOptions, NeedleModel, TokenGrammarMask, ToolCallGrammar, argmax, generate_constrained,
+    GenerateOptions, GenerateOutput, NeedleModel, ProbeAccumulator, TokenGrammarMask,
+    ToolCallGrammar, argmax, generate_constrained, generate_constrained_with_probe,
 };
 use serde_json::{Value, json};
 
@@ -735,4 +737,491 @@ fn real_needle3_constrained_generation_across_ladder_depths_if_present() {
             }
         }
     }
+}
+
+#[test]
+fn peek_and_drain_forced_tokens_handle_singletons_root_complete_and_bounds() {
+    let tok = make_synthetic_tokenizer();
+    let vocab_size = tok.vocab_size();
+
+    // Schema with a unique `const` string value `"xyz"` and a boolean `true` const so we have
+    // byte sequences with no overlapping multi-byte BPE pieces in the synthetic tokenizer.
+    let tools = vec![json!({
+        "name": "z_op",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "k": {"const": true}
+            },
+            "required": ["k"]
+        }
+    })];
+    let grammar = ToolCallGrammar::from_tools(&tools).unwrap();
+    let mask = TokenGrammarMask::new(&tok, grammar.clone());
+
+    // 1. Initial state allows `[`, `[{`, whitespace -> NOT forced.
+    let mut st = grammar.initial_state();
+    assert!(!st.is_root_complete());
+    assert_eq!(mask.peek_forced_token(&st, vocab_size), None);
+
+    // 2. Inside `"k":t` -> remaining bytes of `true` are `r`, `u`, `e` (each has popcount == 1
+    //    in the synthetic vocab: only single-byte pieces `r`, `u`, `e` exist).
+    assert!(st.advance_bytes(br#"[{"name":"z_op","arguments":{"k":t"#));
+    let expected_r = mask.peek_forced_token(&st, vocab_size);
+    assert!(expected_r.is_some(), "expected singleton token for 'r'");
+    assert_eq!(tok.decode(&[expected_r.unwrap()]), "r");
+
+    // Draining up to 2 tokens respects `max_tokens`.
+    let mut st_capped = st.clone();
+    let capped = mask.drain_forced_tokens(&mut st_capped, vocab_size, 2);
+    assert_eq!(tok.decode(&capped), "ru");
+
+    // Draining without cap drains `r`, `u`, `e` and stops before `}` (where whitespace is allowed).
+    let drained = mask.drain_forced_tokens(&mut st, vocab_size, 16);
+    assert_eq!(tok.decode(&drained), "rue");
+    assert_eq!(mask.peek_forced_token(&st, vocab_size), None);
+
+    // 3. Respects `out_vocab` bound: if `out_vocab` excludes the matching byte token, returns None.
+    let mut st_bound = grammar.initial_state();
+    assert!(st_bound.advance_bytes(br#"[{"name":"z_op","arguments":{"k":t"#));
+    assert_eq!(mask.peek_forced_token(&st_bound, 16), None);
+
+    // 4. After closing root `]`, `is_root_complete()` is true and `peek_forced_token` returns
+    //    `TOOL_CALL_CLOSE_ID` (even though trailing whitespace is allowed by `advance_byte`).
+    assert!(st.advance_bytes(b"}}]"));
+    assert!(st.is_root_complete());
+    assert_eq!(
+        mask.peek_forced_token(&st, vocab_size),
+        Some(TOOL_CALL_CLOSE_ID)
+    );
+    assert_eq!(
+        mask.drain_forced_tokens(&mut st, vocab_size, 16),
+        vec![TOOL_CALL_CLOSE_ID]
+    );
+    // Out-of-bounds `out_vocab` <= TOOL_CALL_CLOSE_ID returns None.
+    assert_eq!(
+        mask.peek_forced_token(&st, TOOL_CALL_CLOSE_ID as usize),
+        None
+    );
+}
+
+/// Reference pre-#160 sequential constrained decoder (one `decode_step` per token, no
+/// fast-forwarding and no terminal short-circuiting) for bit-exact parity testing.
+#[allow(clippy::too_many_lines)]
+fn reference_sequential_generate_constrained(
+    model: &NeedleModel,
+    prompt_tokens: &[u32],
+    opts: &GenerateOptions,
+    grammar: Option<&TokenGrammarMask>,
+    cache: &mut needle_engine::KvCache,
+    ws: &mut needle_engine::DecoderWorkspace,
+) -> GenerateOutput {
+    let active_layers = model.active_layers(opts.depth).expect("active layers");
+    let mut generated = Vec::new();
+    let mut grammar_state = None;
+    let mut masked_logits = Vec::with_capacity(model.out_vocab());
+    let mut in_think = false;
+    let mut think_tokens = 0usize;
+    let mut just_closed_think = false;
+
+    let select = |logits: &[f32],
+                  st: Option<&needle_engine::GrammarState>,
+                  in_think_now: bool,
+                  think_count: usize,
+                  closed_think_now: bool,
+                  buf: &mut Vec<f32>|
+     -> u32 {
+        if closed_think_now && opts.force_tool_call_after_think && grammar.is_some() {
+            return TOOL_CALL_OPEN_ID;
+        }
+        if in_think_now && opts.max_think_tokens.is_some_and(|cap| think_count >= cap) {
+            return THINK_CLOSE_ID;
+        }
+        if let (Some(mask), Some(state)) = (grammar, st) {
+            buf.clear();
+            buf.extend_from_slice(logits);
+            mask.mask_logits(state, buf);
+            argmax(buf)
+        } else {
+            argmax(logits)
+        }
+    };
+
+    let update = |tok: u32,
+                  st: &mut Option<needle_engine::GrammarState>,
+                  in_think_now: &mut bool,
+                  think_count: &mut usize,
+                  closed_think_now: &mut bool| {
+        *closed_think_now = false;
+        if tok == THINK_OPEN_ID {
+            *in_think_now = true;
+            *think_count = 0;
+        } else if tok == THINK_CLOSE_ID {
+            *in_think_now = false;
+            *closed_think_now = true;
+        } else if *in_think_now {
+            *think_count += 1;
+        }
+
+        if tok == TOOL_CALL_OPEN_ID {
+            if let Some(mask) = grammar {
+                *st = Some(mask.grammar().initial_state());
+            }
+        } else if let (Some(mask), Some(state)) = (grammar, st.as_mut()) {
+            if tok == TOOL_CALL_CLOSE_ID {
+                *st = None;
+            } else {
+                assert!(mask.advance_token(state, tok));
+            }
+        }
+    };
+
+    let mut next_token = if let Some(first) = opts.forced_first_token {
+        prefill_inner(model, &active_layers, cache, prompt_tokens, false, ws).expect("prefill");
+        if opts.stop_tokens.contains(&first) {
+            return GenerateOutput {
+                tokens: generated,
+                stop_token: Some(first),
+            };
+        }
+        generated.push(first);
+        update(
+            first,
+            &mut grammar_state,
+            &mut in_think,
+            &mut think_tokens,
+            &mut just_closed_think,
+        );
+        if generated.len() >= opts.max_new_tokens {
+            return GenerateOutput {
+                tokens: generated,
+                stop_token: None,
+            };
+        }
+        let logits = decode_step(model, &active_layers, cache, first, true, ws)
+            .expect("decode")
+            .expect("logits");
+        select(
+            logits,
+            grammar_state.as_ref(),
+            in_think,
+            think_tokens,
+            just_closed_think,
+            &mut masked_logits,
+        )
+    } else {
+        let logits = prefill_inner(model, &active_layers, cache, prompt_tokens, true, ws)
+            .expect("prefill")
+            .expect("logits");
+        select(
+            logits,
+            grammar_state.as_ref(),
+            in_think,
+            think_tokens,
+            just_closed_think,
+            &mut masked_logits,
+        )
+    };
+
+    loop {
+        if opts.stop_tokens.contains(&next_token) {
+            return GenerateOutput {
+                tokens: generated,
+                stop_token: Some(next_token),
+            };
+        }
+        generated.push(next_token);
+        let closed_forced = next_token == TOOL_CALL_CLOSE_ID
+            && opts.force_tool_call_after_think
+            && grammar.is_some();
+        update(
+            next_token,
+            &mut grammar_state,
+            &mut in_think,
+            &mut think_tokens,
+            &mut just_closed_think,
+        );
+        if closed_forced {
+            return GenerateOutput {
+                tokens: generated,
+                stop_token: Some(TOOL_CALL_CLOSE_ID),
+            };
+        }
+        if generated.len() >= opts.max_new_tokens {
+            return GenerateOutput {
+                tokens: generated,
+                stop_token: None,
+            };
+        }
+        let logits = decode_step(model, &active_layers, cache, next_token, true, ws)
+            .expect("decode")
+            .expect("logits");
+        next_token = select(
+            logits,
+            grammar_state.as_ref(),
+            in_think,
+            think_tokens,
+            just_closed_think,
+            &mut masked_logits,
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fast_forward_matches_sequential_bit_exact_on_ha_assist_multi_if_present() {
+    let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");
+    if !model_path.is_file() {
+        return;
+    }
+
+    let model = NeedleModel::from_file(&model_path).expect("load models/needle3.cact");
+    let ha_assist_tools = vec![
+        json!({
+            "name": "hass_turn_on",
+            "description": "Turn on a device or area in Home Assistant",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "area_name": {"type": "string"},
+                    "name": {"type": "string"},
+                    "domain": {"type": "string", "enum": ["light", "switch", "fan", "cover"]}
+                },
+                "required": ["area_name"]
+            }
+        }),
+        json!({
+            "name": "hass_turn_off",
+            "description": "Turn off a device or area in Home Assistant",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "area_name": {"type": "string"},
+                    "name": {"type": "string"},
+                    "domain": {"type": "string", "enum": ["light", "switch", "fan", "cover"]}
+                },
+                "required": ["area_name"]
+            }
+        }),
+        json!({
+            "name": "hass_light_set",
+            "description": "Set brightness or color of lights",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "area_name": {"type": "string"},
+                    "brightness": {"type": "integer"},
+                    "color": {"type": "string"}
+                },
+                "required": ["area_name"]
+            }
+        }),
+        json!({
+            "name": "hass_climate_set_temperature",
+            "description": "Set target temperature on a thermostat",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "area_name": {"type": "string"},
+                    "temperature": {"type": "number"},
+                    "unit": {"type": "string", "enum": ["F", "C"]}
+                },
+                "required": ["area_name", "temperature"]
+            }
+        }),
+        json!({
+            "name": "hass_timer_start",
+            "description": "Start a countdown timer",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "hours": {"type": "integer"},
+                    "minutes": {"type": "integer"},
+                    "seconds": {"type": "integer"},
+                    "name": {"type": "string"}
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "hass_get_state",
+            "description": "Query current state of a device or sensor",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "area_name": {"type": "string"},
+                    "name": {"type": "string"}
+                },
+                "required": []
+            }
+        }),
+    ];
+
+    let grammar = ToolCallGrammar::from_tools(&ha_assist_tools).expect("compile grammar");
+    let mask = TokenGrammarMask::new(model.tokenizer(), grammar);
+    let prompt = format_single_turn_prompt(
+        Some("date: 2026-09-18 Fri 09:41"),
+        &ha_assist_tools,
+        "set the living room thermostat to 70 degrees fahrenheit",
+    )
+    .expect("format prompt");
+    let prompt_tokens = model.tokenizer().encode_prompt(&prompt);
+    let mut ws = model.new_workspace();
+
+    // 1. Default mode (`force_tool_call_after_think = false`): bit-exact tokens, stop_token,
+    //    KV cache sequence length & token history, and streaming probe confidence.
+    for depth in [8usize, 12] {
+        let opts = GenerateOptions {
+            depth,
+            max_new_tokens: 128,
+            ..GenerateOptions::default()
+        };
+        let mut cache_seq = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 128);
+        let out_seq = reference_sequential_generate_constrained(
+            &model,
+            &prompt_tokens,
+            &opts,
+            Some(&mask),
+            &mut cache_seq,
+            &mut ws,
+        );
+
+        let mut cache_ff = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 128);
+        let mut probe_acc = ProbeAccumulator::new(&model, depth).expect("probe acc");
+        let out_ff = generate_constrained_with_probe(
+            &model,
+            &prompt_tokens,
+            &opts,
+            Some(&mask),
+            &mut cache_ff,
+            probe_acc.as_mut(),
+            &mut ws,
+        )
+        .expect("fast-forward generate");
+
+        assert_eq!(
+            out_ff, out_seq,
+            "depth {depth}: default mode token/stop parity mismatch"
+        );
+        assert_eq!(
+            cache_ff.seq_len(),
+            cache_seq.seq_len(),
+            "depth {depth}: KV cache seq_len must match when force_tool_call_after_think=false"
+        );
+        assert_eq!(
+            cache_ff.tokens(),
+            cache_seq.tokens(),
+            "depth {depth}: KV cache token history must match"
+        );
+        if let Some(acc) = probe_acc {
+            let probe_out = acc.finalize(&model).expect("finalize probe");
+            assert!(probe_out.confidence.is_some());
+        }
+    }
+
+    // 2. Production agent mode (`force_tool_call_after_think = true`, `max_think_tokens = Some(4)`):
+    //    exercises `max_think_tokens` -> `</think>` -> `<tool_call>` chaining AND terminal
+    //    `</tool_call>` short-circuiting (0 extra forward passes after root `]`).
+    let opts_forced = GenerateOptions {
+        depth: 12,
+        max_new_tokens: 128,
+        max_think_tokens: Some(4),
+        force_tool_call_after_think: true,
+        ..GenerateOptions::default()
+    };
+    let mut cache_seq = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 128);
+    let out_seq = reference_sequential_generate_constrained(
+        &model,
+        &prompt_tokens,
+        &opts_forced,
+        Some(&mask),
+        &mut cache_seq,
+        &mut ws,
+    );
+
+    let mut cache_ff = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 128);
+    let out_ff = generate_constrained(
+        &model,
+        &prompt_tokens,
+        &opts_forced,
+        Some(&mask),
+        &mut cache_ff,
+        &mut ws,
+    )
+    .expect("fast-forward forced generate");
+
+    assert_eq!(out_ff, out_seq, "forced mode token/stop parity mismatch");
+    assert_eq!(out_ff.stop_token, Some(TOOL_CALL_CLOSE_ID));
+    assert_eq!(out_ff.tokens.last().copied(), Some(TOOL_CALL_CLOSE_ID));
+    // Skipping the redundant forward pass on root `]` means cache_ff processed 1 fewer token.
+    assert_eq!(
+        cache_ff.seq_len() + 1,
+        cache_seq.seq_len(),
+        "expected terminal </tool_call> short-circuit to skip final forward pass"
+    );
+
+    // 3. `max_new_tokens` truncation right inside a forced chain (`<think>` + 4 + `</think>` = 6,
+    //    so `<tool_call>` must NOT be emitted).
+    let opts_trunc = GenerateOptions {
+        depth: 8,
+        max_new_tokens: 6,
+        max_think_tokens: Some(4),
+        force_tool_call_after_think: true,
+        ..GenerateOptions::default()
+    };
+    let mut cache_seq_t = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 16);
+    let out_seq_t = reference_sequential_generate_constrained(
+        &model,
+        &prompt_tokens,
+        &opts_trunc,
+        Some(&mask),
+        &mut cache_seq_t,
+        &mut ws,
+    );
+    let mut cache_ff_t = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 16);
+    let out_ff_t = generate_constrained(
+        &model,
+        &prompt_tokens,
+        &opts_trunc,
+        Some(&mask),
+        &mut cache_ff_t,
+        &mut ws,
+    )
+    .expect("truncated fast-forward");
+    assert_eq!(out_ff_t, out_seq_t);
+    assert_eq!(out_ff_t.tokens.len(), 6);
+    assert_eq!(out_ff_t.stop_token, None);
+
+    // 4. `TOOL_CALL_CLOSE_ID` in `stop_tokens`: stops without pushing `TOOL_CALL_CLOSE_ID` and
+    //    still skips the final forward pass.
+    let opts_stop_close = GenerateOptions {
+        depth: 8,
+        max_new_tokens: 128,
+        stop_tokens: vec![EOS_ID, IM_END_ID, TOOL_CALL_CLOSE_ID],
+        force_tool_call_after_think: true,
+        ..GenerateOptions::default()
+    };
+    let mut cache_seq_s = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 128);
+    let out_seq_s = reference_sequential_generate_constrained(
+        &model,
+        &prompt_tokens,
+        &opts_stop_close,
+        Some(&mask),
+        &mut cache_seq_s,
+        &mut ws,
+    );
+    let mut cache_ff_s = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 128);
+    let out_ff_s = generate_constrained(
+        &model,
+        &prompt_tokens,
+        &opts_stop_close,
+        Some(&mask),
+        &mut cache_ff_s,
+        &mut ws,
+    )
+    .expect("stop_tokens close fast-forward");
+    assert_eq!(out_ff_s, out_seq_s);
+    assert_eq!(out_ff_s.stop_token, Some(TOOL_CALL_CLOSE_ID));
+    assert_ne!(out_ff_s.tokens.last().copied(), Some(TOOL_CALL_CLOSE_ID));
+    assert_eq!(cache_ff_s.seq_len() + 1, cache_seq_s.seq_len());
 }
