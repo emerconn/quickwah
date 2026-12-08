@@ -113,10 +113,10 @@ All four targets build from one multi-stage `Dockerfile` (`--target stt|agent|tt
 
 | Target / Binary | Cargo Features | Ports | Container Image | Purpose |
 | --- | --- | --- | --- | --- |
-| `quickwah` (`all`) | `all` (`stt,agent,tts`) | `10300`, `8080`, `10200` | `ghcr.io/emerconn/quickwah` | All-in-one voice suite in a single static binary & container |
+| `quickwah` (`all`) | `all` (`stt,agent,tts`) | `10300`, `10301`, `8080` | `ghcr.io/emerconn/quickwah` | All-in-one voice suite in a single static binary & container |
 | `quickwah-stt` (`stt`) | `stt` | `10300` | `ghcr.io/emerconn/quickwah-stt` | Standalone Wyoming STT server (`whistle.cact` baked in) |
 | `quickwah-agent` (`agent`) | `agent` | `8080` | `ghcr.io/emerconn/quickwah-agent` | Standalone HA Conversation Agent (`needle3.cact` baked in) |
-| `quickwah-tts` (`tts`) | `tts` | `10200` | `ghcr.io/emerconn/quickwah-tts` | Standalone Wyoming TTS server (`kitten-tts-2-pico` baked in) |
+| `quickwah-tts` (`tts`) | `tts` | `10301` | `ghcr.io/emerconn/quickwah-tts` | Standalone Wyoming TTS server (`kitten-tts-2-pico` baked in) |
 
 While Home Assistant's per-stage local hops only add ~0.5–2 ms, the all-in-one **`quickwah`** container saves RAM (shared binary pages and one in-memory HA entity cache), avoids CPU thread contention (one shared `rayon` thread pool), keeps a single HA WebSocket connection, and deploys as one Docker Compose service—while standalone images let users adopt individual components alongside existing tools.
 

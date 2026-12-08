@@ -12,15 +12,15 @@
 
 ### Conversation Agent (`quickwah-agent` or `quickwah`)
 
-1. Start `quickwah-agent` or `quickwah` (container port `8080`, mapped to host port `10301` in the quick start).
-2. In Home Assistant, add an OpenAI-compatible conversation integration pointed at `http://<host>:10301/v1` (with `QUICKWAH_AGENT_API_KEY` if configured).
+1. Start `quickwah-agent` or `quickwah` (container port `8080`, mapped to host port `10302` in the quick start).
+2. In Home Assistant, add an OpenAI-compatible conversation integration pointed at `http://<host>:10302/v1` (with `QUICKWAH_AGENT_API_KEY` if configured).
 3. Go to **Settings → Voice Assistants**, open your Assist pipeline, select the agent, and enable **Prefer handling commands locally** so Home Assistant's `hassil` handles standard commands in ~10 ms and falls back to Needle 3 for natural phrasing.
 
 ### Text-to-Speech (`quickwah-tts` or `quickwah`)
 
-1. Start `quickwah-tts` or `quickwah` (container port `10200`, mapped to host port `10302` in the quick start).
+1. Start `quickwah-tts` or `quickwah` (default TTS port `10301`).
 2. In Home Assistant, go to **Settings → Devices & Services → Add Integration** → **Wyoming Protocol**.
-3. Enter the host/IP and port `10302`.
+3. Enter the host/IP and port `10301`.
 4. Go to **Settings → Voice Assistants**, open your Assist pipeline, and select **quickwah-tts** as the Text-to-speech engine.
 
 ## Configuration Reference
@@ -74,7 +74,7 @@ All options can be configured via CLI flags or environment variables using a uni
 
 | `quickwah-tts` Flag | `quickwah` Flag | Environment Variable | Default | Description |
 | --- | --- | --- | --- | --- |
-| `--uri` | `--tts-uri` | `QUICKWAH_TTS_URI` | `tcp://0.0.0.0:10200` | Wyoming TTS bind URI |
+| `--uri` | `--tts-uri` | `QUICKWAH_TTS_URI` | `tcp://0.0.0.0:10301` | Wyoming TTS bind URI |
 | `--model-dir` | `--tts-model-dir` | `QUICKWAH_TTS_MODEL_DIR` | `/models/kitten-tts` | Directory containing KittenTTS 2 artifacts (`config.json`, `vocab.json`, `voices_en.npz`, `.safetensors`) |
 | `--voice` | `--tts-voice` | `QUICKWAH_TTS_VOICE` | *(model default)* | Default voice name or key when a request omits a voice |
 | `--speed` | `--tts-speed` | `QUICKWAH_TTS_SPEED` | `1.0` | Default speech speed multiplier (`> 0.0`) |

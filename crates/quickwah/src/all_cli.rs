@@ -208,7 +208,7 @@ pub struct AllArgs {
     // -------------------------------------------------------------------------
     // TTS (Wyoming TCP)
     // -------------------------------------------------------------------------
-    /// Wyoming TTS server bind URI (e.g. `tcp://0.0.0.0:10200`).
+    /// Wyoming TTS server bind URI (e.g. `tcp://0.0.0.0:10301`).
     #[arg(long, env = "QUICKWAH_TTS_URI", default_value = DEFAULT_TTS_URI)]
     pub tts_uri: String,
 
@@ -559,7 +559,7 @@ mod tests {
             PathBuf::from("/models/needle3.cact")
         );
         assert_eq!(defaults.agent_depth, 20);
-        assert_eq!(defaults.tts_uri, "tcp://0.0.0.0:10200");
+        assert_eq!(defaults.tts_uri, "tcp://0.0.0.0:10301");
         assert_eq!(defaults.tts_model_dir, PathBuf::from("/models/kitten-tts"));
         assert!((defaults.tts_speed - 1.0).abs() < f32::EPSILON);
         assert!(defaults.streaming_enabled());

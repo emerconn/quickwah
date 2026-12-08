@@ -16,8 +16,8 @@ use wyoming::{
     f32_to_pcm16_le, read_event, run_tcp_server, write_event,
 };
 
-/// Default Wyoming TCP bind URI for `quickwah-tts` (standard Wyoming TTS port 10200).
-pub const DEFAULT_WYOMING_URI: &str = "tcp://0.0.0.0:10200";
+/// Default Wyoming TCP bind URI for `quickwah-tts`.
+pub const DEFAULT_WYOMING_URI: &str = "tcp://0.0.0.0:10301";
 
 /// Default model directory path inside container images.
 pub const DEFAULT_MODEL_DIR: &str = "/models/kitten-tts";

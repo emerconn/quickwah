@@ -257,7 +257,7 @@ LABEL org.opencontainers.image.title="quickwah-tts" \
 COPY --from=model-tts /models/kitten-tts /models/kitten-tts
 
 USER 10001:10001
-EXPOSE 10200
+EXPOSE 10301
 
 # Separate multi-target FROM scratch stage; each target has its own ENTRYPOINT
 # nosemgrep
@@ -294,7 +294,7 @@ COPY --from=model-agent /models/needle3.cact /models/needle3.cact
 COPY --from=model-tts /models/kitten-tts /models/kitten-tts
 
 USER 10001:10001
-EXPOSE 10300 8080 10200
+EXPOSE 10300 8080 10301
 
 # Separate multi-target FROM scratch stage; each target has its own ENTRYPOINT
 # nosemgrep

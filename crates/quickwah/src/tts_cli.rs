@@ -33,7 +33,7 @@ pub fn parse_speed(raw: &str) -> std::result::Result<f32, String> {
 #[derive(Parser, Debug)]
 #[command(name = "quickwah-tts", version, about)]
 pub struct TtsArgs {
-    /// Wyoming server bind URI (e.g. `tcp://0.0.0.0:10200`).
+    /// Wyoming server bind URI (e.g. `tcp://0.0.0.0:10301`).
     #[arg(long, env = "QUICKWAH_TTS_URI", default_value = DEFAULT_WYOMING_URI)]
     pub uri: String,
 
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn cli_defaults_and_env_bindings() {
         let defaults = TtsArgs::try_parse_from(["quickwah-tts"]).unwrap();
-        assert_eq!(defaults.uri, "tcp://0.0.0.0:10200");
+        assert_eq!(defaults.uri, "tcp://0.0.0.0:10301");
         assert_eq!(defaults.model_dir, PathBuf::from("/models/kitten-tts"));
         assert!(defaults.voice.is_none());
         assert!((defaults.speed - 1.0).abs() < f32::EPSILON);

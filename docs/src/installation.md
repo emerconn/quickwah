@@ -4,10 +4,10 @@
 
 | Variant | Container Image | Entrypoint | Default Port(s) | Baked-in Model(s) | Size (Unpacked / Pull) |
 | --- | --- | --- | --- | --- | ---: |
-| **All-in-One** *(default build target)* | `ghcr.io/emerconn/quickwah` | `/quickwah` | `10300` (STT), `8080` (Agent), `10200` (TTS) | `whistle.cact`, `needle3.cact`, `kitten-tts-2-pico` | **99.4 / 85.4 MB** |
+| **All-in-One** *(default build target)* | `ghcr.io/emerconn/quickwah` | `/quickwah` | `10300` (STT), `10301` (TTS), `8080` (Agent) | `whistle.cact`, `needle3.cact`, `kitten-tts-2-pico` | **99.4 / 85.4 MB** |
 | **STT** | `ghcr.io/emerconn/quickwah-stt` | `/quickwah-stt` | `10300` (Wyoming TCP) | `/models/whistle.cact` | **20.1 / 17.5 MB** |
 | **Conversation Agent** | `ghcr.io/emerconn/quickwah-agent` | `/quickwah-agent` | `8080` (HTTP `/v1/chat/completions`) | `/models/needle3.cact` | **38.4 / 35.1 MB** |
-| **TTS** | `ghcr.io/emerconn/quickwah-tts` | `/quickwah-tts` | `10200` (Wyoming TCP) | `/models/kitten-tts` (`kitten-tts-2-pico`) | **45.1 / 34.9 MB** |
+| **TTS** | `ghcr.io/emerconn/quickwah-tts` | `/quickwah-tts` | `10301` (Wyoming TCP) | `/models/kitten-tts` (`kitten-tts-2-pico`) | **45.1 / 34.9 MB** |
 
 Each package publishes standard version tags (`:latest`, `:vX.Y.Z`, `:vX.Y`, `:sha-<short>`), alongside static Linux musl tarballs (`quickwah-vX.Y.Z-linux-{amd64,arm64}.tar.gz` and `quickwah-{stt,agent,tts}-vX.Y.Z-linux-{amd64,arm64}.tar.gz`) on GitHub Releases.
 
@@ -25,8 +25,8 @@ services:
     read_only: true
     ports:
       - "127.0.0.1:10300:10300" # Wyoming STT
-      - "127.0.0.1:10301:8080"  # OpenAI-compatible Conversation Agent
-      - "127.0.0.1:10302:10200" # Wyoming TTS
+      - "127.0.0.1:10301:10301" # Wyoming TTS
+      - "127.0.0.1:10302:8080"  # OpenAI-compatible Conversation Agent
     environment:
       QUICKWAH_STT_LANGUAGE: en
       QUICKWAH_HA_URL: http://homeassistant.local:8123
@@ -62,7 +62,7 @@ services:
     restart: unless-stopped
     read_only: true
     ports:
-      - "127.0.0.1:10301:8080"
+      - "127.0.0.1:10302:8080"
     environment:
       QUICKWAH_HA_URL: http://homeassistant.local:8123
       QUICKWAH_HA_TOKEN: ${QUICKWAH_HA_TOKEN}
@@ -74,7 +74,7 @@ services:
     restart: unless-stopped
     read_only: true
     ports:
-      - "127.0.0.1:10302:10200"
+      - "127.0.0.1:10301:10301"
     environment:
       QUICKWAH_TTS_VOICE: eleanor
       # Optional: mount KittenTTS 2 Nano instead of the baked-in Pico weights
@@ -89,7 +89,7 @@ Start the service(s):
 docker compose up -d
 ```
 
-> If Home Assistant runs on another host on your LAN, bind to `10300:10300` / `10301:8080` / `10302:10200` (or your LAN IP) instead of `127.0.0.1`.
+> If Home Assistant runs on another host on your LAN, bind to `10300:10300` / `10301:10301` / `10302:8080` (or your LAN IP) instead of `127.0.0.1`.
 
 ## Docker CLI
 
@@ -101,8 +101,8 @@ docker run -d \
   --restart unless-stopped \
   --read-only \
   -p 10300:10300 \
-  -p 10301:8080 \
-  -p 10302:10200 \
+  -p 10301:10301 \
+  -p 10302:8080 \
   -e QUICKWAH_STT_LANGUAGE=en \
   -e QUICKWAH_HA_URL=http://homeassistant.local:8123 \
   -e QUICKWAH_HA_TOKEN="${QUICKWAH_HA_TOKEN}" \
@@ -150,10 +150,10 @@ spec:
           ports:
             - containerPort: 10300
               name: wyoming-stt
+            - containerPort: 10301
+              name: wyoming-tts
             - containerPort: 8080
               name: agent-http
-            - containerPort: 10200
-              name: wyoming-tts
           env:
             - name: QUICKWAH_STT_LANGUAGE
               value: "en"
