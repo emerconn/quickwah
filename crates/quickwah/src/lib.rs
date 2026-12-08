@@ -12,6 +12,8 @@ pub mod ha_keywords;
 #[cfg(feature = "stt")]
 pub mod stt_cli;
 #[cfg(feature = "stt")]
+pub mod text_norm;
+#[cfg(feature = "stt")]
 pub mod wyoming;
 
 #[cfg(feature = "agent")]
