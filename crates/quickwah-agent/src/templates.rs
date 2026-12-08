@@ -42,10 +42,19 @@ pub enum FollowupResolution {
     NeedsModelReply,
 }
 
+/// Strips an optional Home Assistant `<domain>__` tool prefix (e.g.
+/// `climate__HassClimateSetTemperature` -> `HassClimateSetTemperature`).
+fn strip_domain_prefix(tool_name: &str) -> &str {
+    let trimmed = tool_name.trim();
+    trimmed
+        .split_once("__")
+        .map_or(trimmed, |(_, intent)| intent)
+}
+
 /// Classifies a tool name (original `PascalCase` or normalized `snake_case`) as `Action` or `Query`.
 #[must_use]
 pub fn classify_intent(tool_name: &str) -> IntentKind {
-    let lower = tool_name.trim().to_ascii_lowercase();
+    let lower = strip_domain_prefix(tool_name).to_ascii_lowercase();
     if matches!(
         lower.as_str(),
         "hassgetstate"
@@ -90,8 +99,26 @@ pub fn resolve_tool_followup(calls: &[ExecutedToolCall]) -> FollowupResolution {
         .any(|c| classify_intent(&c.name) == IntentKind::Query);
 
     if !has_query {
-        let parts: Vec<String> = calls.iter().map(format_action_confirmation).collect();
-        return FollowupResolution::FastConfirmation(parts.join(" "));
+        let mut successes = Vec::new();
+        let mut first_error: Option<String> = None;
+        for call in calls {
+            if let Some(err) = extract_error_message(call) {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            } else {
+                let msg = format_action_confirmation(call);
+                if !successes.contains(&msg) {
+                    successes.push(msg);
+                }
+            }
+        }
+        if !successes.is_empty() {
+            return FollowupResolution::FastConfirmation(successes.join(" "));
+        }
+        return FollowupResolution::FastConfirmation(
+            first_error.unwrap_or_else(|| "Sorry, I couldn't complete that action.".to_owned()),
+        );
     }
 
     let mut formatted = Vec::with_capacity(calls.len());
@@ -120,7 +147,7 @@ pub fn format_action_confirmation(call: &ExecutedToolCall) -> String {
     }
 
     let target = extract_target(&call.arguments, call.result_json.as_ref());
-    let lower = call.name.to_ascii_lowercase();
+    let lower = strip_domain_prefix(&call.name).to_ascii_lowercase();
 
     match lower.as_str() {
         "hassturnon" | "hass_turn_on" | "turn_on" => match target {
@@ -365,6 +392,27 @@ fn extract_error_message(call: &ExecutedToolCall) -> Option<String> {
     if let Some(err) = json.get("error").and_then(Value::as_str) {
         return Some(format!("Sorry, I couldn't complete that: {err}."));
     }
+    if json.get("error").and_then(Value::as_bool) == Some(true) {
+        let detail = json
+            .get("data")
+            .and_then(|d| {
+                d.get("error_text")
+                    .or_else(|| d.get("message"))
+                    .or_else(|| d.get("error"))
+            })
+            .or_else(|| json.get("error_text"))
+            .or_else(|| json.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Some(match detail {
+            Some(msg) => {
+                let trimmed = msg.trim_end_matches('.');
+                format!("Sorry, I couldn't complete that: {trimmed}.")
+            }
+            None => "Sorry, I couldn't complete that action.".to_owned(),
+        });
+    }
     if json.get("success").and_then(Value::as_bool) == Some(false) {
         if let Some(msg) = json
             .get("message")
@@ -541,6 +589,45 @@ mod tests {
         assert_eq!(
             resolve_tool_followup(&[call]),
             FollowupResolution::NeedsModelReply
+        );
+    }
+
+    #[test]
+    fn ha_boolean_error_collapses_multiple_failures_into_single_error() {
+        let err_payload = json!({
+            "error": true,
+            "data": {
+                "error": "MatchFailedError",
+                "error_text": "The area does not exist"
+            }
+        });
+        let c1 = ExecutedToolCall {
+            name: "climate__HassClimateSetTemperature".to_owned(),
+            arguments: json!({"name": "thermostat", "area": "thermostat", "temperature": 70}),
+            result_raw: err_payload.to_string(),
+            result_json: Some(err_payload.clone()),
+        };
+        let c2 = c1.clone();
+        assert_eq!(
+            resolve_tool_followup(&[c1, c2]),
+            FollowupResolution::FastConfirmation(
+                "Sorry, I couldn't complete that: The area does not exist.".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn domain_prefixed_action_formats_naturally_and_deduplicates_successes() {
+        let ok = ExecutedToolCall {
+            name: "climate__HassClimateSetTemperature".to_owned(),
+            arguments: json!({"name": "thermostat", "temperature": 70}),
+            result_raw: r#"{"success":true}"#.to_owned(),
+            result_json: Some(json!({"success": true})),
+        };
+        let dup = ok.clone();
+        assert_eq!(
+            resolve_tool_followup(&[ok, dup]),
+            FollowupResolution::FastConfirmation("Set the thermostat to 70 degrees.".to_owned())
         );
     }
 }
