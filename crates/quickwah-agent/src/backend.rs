@@ -111,7 +111,7 @@ pub trait AgentBackend: Send + Sync + 'static {
 
     /// Model identifier advertised via `/v1/models` and echoed in completion responses.
     fn model_id(&self) -> &'static str {
-        "needle3"
+        "quickwah-agent"
     }
 
     /// Returns prefix KV cache hit/miss counters, if tracked by this backend.

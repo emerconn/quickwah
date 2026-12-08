@@ -8,7 +8,7 @@
 2. In Home Assistant, go to **Settings → Devices & Services → Add Integration**.
 3. Search for **Wyoming Protocol**.
 4. Enter the host/IP and port `10300`.
-5. Go to **Settings → Voice Assistants**, open your Assist pipeline, and select **quickwah** as the Speech-to-text engine.
+5. Go to **Settings → Voice Assistants**, open your Assist pipeline, and select **quickwah-stt** as the Speech-to-text engine.
 
 ### Conversation Agent (`quickwah-agent` or `quickwah`)
 
