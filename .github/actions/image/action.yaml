@@ -119,8 +119,8 @@ runs:
         def check_stt():
             header, data = wyoming_describe(10300)
             asr_programs = data.get("asr", [])
-            assert any(p.get("name") == "whistle" for p in asr_programs), (
-                f"Expected 'whistle' ASR program in info response: {data}"
+            assert any(p.get("name") == "quickwah-stt" for p in asr_programs), (
+                f"Expected 'quickwah-stt' ASR program in info response: {data}"
             )
             return {"stt": {"header": header, "data": data}}
 
