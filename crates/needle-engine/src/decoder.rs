@@ -1,7 +1,7 @@
 //! Cactus Needle 3 decoder-only Laddered Simple Attention Network forward pass.
 //!
 //! Supports:
-//! - Batched prompt prefill via `cact_core::kernels::qmat_mat_serial` / `qmat_mat_slice_serial`.
+//! - Batched prompt prefill via `cact_core::kernels::qmat_mat`.
 //! - Single-token autoregressive greedy decode (with optional forced first token `<think>` = `6`
 //!   and configurable stop tokens).
 //! - Dynamic 20-layer intelligence ladder (`depth` in `2..=20`) with subnetwork `mHC` lane bias
@@ -10,12 +10,13 @@
 //!   global layers `4, 9, 14, 19`).
 //! - Padded Monarch Hadamard MLP (`768 -> 1024`, `32 × 32`) via `cact_core::hada_1024`.
 
+use cact_core::cact::{MhcWeights, QMat};
 use cact_core::hada_1024::{HadaMlp1024Scratch, hada_mlp_768_1024};
 use cact_core::kernels::{
     MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, engram_hash_row, fake_quant8,
-    fill_rope_trig, fma_slice_f32, mhc_begin, mhc_finish, mul_sigmoid_slice, qmat_mat,
-    qmat_mat_slice_serial, qmat_row_float, qmat_vec, qmat_vec_slice, rms_norm_unscaled,
-    rope_inplace_with_trig, sigmoid, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
+    fill_rope_trig, fma_slice_f32, mhc_finish, mul_sigmoid_slice, qmat_mat, qmat_row_float,
+    qmat_vec, qmat_vec_slice, rms_norm_unscaled, rope_inplace_with_trig, sigmoid, softmax_inplace,
+    zc_rms_norm, zc_rms_norm_inplace,
 };
 use rayon::prelude::*;
 
@@ -24,9 +25,6 @@ use crate::model::{MAX_LAYERS, NeedleModel};
 use crate::probe::ProbeAccumulator;
 use crate::tokenizer::{STOP_TOKEN_IDS, THINK_OPEN_ID};
 use crate::{NeedleError, Result};
-
-/// Maximum batch width for `mHC` `qmat_mat_slice_serial` calls during prefill.
-const PREFILL_MHC_BATCH: usize = 8;
 
 /// Maximum tokens processed per prefill chunk, keeping [`PrefillScratch`] bounded to ~12 MiB
 /// regardless of total prompt length.
@@ -91,16 +89,14 @@ struct PrefillScratch {
     x: Vec<f32>,
     nx: Vec<f32>,
     h_norm: Vec<f32>,
-    raw_q: Vec<f32>,
-    raw_k: Vec<f32>,
-    raw_v: Vec<f32>,
-    gate: Vec<f32>,
+    qkvg: Vec<f32>,
+    mhc_out: Vec<f32>,
     attn_out: Vec<f32>,
     proj_out: Vec<f32>,
     acts: Vec<QuantizedActivation>,
     mhc_steps: Vec<MhcStep>,
     engram_keys: Vec<Vec<f32>>,
-    engram_vals_raw: Vec<f32>,
+    engram_kv_raw: Vec<f32>,
     engram_vals_tapped: Vec<Vec<f32>>,
 }
 
@@ -112,16 +108,16 @@ impl PrefillScratch {
         let q_stride = h.num_heads * h.qk_head_dim;
         let k_stride = h.num_kv_heads * h.qk_head_dim;
         let v_stride = h.num_kv_heads * h.v_head_dim;
+        let qkvg_stride = q_stride + k_stride + v_stride + d_model;
+        let mhc_stride = lanes + lanes + lanes * lanes;
         let num_engrams = model.archive().engrams.len();
         self.streams.resize(t_len * lanes * d_model, 0.0);
         self.u.resize(t_len * d_model, 0.0);
         self.x.resize(t_len * d_model, 0.0);
         self.nx.resize(lanes * d_model, 0.0);
         self.h_norm.resize(d_model, 0.0);
-        self.raw_q.resize(t_len * q_stride, 0.0);
-        self.raw_k.resize(t_len * k_stride, 0.0);
-        self.raw_v.resize(t_len * v_stride, 0.0);
-        self.gate.resize(t_len * d_model, 0.0);
+        self.qkvg.resize(t_len * qkvg_stride, 0.0);
+        self.mhc_out.resize(t_len * mhc_stride, 0.0);
         self.attn_out.resize(t_len * d_model, 0.0);
         self.proj_out.resize(t_len * d_model, 0.0);
         if self.acts.len() < t_len {
@@ -135,7 +131,7 @@ impl PrefillScratch {
                 h_res: [[0.0; 4]; 4],
             },
         );
-        self.engram_vals_raw.resize(t_len * d_model, 0.0);
+        self.engram_kv_raw.resize(t_len * 2 * d_model, 0.0);
         if self.engram_keys.len() != num_engrams {
             self.engram_keys.resize_with(num_engrams, Vec::new);
         }
@@ -153,13 +149,10 @@ pub struct DecoderWorkspace {
     u: Vec<f32>,
     x: Vec<f32>,
     h_norm: Vec<f32>,
-    raw_q: Vec<f32>,
-    raw_k: Vec<f32>,
-    raw_v: Vec<f32>,
+    qkvg: Vec<f32>,
     qv: Vec<f32>,
     kv: Vec<f32>,
     vv: Vec<f32>,
-    gate: Vec<f32>,
     attn_out: Vec<f32>,
     proj_out: Vec<f32>,
     mlp_out: Vec<f32>,
@@ -167,7 +160,7 @@ pub struct DecoderWorkspace {
     engram_embed: Vec<f32>,
     engram_keys: Vec<Vec<f32>>,
     engram_vals_tapped: Vec<Vec<f32>>,
-    engram_val_tmp: Vec<f32>,
+    engram_kv: Vec<f32>,
     logits: Vec<f32>,
     out_vocab: usize,
     quant: QuantizedActivation,
@@ -186,6 +179,7 @@ impl DecoderWorkspace {
         let q_stride = h.num_heads * h.qk_head_dim;
         let k_stride = h.num_kv_heads * h.qk_head_dim;
         let v_stride = h.num_kv_heads * h.v_head_dim;
+        let qkvg_stride = q_stride + k_stride + v_stride + d_model;
         let num_engrams = model.archive().engrams.len();
 
         self.stream.resize(h.mhc_lanes * d_model, 0.0);
@@ -193,18 +187,15 @@ impl DecoderWorkspace {
         self.u.resize(d_model, 0.0);
         self.x.resize(d_model, 0.0);
         self.h_norm.resize(d_model, 0.0);
-        self.raw_q.resize(q_stride, 0.0);
-        self.raw_k.resize(k_stride, 0.0);
-        self.raw_v.resize(v_stride, 0.0);
+        self.qkvg.resize(qkvg_stride, 0.0);
         self.qv.resize(q_stride, 0.0);
         self.kv.resize(k_stride, 0.0);
         self.vv.resize(v_stride, 0.0);
-        self.gate.resize(d_model, 0.0);
         self.attn_out.resize(d_model, 0.0);
         self.proj_out.resize(d_model, 0.0);
         self.mlp_out.resize(d_model, 0.0);
         self.engram_embed.resize(d_model, 0.0);
-        self.engram_val_tmp.resize(d_model, 0.0);
+        self.engram_kv.resize(2 * d_model, 0.0);
 
         if self.engram_keys.len() != num_engrams {
             self.engram_keys
@@ -394,16 +385,13 @@ fn decode_step_inner<'ws>(
                 }
             }
 
-            ws.quant.set(&ws.engram_embed, site.key_proj.group_size);
-            qmat_vec(
-                mmap,
-                &site.key_proj,
-                &ws.quant,
-                &mut ws.engram_keys[site_idx],
-            );
-            qmat_vec(mmap, &site.value_proj, &ws.quant, &mut ws.engram_val_tmp);
+            let engram_kv_proj = model.fused_engram_kv_proj(site_idx);
+            ws.quant.set(&ws.engram_embed, engram_kv_proj.group_size);
+            qmat_vec(mmap, engram_kv_proj, &ws.quant, &mut ws.engram_kv);
+            ws.engram_keys[site_idx].copy_from_slice(&ws.engram_kv[..d_model]);
 
-            for chunk in ws.engram_val_tmp.chunks_exact_mut(32) {
+            let engram_val = &mut ws.engram_kv[d_model..2 * d_model];
+            for chunk in engram_val.chunks_exact_mut(32) {
                 fake_quant8(chunk);
             }
 
@@ -411,7 +399,7 @@ fn decode_step_inner<'ws>(
             let ring_len = site_cache.ring_len;
             let ring_slot = pos % ring_len;
             site_cache.val_ring[ring_slot * d_model..(ring_slot + 1) * d_model]
-                .copy_from_slice(&ws.engram_val_tmp);
+                .copy_from_slice(engram_val);
 
             let tapped = &mut ws.engram_vals_tapped[site_idx];
             tapped.fill(0.0);
@@ -435,9 +423,10 @@ fn decode_step_inner<'ws>(
     for (sub_pos, &l) in active_layers.iter().enumerate() {
         let blk = &archive.decoder_blocks[l];
 
-        let mhc_step = mhc_begin(
+        let mhc_step = fused_mhc_begin(
             mmap,
             &archive.decoder_mhc,
+            model.fused_mhc_proj(l),
             l,
             sub_pos,
             &ws.stream,
@@ -457,19 +446,24 @@ fn decode_step_inner<'ws>(
         }
 
         // 3b. Causal GQA Self-Attention (12q:2kv, qk=48, v=64, 3-tap causal conv, hybrid int8 KV).
+        let qkvg_proj = model.fused_qkvg_proj(l);
         zc_rms_norm(&ws.x, &blk.norm_in, &mut ws.h_norm);
-        ws.quant.set(&ws.h_norm, blk.q_proj.group_size);
+        ws.quant.set(&ws.h_norm, qkvg_proj.group_size);
+        qmat_vec(mmap, qkvg_proj, &ws.quant, &mut ws.qkvg);
 
-        qmat_vec(mmap, &blk.q_proj, &ws.quant, &mut ws.raw_q);
-        qmat_vec(mmap, &blk.k_proj, &ws.quant, &mut ws.raw_k);
-        qmat_vec(mmap, &blk.v_proj, &ws.quant, &mut ws.raw_v);
-        qmat_vec(mmap, &blk.gate_proj, &ws.quant, &mut ws.gate);
+        let k_off = q_stride;
+        let v_off = k_off + k_stride;
+        let g_off = v_off + v_stride;
+        let raw_q = &ws.qkvg[..k_off];
+        let raw_k = &ws.qkvg[k_off..v_off];
+        let raw_v = &ws.qkvg[v_off..g_off];
+        let gate = &ws.qkvg[g_off..g_off + d_model];
 
         let lcache = &mut cache.layers[l];
         let tap_slot = pos % qkv_taps;
-        lcache.raw_q[tap_slot * q_stride..(tap_slot + 1) * q_stride].copy_from_slice(&ws.raw_q);
-        lcache.raw_k[tap_slot * k_stride..(tap_slot + 1) * k_stride].copy_from_slice(&ws.raw_k);
-        lcache.raw_v[tap_slot * v_stride..(tap_slot + 1) * v_stride].copy_from_slice(&ws.raw_v);
+        lcache.raw_q[tap_slot * q_stride..(tap_slot + 1) * q_stride].copy_from_slice(raw_q);
+        lcache.raw_k[tap_slot * k_stride..(tap_slot + 1) * k_stride].copy_from_slice(raw_k);
+        lcache.raw_v[tap_slot * v_stride..(tap_slot + 1) * v_stride].copy_from_slice(raw_v);
 
         let active_taps = qkv_taps.min(pos + 1);
         apply_ring_taps(
@@ -537,7 +531,7 @@ fn decode_step_inner<'ws>(
             }
         }
 
-        mul_sigmoid_slice(&mut ws.attn_out, &ws.gate);
+        mul_sigmoid_slice(&mut ws.attn_out, gate);
         ws.quant.set(&ws.attn_out, blk.out_proj.group_size);
         qmat_vec(mmap, &blk.out_proj, &ws.quant, &mut ws.proj_out);
         zc_rms_norm_inplace(&mut ws.proj_out, &blk.post_norm);
@@ -766,6 +760,8 @@ fn prefill_chunk<'ws>(
                 continue;
             }
 
+            let engram_kv_proj = model.fused_engram_kv_proj(site_idx);
+            let engram_kv_stride = 2 * d_model;
             ws.prefill.engram_keys[site_idx].resize(t_len * d_model, 0.0);
             ws.prefill.engram_vals_tapped[site_idx].resize(t_len * d_model, 0.0);
 
@@ -784,29 +780,27 @@ fn prefill_chunk<'ws>(
                         dst.fill(0.0);
                     }
                 }
-                ws.prefill.acts[ti].set(&ws.engram_embed, site.key_proj.group_size);
+                ws.prefill.acts[ti].set(&ws.engram_embed, engram_kv_proj.group_size);
             }
 
             qmat_mat(
                 mmap,
-                &site.key_proj,
+                engram_kv_proj,
                 &ws.prefill.acts[..t_len],
-                &mut ws.prefill.engram_keys[site_idx],
-            );
-            qmat_mat(
-                mmap,
-                &site.value_proj,
-                &ws.prefill.acts[..t_len],
-                &mut ws.prefill.engram_vals_raw[..t_len * d_model],
+                &mut ws.prefill.engram_kv_raw[..t_len * engram_kv_stride],
             );
 
             let site_cache = &mut cache.engrams[site_idx];
             let ring_len = site_cache.ring_len;
             let tapped_all = &mut ws.prefill.engram_vals_tapped[site_idx];
+            let keys_all = &mut ws.prefill.engram_keys[site_idx];
 
             for ti in 0..t_len {
                 let pos = start_pos + ti;
-                let val_slice = &mut ws.prefill.engram_vals_raw[ti * d_model..(ti + 1) * d_model];
+                let kv_t = &mut ws.prefill.engram_kv_raw
+                    [ti * engram_kv_stride..(ti + 1) * engram_kv_stride];
+                let (key_slice, val_slice) = kv_t.split_at_mut(d_model);
+                keys_all[ti * d_model..(ti + 1) * d_model].copy_from_slice(key_slice);
                 for chunk in val_slice.chunks_exact_mut(32) {
                     fake_quant8(chunk);
                 }
@@ -840,19 +834,22 @@ fn prefill_chunk<'ws>(
         let mhc = &archive.decoder_mhc;
 
         // 3a. Batched mHC begin (lane bias from `sub_pos % 4`, weights from original layer `l`).
+        let mhc_proj = model.fused_mhc_proj(l);
         for ti in 0..t_len {
             let s = &ws.prefill.streams[ti * stream_dim..(ti + 1) * stream_dim];
             rms_norm_unscaled(s, &mut ws.prefill.nx);
-            ws.prefill.acts[ti].set(&ws.prefill.nx, mhc.phi_pre.group_size);
+            ws.prefill.acts[ti].set(&ws.prefill.nx, mhc_proj.group_size);
         }
         batched_mhc_begin(
             mmap,
             mhc,
+            mhc_proj,
             l,
             sub_pos,
             &ws.prefill.streams[..t_len * stream_dim],
             &ws.prefill.acts[..t_len],
             d_model,
+            &mut ws.prefill.mhc_out[..t_len * mhc_proj.rows],
             &mut ws.prefill.u[..t_len * d_model],
             &mut ws.prefill.mhc_steps[..t_len],
         );
@@ -872,35 +869,22 @@ fn prefill_chunk<'ws>(
             }
         }
 
-        // 3c. Batched Q, K, V, gate projections via Rayon-parallel qmat_mat.
+        // 3c. Fused batched Q, K, V, gate projection via Rayon-parallel qmat_mat.
+        let qkvg_proj = model.fused_qkvg_proj(l);
+        let qkvg_stride = q_stride + k_stride + v_stride + d_model;
+        let k_off = q_stride;
+        let v_off = k_off + k_stride;
+        let g_off = v_off + v_stride;
         for ti in 0..t_len {
             let x_t = &ws.prefill.x[ti * d_model..(ti + 1) * d_model];
             zc_rms_norm(x_t, &blk.norm_in, &mut ws.prefill.h_norm);
-            ws.prefill.acts[ti].set(&ws.prefill.h_norm, blk.q_proj.group_size);
+            ws.prefill.acts[ti].set(&ws.prefill.h_norm, qkvg_proj.group_size);
         }
         qmat_mat(
             mmap,
-            &blk.q_proj,
+            qkvg_proj,
             &ws.prefill.acts[..t_len],
-            &mut ws.prefill.raw_q[..t_len * q_stride],
-        );
-        qmat_mat(
-            mmap,
-            &blk.k_proj,
-            &ws.prefill.acts[..t_len],
-            &mut ws.prefill.raw_k[..t_len * k_stride],
-        );
-        qmat_mat(
-            mmap,
-            &blk.v_proj,
-            &ws.prefill.acts[..t_len],
-            &mut ws.prefill.raw_v[..t_len * v_stride],
-        );
-        qmat_mat(
-            mmap,
-            &blk.gate_proj,
-            &ws.prefill.acts[..t_len],
-            &mut ws.prefill.gate[..t_len * d_model],
+            &mut ws.prefill.qkvg[..t_len * qkvg_stride],
         );
 
         // 3d. Per-token causal conv, norm, RoPE, int8 KV write, causal GQA attention, gate multiply.
@@ -910,12 +894,13 @@ fn prefill_chunk<'ws>(
         for ti in 0..t_len {
             let pos = start_pos + ti;
             let tap_slot = pos % qkv_taps;
+            let qkvg_t = &ws.prefill.qkvg[ti * qkvg_stride..(ti + 1) * qkvg_stride];
             lcache.raw_q[tap_slot * q_stride..(tap_slot + 1) * q_stride]
-                .copy_from_slice(&ws.prefill.raw_q[ti * q_stride..(ti + 1) * q_stride]);
+                .copy_from_slice(&qkvg_t[..k_off]);
             lcache.raw_k[tap_slot * k_stride..(tap_slot + 1) * k_stride]
-                .copy_from_slice(&ws.prefill.raw_k[ti * k_stride..(ti + 1) * k_stride]);
+                .copy_from_slice(&qkvg_t[k_off..v_off]);
             lcache.raw_v[tap_slot * v_stride..(tap_slot + 1) * v_stride]
-                .copy_from_slice(&ws.prefill.raw_v[ti * v_stride..(ti + 1) * v_stride]);
+                .copy_from_slice(&qkvg_t[v_off..g_off]);
 
             let active_taps = qkv_taps.min(pos + 1);
             apply_ring_taps(
@@ -1007,7 +992,7 @@ fn prefill_chunk<'ws>(
                 }
             }
 
-            let gate_t = &ws.prefill.gate[ti * d_model..(ti + 1) * d_model];
+            let gate_t = &qkvg_t[g_off..g_off + d_model];
             mul_sigmoid_slice(attn_out_t, gate_t);
             ws.prefill.acts[ti].set(attn_out_t, blk.out_proj.group_size);
         }
@@ -1248,18 +1233,87 @@ fn apply_ring_taps(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fused_mhc_begin(
+    mmap: &[u8],
+    mhc: &MhcWeights,
+    mhc_proj: &QMat,
+    layer: usize,
+    lane_idx: usize,
+    stream: &[f32],
+    d_model: usize,
+    nx_scratch: &mut [f32],
+    quant: &mut QuantizedActivation,
+    u_out: &mut [f32],
+) -> MhcStep {
+    const LANES: usize = 4;
+    const MHC_OUT: usize = LANES + LANES + LANES * LANES;
+    debug_assert_eq!(stream.len(), LANES * d_model);
+    debug_assert_eq!(nx_scratch.len(), LANES * d_model);
+    debug_assert_eq!(u_out.len(), d_model);
+    debug_assert_eq!(mhc_proj.rows, MHC_OUT);
+
+    rms_norm_unscaled(stream, nx_scratch);
+    quant.set(nx_scratch, mhc_proj.group_size);
+
+    let mut out = [0.0f32; MHC_OUT];
+    qmat_vec(mmap, mhc_proj, quant, &mut out);
+    let pre = &out[..LANES];
+    let post = &out[LANES..2 * LANES];
+    let res = &out[2 * LANES..MHC_OUT];
+
+    let lane = lane_idx % LANES;
+    let a_pre = mhc.a_pre[layer];
+    let a_post = mhc.a_post[layer];
+    let a_res = mhc.a_res[layer];
+
+    let mut h_pre = [0.0f32; LANES];
+    let mut h_post = [0.0f32; LANES];
+    for i in 0..LANES {
+        let pre_bias = if i == lane { 4.0 } else { -4.0 };
+        let post_bias = if i == lane { 0.0 } else { -4.0 };
+        h_pre[i] = sigmoid(a_pre * pre[i] + mhc.b_pre[layer * LANES + i] + pre_bias);
+        h_post[i] = 2.0 * sigmoid(a_post * post[i] + mhc.b_post[layer * LANES + i] + post_bias);
+    }
+
+    u_out.fill(0.0);
+    for (i, &w) in h_pre.iter().enumerate() {
+        let lane_slice = &stream[i * d_model..(i + 1) * d_model];
+        axpy_f32(u_out, lane_slice, w);
+    }
+
+    let mut k = [[0.0f32; LANES]; LANES];
+    let b_res_base = layer * LANES * LANES;
+    for (i, row) in k.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            let idx = i * LANES + j;
+            *cell = a_res * res[idx] + mhc.b_res[b_res_base + idx];
+        }
+    }
+    let h_res = sinkhorn_4x4(k);
+
+    MhcStep {
+        h_pre,
+        h_post,
+        h_res,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn batched_mhc_begin(
     mmap: &[u8],
-    mhc: &cact_core::cact::MhcWeights,
+    mhc: &MhcWeights,
+    mhc_proj: &QMat,
     layer: usize,
     lane_idx: usize,
     streams: &[f32],
     acts: &[QuantizedActivation],
     d_model: usize,
+    mhc_out: &mut [f32],
     u_out: &mut [f32],
     steps_out: &mut [MhcStep],
 ) {
     const LANES: usize = 4;
+    const MHC_OUT: usize = LANES + LANES + LANES * LANES;
     let t_len = acts.len();
     let stream_dim = LANES * d_model;
     let lane = lane_idx % LANES;
@@ -1267,96 +1321,47 @@ fn batched_mhc_begin(
     let a_post = mhc.a_post[layer];
     let a_res = mhc.a_res[layer];
     let b_res_base = layer * LANES * LANES;
+    debug_assert_eq!(mhc_proj.rows, MHC_OUT);
+    debug_assert!(mhc_out.len() >= t_len * MHC_OUT);
 
-    let mut pre_buf = [[0.0f32; LANES]; PREFILL_MHC_BATCH];
-    let mut post_buf = [[0.0f32; LANES]; PREFILL_MHC_BATCH];
-    let mut res_buf = [[0.0f32; LANES * LANES]; PREFILL_MHC_BATCH];
+    qmat_mat(mmap, mhc_proj, acts, &mut mhc_out[..t_len * MHC_OUT]);
 
-    let mut batch_start = 0usize;
-    while batch_start < t_len {
-        let batch_end = (batch_start + PREFILL_MHC_BATCH).min(t_len);
-        let batch_len = batch_end - batch_start;
+    for ti in 0..t_len {
+        let out_t = &mhc_out[ti * MHC_OUT..(ti + 1) * MHC_OUT];
+        let pre = &out_t[..LANES];
+        let post = &out_t[LANES..2 * LANES];
+        let res = &out_t[2 * LANES..MHC_OUT];
 
-        let mut act_refs: [&QuantizedActivation; PREFILL_MHC_BATCH] =
-            [&acts[batch_start]; PREFILL_MHC_BATCH];
-        for i in 0..batch_len {
-            act_refs[i] = &acts[batch_start + i];
+        let mut h_pre = [0.0f32; LANES];
+        let mut h_post = [0.0f32; LANES];
+        for i in 0..LANES {
+            let pre_bias = if i == lane { 4.0 } else { -4.0 };
+            let post_bias = if i == lane { 0.0 } else { -4.0 };
+            h_pre[i] = sigmoid(a_pre * pre[i] + mhc.b_pre[layer * LANES + i] + pre_bias);
+            h_post[i] = 2.0 * sigmoid(a_post * post[i] + mhc.b_post[layer * LANES + i] + post_bias);
         }
 
-        {
-            let mut pre_outs: [&mut [f32]; PREFILL_MHC_BATCH] =
-                pre_buf.each_mut().map(<[f32; LANES]>::as_mut_slice);
-            qmat_mat_slice_serial(
-                mmap,
-                &mhc.phi_pre,
-                layer * LANES,
-                LANES,
-                &act_refs[..batch_len],
-                &mut pre_outs[..batch_len],
-            );
-        }
-        {
-            let mut post_outs: [&mut [f32]; PREFILL_MHC_BATCH] =
-                post_buf.each_mut().map(<[f32; LANES]>::as_mut_slice);
-            qmat_mat_slice_serial(
-                mmap,
-                &mhc.phi_post,
-                layer * LANES,
-                LANES,
-                &act_refs[..batch_len],
-                &mut post_outs[..batch_len],
-            );
-        }
-        {
-            let mut res_outs: [&mut [f32]; PREFILL_MHC_BATCH] =
-                res_buf.each_mut().map(<[f32; LANES * LANES]>::as_mut_slice);
-            qmat_mat_slice_serial(
-                mmap,
-                &mhc.phi_res,
-                layer * LANES * LANES,
-                LANES * LANES,
-                &act_refs[..batch_len],
-                &mut res_outs[..batch_len],
-            );
+        let u_t = &mut u_out[ti * d_model..(ti + 1) * d_model];
+        u_t.fill(0.0);
+        let s_t = &streams[ti * stream_dim..(ti + 1) * stream_dim];
+        for (i, &w) in h_pre.iter().enumerate() {
+            let lane_slice = &s_t[i * d_model..(i + 1) * d_model];
+            axpy_f32(u_t, lane_slice, w);
         }
 
-        for bi in 0..batch_len {
-            let ti = batch_start + bi;
-            let mut h_pre = [0.0f32; LANES];
-            let mut h_post = [0.0f32; LANES];
-            for i in 0..LANES {
-                let pre_bias = if i == lane { 4.0 } else { -4.0 };
-                let post_bias = if i == lane { 0.0 } else { -4.0 };
-                h_pre[i] =
-                    sigmoid(a_pre * pre_buf[bi][i] + mhc.b_pre[layer * LANES + i] + pre_bias);
-                h_post[i] = 2.0
-                    * sigmoid(a_post * post_buf[bi][i] + mhc.b_post[layer * LANES + i] + post_bias);
+        let mut k = [[0.0f32; LANES]; LANES];
+        for (i, row) in k.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                let idx = i * LANES + j;
+                *cell = a_res * res[idx] + mhc.b_res[b_res_base + idx];
             }
-
-            let u_t = &mut u_out[ti * d_model..(ti + 1) * d_model];
-            u_t.fill(0.0);
-            let s_t = &streams[ti * stream_dim..(ti + 1) * stream_dim];
-            for (i, &w) in h_pre.iter().enumerate() {
-                let lane_slice = &s_t[i * d_model..(i + 1) * d_model];
-                axpy_f32(u_t, lane_slice, w);
-            }
-
-            let mut k = [[0.0f32; LANES]; LANES];
-            for (i, row) in k.iter_mut().enumerate() {
-                for (j, cell) in row.iter_mut().enumerate() {
-                    let idx = i * LANES + j;
-                    *cell = a_res * res_buf[bi][idx] + mhc.b_res[b_res_base + idx];
-                }
-            }
-            let h_res = sinkhorn_4x4(k);
-            steps_out[ti] = MhcStep {
-                h_pre,
-                h_post,
-                h_res,
-            };
         }
-
-        batch_start = batch_end;
+        let h_res = sinkhorn_4x4(k);
+        steps_out[ti] = MhcStep {
+            h_pre,
+            h_post,
+            h_res,
+        };
     }
 }
 
@@ -1542,5 +1547,456 @@ mod tests {
             argmax(&logits_seq),
             "batched vs seq top-1 mismatch"
         );
+    }
+
+    fn make_test_qmat(mmap: &mut Vec<u8>, rows: usize, cols: usize, bits: u8, seed: usize) -> QMat {
+        let group_size = 128usize;
+        let n_groups = cols.div_ceil(group_size);
+        let row_bytes = (n_groups * group_size * usize::from(bits)) / 8;
+        // Insert a non-zero gap between matrices to exercise non-contiguous fusion.
+        mmap.extend_from_slice(&[0xA5, 0x5A, 0xC3, 0x3C]);
+        let data_offset = mmap.len();
+        for r in 0..rows {
+            for b in 0..row_bytes {
+                let v = ((r.wrapping_mul(37) ^ b.wrapping_mul(19) ^ seed.wrapping_mul(13)) & 0xFF)
+                    as u8;
+                mmap.push(v);
+            }
+        }
+        let mut table = [0i8; 16];
+        let entries = 1usize << bits;
+        for (i, slot) in table.iter_mut().enumerate().take(entries) {
+            let val = i32::from(i as u8) * 17 - 60;
+            *slot = val.clamp(-127, 127) as i8;
+        }
+        let mut nf = Vec::with_capacity(rows * n_groups);
+        for r in 0..rows {
+            for g in 0..n_groups {
+                let scale = 0.01 + (((r * 7 + g * 13 + seed) % 29) as f32) * 0.0025;
+                nf.push(scale);
+            }
+        }
+        let nf_tiled4 = QMat::tile_nf4(&nf, rows, n_groups);
+        QMat {
+            rows,
+            cols,
+            group_size,
+            bits,
+            n_groups,
+            row_bytes,
+            data_offset,
+            owned_indices: None,
+            table,
+            nf,
+            nf_tiled4,
+        }
+    }
+
+    fn assert_bits_eq(actual: &[f32], expected: &[f32], label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label}: bit mismatch at index {i} ({a} vs {b})"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn fused_qkvg_and_engram_kv_match_unfused_bit_identically() {
+        let mut mmap = Vec::new();
+        let q_proj = make_test_qmat(&mut mmap, 576, 768, 2, 1);
+        let k_proj = make_test_qmat(&mut mmap, 96, 768, 2, 2);
+        let v_proj = make_test_qmat(&mut mmap, 128, 768, 2, 3);
+        let gate_proj = make_test_qmat(&mut mmap, 768, 768, 2, 4);
+        let qkvg_proj = QMat::concat_rows(&mmap, &[&q_proj, &k_proj, &v_proj, &gate_proj])
+            .expect("fuse qkvg_proj");
+        assert_eq!(qkvg_proj.rows, 1568);
+        assert_eq!(qkvg_proj.cols, 768);
+
+        let key_proj = make_test_qmat(&mut mmap, 768, 768, 2, 5);
+        let val_proj = make_test_qmat(&mut mmap, 768, 768, 2, 6);
+        let engram_kv_proj =
+            QMat::concat_rows(&mmap, &[&key_proj, &val_proj]).expect("fuse engram_kv_proj");
+        assert_eq!(engram_kv_proj.rows, 1536);
+        assert_eq!(engram_kv_proj.cols, 768);
+
+        // Prepare 20 activation frames (> 16 to exercise parallel qmat_mat as well as qmat_vec).
+        let t_len = 20usize;
+        let mut acts = Vec::with_capacity(t_len);
+        for ti in 0..t_len {
+            let input: Vec<f32> = (0..768)
+                .map(|c| (((ti * 23 + c * 11) % 97) as f32 - 48.0) * 0.03)
+                .collect();
+            let mut act = QuantizedActivation::default();
+            act.set(&input, 128);
+            acts.push(act);
+        }
+
+        // Decode (M=1 qmat_vec) parity for qkvg_proj.
+        let mut fused_qkvg_vec = vec![0.0f32; 1568];
+        let mut ref_q = vec![0.0f32; 576];
+        let mut ref_k = vec![0.0f32; 96];
+        let mut ref_v = vec![0.0f32; 128];
+        let mut ref_g = vec![0.0f32; 768];
+        qmat_vec(&mmap, &qkvg_proj, &acts[0], &mut fused_qkvg_vec);
+        qmat_vec(&mmap, &q_proj, &acts[0], &mut ref_q);
+        qmat_vec(&mmap, &k_proj, &acts[0], &mut ref_k);
+        qmat_vec(&mmap, &v_proj, &acts[0], &mut ref_v);
+        qmat_vec(&mmap, &gate_proj, &acts[0], &mut ref_g);
+        assert_bits_eq(&fused_qkvg_vec[..576], &ref_q, "decode qkvg q");
+        assert_bits_eq(&fused_qkvg_vec[576..672], &ref_k, "decode qkvg k");
+        assert_bits_eq(&fused_qkvg_vec[672..800], &ref_v, "decode qkvg v");
+        assert_bits_eq(&fused_qkvg_vec[800..1568], &ref_g, "decode qkvg gate");
+
+        // Prefill (M=20 qmat_mat) parity for qkvg_proj.
+        let mut fused_qkvg_mat = vec![0.0f32; t_len * 1568];
+        let mut ref_q_mat = vec![0.0f32; t_len * 576];
+        let mut ref_k_mat = vec![0.0f32; t_len * 96];
+        let mut ref_v_mat = vec![0.0f32; t_len * 128];
+        let mut ref_g_mat = vec![0.0f32; t_len * 768];
+        qmat_mat(&mmap, &qkvg_proj, &acts, &mut fused_qkvg_mat);
+        qmat_mat(&mmap, &q_proj, &acts, &mut ref_q_mat);
+        qmat_mat(&mmap, &k_proj, &acts, &mut ref_k_mat);
+        qmat_mat(&mmap, &v_proj, &acts, &mut ref_v_mat);
+        qmat_mat(&mmap, &gate_proj, &acts, &mut ref_g_mat);
+        for ti in 0..t_len {
+            let row = &fused_qkvg_mat[ti * 1568..(ti + 1) * 1568];
+            assert_bits_eq(
+                &row[..576],
+                &ref_q_mat[ti * 576..(ti + 1) * 576],
+                "prefill q",
+            );
+            assert_bits_eq(
+                &row[576..672],
+                &ref_k_mat[ti * 96..(ti + 1) * 96],
+                "prefill k",
+            );
+            assert_bits_eq(
+                &row[672..800],
+                &ref_v_mat[ti * 128..(ti + 1) * 128],
+                "prefill v",
+            );
+            assert_bits_eq(
+                &row[800..1568],
+                &ref_g_mat[ti * 768..(ti + 1) * 768],
+                "prefill gate",
+            );
+        }
+
+        // Decode & Prefill parity for engram_kv_proj.
+        let mut fused_ekv_vec = vec![0.0f32; 1536];
+        let mut ref_ek = vec![0.0f32; 768];
+        let mut ref_ev = vec![0.0f32; 768];
+        qmat_vec(&mmap, &engram_kv_proj, &acts[0], &mut fused_ekv_vec);
+        qmat_vec(&mmap, &key_proj, &acts[0], &mut ref_ek);
+        qmat_vec(&mmap, &val_proj, &acts[0], &mut ref_ev);
+        assert_bits_eq(&fused_ekv_vec[..768], &ref_ek, "decode engram key");
+        assert_bits_eq(&fused_ekv_vec[768..1536], &ref_ev, "decode engram val");
+
+        let mut fused_ekv_mat = vec![0.0f32; t_len * 1536];
+        let mut ref_ek_mat = vec![0.0f32; t_len * 768];
+        let mut ref_ev_mat = vec![0.0f32; t_len * 768];
+        qmat_mat(&mmap, &engram_kv_proj, &acts, &mut fused_ekv_mat);
+        qmat_mat(&mmap, &key_proj, &acts, &mut ref_ek_mat);
+        qmat_mat(&mmap, &val_proj, &acts, &mut ref_ev_mat);
+        for ti in 0..t_len {
+            let row = &fused_ekv_mat[ti * 1536..(ti + 1) * 1536];
+            assert_bits_eq(
+                &row[..768],
+                &ref_ek_mat[ti * 768..(ti + 1) * 768],
+                "prefill engram key",
+            );
+            assert_bits_eq(
+                &row[768..1536],
+                &ref_ev_mat[ti * 768..(ti + 1) * 768],
+                "prefill engram val",
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fused_mhc_begin_and_batched_match_unfused_bit_identically() {
+        let num_layers = 4usize;
+        let d_model = 768usize;
+        let lanes = 4usize;
+        let stream_dim = lanes * d_model;
+
+        let mut mmap = Vec::new();
+        let phi_pre = make_test_qmat(&mut mmap, num_layers * lanes, stream_dim, 4, 10);
+        let phi_post = make_test_qmat(&mut mmap, num_layers * lanes, stream_dim, 4, 20);
+        let phi_res = make_test_qmat(&mut mmap, num_layers * lanes * lanes, stream_dim, 4, 30);
+
+        let mhc = MhcWeights {
+            a_pre: vec![0.15, 0.25, 0.35, 0.45],
+            a_post: vec![0.20, 0.30, 0.40, 0.50],
+            a_res: vec![0.10, 0.20, 0.30, 0.40],
+            b_pre: (0..num_layers * lanes)
+                .map(|i| (i as f32 - 7.5) * 0.05)
+                .collect(),
+            b_post: (0..num_layers * lanes)
+                .map(|i| (i as f32 - 6.5) * 0.04)
+                .collect(),
+            b_res: (0..num_layers * lanes * lanes)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.08)
+                .collect(),
+            phi_pre,
+            phi_post,
+            phi_res,
+        };
+
+        let t_len = 20usize;
+        let mut streams = vec![0.0f32; t_len * stream_dim];
+        for (i, v) in streams.iter_mut().enumerate() {
+            *v = (((i * 19) % 89) as f32 - 44.0) * 0.02;
+        }
+
+        for layer in 0..num_layers {
+            let mhc_proj = QMat::concat_row_slices(
+                &mmap,
+                &[
+                    (&mhc.phi_pre, layer * lanes, lanes),
+                    (&mhc.phi_post, layer * lanes, lanes),
+                    (&mhc.phi_res, layer * lanes * lanes, lanes * lanes),
+                ],
+            )
+            .expect("fuse mhc_proj");
+            assert_eq!(mhc_proj.rows, 24);
+            assert_eq!(mhc_proj.cols, 3072);
+
+            let lane_idx = layer + 1;
+            let mut acts = vec![QuantizedActivation::default(); t_len];
+            let mut nx = vec![0.0f32; stream_dim];
+            for ti in 0..t_len {
+                let s = &streams[ti * stream_dim..(ti + 1) * stream_dim];
+                rms_norm_unscaled(s, &mut nx);
+                acts[ti].set(&nx, mhc_proj.group_size);
+            }
+
+            let mut mhc_out = vec![0.0f32; t_len * 24];
+            let mut u_batched = vec![0.0f32; t_len * d_model];
+            let mut steps_batched = vec![
+                MhcStep {
+                    h_pre: [0.0; 4],
+                    h_post: [0.0; 4],
+                    h_res: [[0.0; 4]; 4],
+                };
+                t_len
+            ];
+            batched_mhc_begin(
+                &mmap,
+                &mhc,
+                &mhc_proj,
+                layer,
+                lane_idx,
+                &streams,
+                &acts,
+                d_model,
+                &mut mhc_out,
+                &mut u_batched,
+                &mut steps_batched,
+            );
+
+            let mut quant = QuantizedActivation::default();
+            let mut u_ref = vec![0.0f32; d_model];
+            let mut u_fused = vec![0.0f32; d_model];
+            let mut mhc_vec = [0.0f32; 24];
+            let mut ref_pre = [0.0f32; 4];
+            let mut ref_post = [0.0f32; 4];
+            let mut ref_res = [0.0f32; 16];
+            for ti in 0..t_len {
+                // Verify raw fused mhc_proj projection is bit-identical to unfused slices.
+                qmat_vec(&mmap, &mhc_proj, &acts[ti], &mut mhc_vec);
+                qmat_vec_slice(
+                    &mmap,
+                    &mhc.phi_pre,
+                    layer * lanes,
+                    lanes,
+                    &acts[ti],
+                    &mut ref_pre,
+                );
+                qmat_vec_slice(
+                    &mmap,
+                    &mhc.phi_post,
+                    layer * lanes,
+                    lanes,
+                    &acts[ti],
+                    &mut ref_post,
+                );
+                qmat_vec_slice(
+                    &mmap,
+                    &mhc.phi_res,
+                    layer * lanes * lanes,
+                    lanes * lanes,
+                    &acts[ti],
+                    &mut ref_res,
+                );
+                assert_bits_eq(&mhc_vec[..4], &ref_pre, "decode mhc_proj pre");
+                assert_bits_eq(&mhc_vec[4..8], &ref_post, "decode mhc_proj post");
+                assert_bits_eq(&mhc_vec[8..24], &ref_res, "decode mhc_proj res");
+                assert_bits_eq(
+                    &mhc_out[ti * 24..ti * 24 + 4],
+                    &ref_pre,
+                    "prefill mhc_proj pre",
+                );
+                assert_bits_eq(
+                    &mhc_out[ti * 24 + 4..ti * 24 + 8],
+                    &ref_post,
+                    "prefill mhc_proj post",
+                );
+                assert_bits_eq(
+                    &mhc_out[ti * 24 + 8..(ti + 1) * 24],
+                    &ref_res,
+                    "prefill mhc_proj res",
+                );
+
+                let s = &streams[ti * stream_dim..(ti + 1) * stream_dim];
+                let step_ref = cact_core::kernels::mhc_begin(
+                    &mmap, &mhc, layer, lane_idx, s, d_model, &mut nx, &mut quant, &mut u_ref,
+                );
+                let step_fused = fused_mhc_begin(
+                    &mmap,
+                    &mhc,
+                    &mhc_proj,
+                    layer,
+                    lane_idx,
+                    s,
+                    d_model,
+                    &mut nx,
+                    &mut quant,
+                    &mut u_fused,
+                );
+
+                assert_bits_eq(&u_fused, &u_ref, "fused_mhc_begin u");
+                assert_bits_eq(
+                    &u_batched[ti * d_model..(ti + 1) * d_model],
+                    &u_ref,
+                    "batched_mhc_begin u",
+                );
+                assert_bits_eq(&step_fused.h_pre, &step_ref.h_pre, "fused h_pre");
+                assert_bits_eq(&step_fused.h_post, &step_ref.h_post, "fused h_post");
+                assert_bits_eq(&steps_batched[ti].h_pre, &step_ref.h_pre, "batched h_pre");
+                assert_bits_eq(
+                    &steps_batched[ti].h_post,
+                    &step_ref.h_post,
+                    "batched h_post",
+                );
+                for r in 0..lanes {
+                    assert_bits_eq(
+                        &step_fused.h_res[r],
+                        &steps_batched[ti].h_res[r],
+                        "fused vs batched h_res",
+                    );
+                    for c in 0..lanes {
+                        let diff = (step_fused.h_res[r][c] - step_ref.h_res[r][c]).abs();
+                        assert!(
+                            diff <= 1e-6,
+                            "fused vs cact_core mhc_begin h_res[{r}][{c}] diff={diff}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn fused_model_projections_match_archive_weights_bit_identically_if_model_present() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");
+        if !path.exists() {
+            return;
+        }
+
+        let model = NeedleModel::from_file(&path).expect("load needle3.cact");
+        let archive = model.archive();
+        let mmap = model.raw_bytes();
+        let h = model.header();
+
+        let input_768: Vec<f32> = (0..h.d_model)
+            .map(|c| ((c * 17) % 61) as f32 * 0.02 - 0.6)
+            .collect();
+        let mut act_768 = QuantizedActivation::default();
+        act_768.set(&input_768, 128);
+
+        let stream_3072: Vec<f32> = (0..h.mhc_lanes * h.d_model)
+            .map(|c| ((c * 13) % 73) as f32 * 0.015 - 0.5)
+            .collect();
+        let mut act_3072 = QuantizedActivation::default();
+        act_3072.set(&stream_3072, 128);
+
+        // Verify all 20 decoder layers' qkvg_proj [1568, 768] and mhc_proj [24, 3072].
+        let mut fused_qkvg = vec![0.0f32; 1568];
+        let mut ref_q = vec![0.0f32; 576];
+        let mut ref_k = vec![0.0f32; 96];
+        let mut ref_v = vec![0.0f32; 128];
+        let mut ref_g = vec![0.0f32; 768];
+        let mut fused_mhc = vec![0.0f32; 24];
+        let mut ref_pre = [0.0f32; 4];
+        let mut ref_post = [0.0f32; 4];
+        let mut ref_res = [0.0f32; 16];
+
+        for l in 0..h.num_layers {
+            let blk = &archive.decoder_blocks[l];
+            let qkvg_proj = model.fused_qkvg_proj(l);
+            assert_eq!((qkvg_proj.rows, qkvg_proj.cols), (1568, 768));
+            qmat_vec(mmap, qkvg_proj, &act_768, &mut fused_qkvg);
+            qmat_vec(mmap, &blk.q_proj, &act_768, &mut ref_q);
+            qmat_vec(mmap, &blk.k_proj, &act_768, &mut ref_k);
+            qmat_vec(mmap, &blk.v_proj, &act_768, &mut ref_v);
+            qmat_vec(mmap, &blk.gate_proj, &act_768, &mut ref_g);
+            assert_bits_eq(&fused_qkvg[..576], &ref_q, "model qkvg q");
+            assert_bits_eq(&fused_qkvg[576..672], &ref_k, "model qkvg k");
+            assert_bits_eq(&fused_qkvg[672..800], &ref_v, "model qkvg v");
+            assert_bits_eq(&fused_qkvg[800..1568], &ref_g, "model qkvg gate");
+
+            let mhc_proj = model.fused_mhc_proj(l);
+            assert_eq!((mhc_proj.rows, mhc_proj.cols), (24, 3072));
+            qmat_vec(mmap, mhc_proj, &act_3072, &mut fused_mhc);
+            qmat_vec_slice(
+                mmap,
+                &archive.decoder_mhc.phi_pre,
+                l * 4,
+                4,
+                &act_3072,
+                &mut ref_pre,
+            );
+            qmat_vec_slice(
+                mmap,
+                &archive.decoder_mhc.phi_post,
+                l * 4,
+                4,
+                &act_3072,
+                &mut ref_post,
+            );
+            qmat_vec_slice(
+                mmap,
+                &archive.decoder_mhc.phi_res,
+                l * 16,
+                16,
+                &act_3072,
+                &mut ref_res,
+            );
+            assert_bits_eq(&fused_mhc[..4], &ref_pre, "model mhc pre");
+            assert_bits_eq(&fused_mhc[4..8], &ref_post, "model mhc post");
+            assert_bits_eq(&fused_mhc[8..24], &ref_res, "model mhc res");
+        }
+
+        // Verify all 5 engram sites' engram_kv_proj [1536, 768].
+        let mut fused_ekv = vec![0.0f32; 1536];
+        let mut ref_ek = vec![0.0f32; 768];
+        let mut ref_ev = vec![0.0f32; 768];
+        for (site_idx, site) in archive.engrams.iter().enumerate() {
+            let ekv_proj = model.fused_engram_kv_proj(site_idx);
+            assert_eq!((ekv_proj.rows, ekv_proj.cols), (1536, 768));
+            qmat_vec(mmap, ekv_proj, &act_768, &mut fused_ekv);
+            qmat_vec(mmap, &site.key_proj, &act_768, &mut ref_ek);
+            qmat_vec(mmap, &site.value_proj, &act_768, &mut ref_ev);
+            assert_bits_eq(&fused_ekv[..768], &ref_ek, "model engram key");
+            assert_bits_eq(&fused_ekv[768..1536], &ref_ev, "model engram val");
+        }
     }
 }

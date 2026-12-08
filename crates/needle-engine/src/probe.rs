@@ -582,6 +582,7 @@ mod tests {
             n_groups,
             row_bytes,
             data_offset,
+            owned_indices: None,
             table,
             nf,
             nf_tiled4,
