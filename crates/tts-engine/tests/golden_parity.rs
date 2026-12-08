@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use tts_engine::{TtsEngine, postprocess_chunk};
+use tts_engine::{TtsEngine, TtsWorkspace, postprocess_chunk};
 
 #[derive(Debug, Deserialize)]
 struct GoldenMeta {
@@ -188,6 +188,37 @@ fn verify_variant(variant: &str, model_dir: &Path, golden_dir: &Path) {
     let (wav_err, wav_rmse) = report_tensor("11_wav_e2e(zero_n)", &trace.wav, &wav_ref);
     println!(
         "  [{variant}] e2e zero-noise: har={har_err:.2e}, wav_max={wav_err:.2e}, wav_rmse={wav_rmse:.2e}"
+    );
+
+    // 4. Verify bit-identical parity between TtsWorkspace fast path and forward_with_trace
+    let mut ws = TtsWorkspace::new();
+    let (ws_wav, ws_durs) = engine.model().forward_with_workspace(
+        &meta.tokens,
+        style_got,
+        meta.speed,
+        true,
+        0,
+        &mut ws,
+    );
+    assert_eq!(
+        ws_durs, trace.durations,
+        "{variant}: workspace durations mismatch"
+    );
+    assert_eq!(
+        ws_wav.len(),
+        trace.wav.len(),
+        "{variant}: workspace wav len mismatch"
+    );
+    for (idx, (&a, &b)) in ws_wav.iter().zip(trace.wav.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "{variant}: workspace wav bit mismatch at {idx}: {a} != {b}"
+        );
+    }
+    println!(
+        "  [{variant}] workspace vs trace: BIT-IDENTICAL ({} samples)",
+        ws_wav.len()
     );
 }
 

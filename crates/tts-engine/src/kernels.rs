@@ -532,17 +532,17 @@ pub fn matvec(w: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
     }
 }
 
-/// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`.
-#[must_use]
-pub fn linear_batch(
+/// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`, writing into `out[..m * n]`.
+pub fn linear_batch_into(
     a: &[f32],
     m: usize,
     k: usize,
     w: &[f32],
     n: usize,
     bias: Option<&[f32]>,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; m * n];
+    out: &mut [f32],
+) {
+    let out = &mut out[..m * n];
     let ops = m * n * k;
     if ops >= 65_536 && m >= 4 {
         out.par_chunks_mut(n)
@@ -564,6 +564,20 @@ pub fn linear_batch(
             }
         }
     }
+}
+
+/// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`.
+#[must_use]
+pub fn linear_batch(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    w: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; m * n];
+    linear_batch_into(a, m, k, w, n, bias, &mut out);
     out
 }
 
@@ -571,13 +585,38 @@ pub fn linear_batch(
 // Conv1d (standard & dilated) and ConvTranspose1d (standard & depthwise)
 // ============================================================================
 
-/// 1D convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`.
+/// Output time length for 1D convolution.
+#[must_use]
+pub const fn conv1d_out_len(
+    t_in: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+) -> usize {
+    let eff_k = dilation * (kernel_size - 1) + 1;
+    (t_in + 2 * padding - eff_k) / stride + 1
+}
+
+/// Output time length for 1D transposed convolution.
+#[must_use]
+pub const fn conv_transpose1d_out_len(
+    t_in: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    output_padding: usize,
+) -> usize {
+    (t_in - 1) * stride - 2 * padding + kernel_size + output_padding
+}
+
+/// 1D convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`, writing into `output[..c_out * t_out]`.
 ///
 /// Uses zero-copy, 4-channel-unrolled SIMD AXPY for `stride == 1` (covering >95% of
 /// generator & decoder FLOPs) and direct SIMD loops for `stride > 1`.
+/// Returns `t_out`.
 #[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn conv1d(
+pub fn conv1d_into(
     input: &[f32],
     c_in: usize,
     t_in: usize,
@@ -588,10 +627,10 @@ pub fn conv1d(
     stride: usize,
     padding: usize,
     dilation: usize,
-) -> (Vec<f32>, usize) {
-    let eff_k = dilation * (kernel_size - 1) + 1;
-    let t_out = (t_in + 2 * padding - eff_k) / stride + 1;
-    let mut output = vec![0.0f32; c_out * t_out];
+    output: &mut [f32],
+) -> usize {
+    let t_out = conv1d_out_len(t_in, kernel_size, stride, padding, dilation);
+    let output = &mut output[..c_out * t_out];
 
     let work = c_out * c_in * kernel_size * t_out;
     let use_par = work >= 32_768 && c_out >= 8;
@@ -599,6 +638,8 @@ pub fn conv1d(
     let compute_channel = |co: usize, out_ch: &mut [f32]| {
         if let Some(b) = bias {
             out_ch.fill(b[co]);
+        } else {
+            out_ch.fill(0.0);
         }
         let w_co = &weight[co * c_in * kernel_size..(co + 1) * c_in * kernel_size];
 
@@ -665,16 +706,53 @@ pub fn conv1d(
         }
     }
 
-    (output, t_out)
+    t_out
 }
 
-/// 1D transposed convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`.
+/// 1D convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`.
+///
+/// Uses zero-copy, 4-channel-unrolled SIMD AXPY for `stride == 1` (covering >95% of
+/// generator & decoder FLOPs) and direct SIMD loops for `stride > 1`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn conv1d(
+    input: &[f32],
+    c_in: usize,
+    t_in: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    c_out: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+) -> (Vec<f32>, usize) {
+    let t_out = conv1d_out_len(t_in, kernel_size, stride, padding, dilation);
+    let mut output = vec![0.0f32; c_out * t_out];
+    let out_t = conv1d_into(
+        input,
+        c_in,
+        t_in,
+        weight,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        &mut output,
+    );
+    (output, out_t)
+}
+
+/// 1D transposed convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`,
+/// writing into `output[..c_out * t_out]`.
 ///
 /// Supports `groups == 1` (standard) and `groups == c_in` (depthwise, e.g. `AdainResBlk1d.pool`).
 /// Weight layout matches `PyTorch`: `[C_in, C_out / groups, K]`.
+/// Returns `t_out`.
 #[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn conv_transpose1d(
+pub fn conv_transpose1d_into(
     input: &[f32],
     c_in: usize,
     t_in: usize,
@@ -686,9 +764,10 @@ pub fn conv_transpose1d(
     padding: usize,
     output_padding: usize,
     groups: usize,
-) -> (Vec<f32>, usize) {
-    let t_out = (t_in - 1) * stride - 2 * padding + kernel_size + output_padding;
-    let mut output = vec![0.0f32; c_out * t_out];
+    output: &mut [f32],
+) -> usize {
+    let t_out = conv_transpose1d_out_len(t_in, kernel_size, stride, padding, output_padding);
+    let output = &mut output[..c_out * t_out];
 
     if groups == c_in && c_in == c_out {
         // Depthwise ConvTranspose1d (e.g. AdainResBlk1d.pool)
@@ -698,6 +777,8 @@ pub fn conv_transpose1d(
             .for_each(|(c, out_ch)| {
                 if let Some(b) = bias {
                     out_ch.fill(b[c]);
+                } else {
+                    out_ch.fill(0.0);
                 }
                 let in_ch = &input[c * t_in..(c + 1) * t_in];
                 let w_c = &weight[c * kernel_size..(c + 1) * kernel_size];
@@ -711,7 +792,7 @@ pub fn conv_transpose1d(
                     }
                 }
             });
-        return (output, t_out);
+        return t_out;
     }
 
     debug_assert_eq!(groups, 1);
@@ -721,6 +802,8 @@ pub fn conv_transpose1d(
     let compute_co = |co: usize, out_ch: &mut [f32]| {
         if let Some(b) = bias {
             out_ch.fill(b[co]);
+        } else {
+            out_ch.fill(0.0);
         }
         // Group by k so inner loop over ti writes strided with good cache locality on input[ci]
         for ci in 0..c_in {
@@ -756,7 +839,45 @@ pub fn conv_transpose1d(
         }
     }
 
-    (output, t_out)
+    t_out
+}
+
+/// 1D transposed convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`.
+///
+/// Supports `groups == 1` (standard) and `groups == c_in` (depthwise, e.g. `AdainResBlk1d.pool`).
+/// Weight layout matches `PyTorch`: `[C_in, C_out / groups, K]`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn conv_transpose1d(
+    input: &[f32],
+    c_in: usize,
+    t_in: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    c_out: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    output_padding: usize,
+    groups: usize,
+) -> (Vec<f32>, usize) {
+    let t_out = conv_transpose1d_out_len(t_in, kernel_size, stride, padding, output_padding);
+    let mut output = vec![0.0f32; c_out * t_out];
+    let out_t = conv_transpose1d_into(
+        input,
+        c_in,
+        t_in,
+        weight,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        output_padding,
+        groups,
+        &mut output,
+    );
+    (output, out_t)
 }
 
 // ============================================================================
@@ -783,8 +904,14 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Scratch length required by [`bilstm_into`]: `x_proj[seq_len*4*H]`, `h[H]`, `c[H]`, `h_proj[4*H]`.
+#[must_use]
+pub const fn bilstm_scratch_len(seq_len: usize, hidden_size: usize) -> usize {
+    (seq_len * 4 + 6) * hidden_size
+}
+
 #[allow(clippy::too_many_arguments)]
-fn lstm_dir_pass(
+fn lstm_dir_pass_into(
     x: &[f32],
     seq_len: usize,
     in_size: usize,
@@ -793,17 +920,22 @@ fn lstm_dir_pass(
     reverse: bool,
     out: &mut [f32],
     out_offset: usize,
+    scratch: &mut [f32],
 ) {
     let g4 = 4 * h_size;
+    let (x_proj, rest) = scratch.split_at_mut(seq_len * g4);
+    let (h, rest) = rest.split_at_mut(h_size);
+    let (c, rest) = rest.split_at_mut(h_size);
+    let h_proj = &mut rest[..g4];
+
     // Batched input projection for all timesteps at once: [seq_len, 4 * h_size]
-    let x_proj = linear_batch(x, seq_len, in_size, &w.w_ih, g4, Some(&w.bias));
-    let mut h = vec![0.0f32; h_size];
-    let mut c = vec![0.0f32; h_size];
-    let mut h_proj = vec![0.0f32; g4];
+    linear_batch_into(x, seq_len, in_size, &w.w_ih, g4, Some(&w.bias), x_proj);
+    h.fill(0.0);
+    c.fill(0.0);
 
     for step in 0..seq_len {
         let t = if reverse { seq_len - 1 - step } else { step };
-        matvec(&w.w_hh, None, &h, &mut h_proj);
+        matvec(&w.w_hh, None, h, h_proj);
         let xp = &x_proj[t * g4..(t + 1) * g4];
         let out_slice =
             &mut out[t * (2 * h_size) + out_offset..t * (2 * h_size) + out_offset + h_size];
@@ -821,30 +953,46 @@ fn lstm_dir_pass(
     }
 }
 
-/// Run a 1-layer bidirectional LSTM on `[T, input_size]` -> `[T, 2 * hidden_size]`.
-#[must_use]
-pub fn bilstm(x: &[f32], seq_len: usize, weights: &BiLstmWeights) -> Vec<f32> {
-    let mut out = vec![0.0f32; seq_len * 2 * weights.hidden_size];
-    lstm_dir_pass(
+/// Run a 1-layer bidirectional LSTM on `[T, input_size]` -> `out[..T * 2 * hidden_size]`,
+/// using `scratch[..bilstm_scratch_len(seq_len, weights.hidden_size)]`.
+pub fn bilstm_into(
+    x: &[f32],
+    seq_len: usize,
+    weights: &BiLstmWeights,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) {
+    let out = &mut out[..seq_len * 2 * weights.hidden_size];
+    lstm_dir_pass_into(
         x,
         seq_len,
         weights.input_size,
         weights.hidden_size,
         &weights.fwd,
         false,
-        &mut out,
+        out,
         0,
+        scratch,
     );
-    lstm_dir_pass(
+    lstm_dir_pass_into(
         x,
         seq_len,
         weights.input_size,
         weights.hidden_size,
         &weights.rev,
         true,
-        &mut out,
+        out,
         weights.hidden_size,
+        scratch,
     );
+}
+
+/// Run a 1-layer bidirectional LSTM on `[T, input_size]` -> `[T, 2 * hidden_size]`.
+#[must_use]
+pub fn bilstm(x: &[f32], seq_len: usize, weights: &BiLstmWeights) -> Vec<f32> {
+    let mut out = vec![0.0f32; seq_len * 2 * weights.hidden_size];
+    let mut scratch = vec![0.0f32; bilstm_scratch_len(seq_len, weights.hidden_size)];
+    bilstm_into(x, seq_len, weights, &mut out, &mut scratch);
     out
 }
 
@@ -889,10 +1037,10 @@ pub fn layer_norm_inplace(
 }
 
 /// Channel-first `AdaIN1d`: `InstanceNorm1d(eps=1e-5)` (optional affine `norm_w`/`norm_b`)
-/// followed by `(1 + gamma) * y + beta` where `(gamma, beta) = split(fc(style))`.
+/// followed by `(1 + gamma) * y + beta` where `(gamma, beta) = split(fc(style))`,
+/// writing into `out[..c * t]` using `gb_scratch[..2 * c]`.
 #[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn adain1d(
+pub fn adain1d_into(
     x: &[f32],
     c: usize,
     t: usize,
@@ -901,12 +1049,13 @@ pub fn adain1d(
     fc_b: &[f32],
     norm_w: Option<&[f32]>,
     norm_b: Option<&[f32]>,
-) -> Vec<f32> {
-    let mut gb = vec![0.0f32; 2 * c];
-    matvec(fc_w, Some(fc_b), style, &mut gb);
+    out: &mut [f32],
+    gb_scratch: &mut [f32],
+) {
+    let gb = &mut gb_scratch[..2 * c];
+    matvec(fc_w, Some(fc_b), style, gb);
     let (gamma, beta) = gb.split_at(c);
 
-    let mut out = vec![0.0f32; c * t];
     let inv_t = 1.0 / (t as f64);
     for ch in 0..c {
         let src = &x[ch * t..(ch + 1) * t];
@@ -933,7 +1082,97 @@ pub fn adain1d(
             *d = (v - mean_f32) * scale + shift;
         }
     }
+}
+
+/// In-place channel-first `AdaIN1d`: `InstanceNorm1d(eps=1e-5)` (optional affine `norm_w`/`norm_b`)
+/// followed by `(1 + gamma) * y + beta` where `(gamma, beta) = split(fc(style))`,
+/// using `gb_scratch[..2 * c]`.
+#[allow(clippy::too_many_arguments)]
+pub fn adain1d_inplace(
+    x: &mut [f32],
+    c: usize,
+    t: usize,
+    style: &[f32],
+    fc_w: &[f32],
+    fc_b: &[f32],
+    norm_w: Option<&[f32]>,
+    norm_b: Option<&[f32]>,
+    gb_scratch: &mut [f32],
+) {
+    let gb = &mut gb_scratch[..2 * c];
+    matvec(fc_w, Some(fc_b), style, gb);
+    let (gamma, beta) = gb.split_at(c);
+
+    let inv_t = 1.0 / (t as f64);
+    for ch in 0..c {
+        let row = &mut x[ch * t..(ch + 1) * t];
+        let mean: f64 = row.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_t;
+        let var: f64 = row
+            .iter()
+            .map(|&v| {
+                let d = f64::from(v) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            * inv_t;
+        let inv_std = (1.0 / (var + 1e-5_f64).sqrt()) as f32;
+        let mean_f32 = mean as f32;
+        let g = 1.0 + gamma[ch];
+        let b = beta[ch];
+        let nw = norm_w.map_or(1.0, |w| w[ch]);
+        let nb = norm_b.map_or(0.0, |bb| bb[ch]);
+        // Combined affine: g * (nw * (v - mean) * inv_std + nb) + b
+        let scale = g * nw * inv_std;
+        let shift = g * nb + b;
+        for v in row.iter_mut() {
+            *v = (*v - mean_f32) * scale + shift;
+        }
+    }
+}
+
+/// Channel-first `AdaIN1d`: `InstanceNorm1d(eps=1e-5)` (optional affine `norm_w`/`norm_b`)
+/// followed by `(1 + gamma) * y + beta` where `(gamma, beta) = split(fc(style))`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn adain1d(
+    x: &[f32],
+    c: usize,
+    t: usize,
+    style: &[f32],
+    fc_w: &[f32],
+    fc_b: &[f32],
+    norm_w: Option<&[f32]>,
+    norm_b: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut gb = vec![0.0f32; 2 * c];
+    let mut out = vec![0.0f32; c * t];
+    adain1d_into(
+        x, c, t, style, fc_w, fc_b, norm_w, norm_b, &mut out, &mut gb,
+    );
     out
+}
+
+/// `AdaLayerNorm` on `[T, C]`: `LayerNorm(no affine, eps=1e-5)` then `(1 + gamma) * y + beta`,
+/// using `gb_scratch[..2 * c]`.
+pub fn ada_layer_norm_inplace_with_scratch(
+    x: &mut [f32],
+    t: usize,
+    c: usize,
+    style: &[f32],
+    fc_w: &[f32],
+    fc_b: &[f32],
+    gb_scratch: &mut [f32],
+) {
+    let gb = &mut gb_scratch[..2 * c];
+    matvec(fc_w, Some(fc_b), style, gb);
+    let (gamma, beta) = gb.split_at(c);
+    layer_norm_inplace(x, t, c, None, None, 1e-5);
+    for r in 0..t {
+        let row = &mut x[r * c..(r + 1) * c];
+        for j in 0..c {
+            row[j] = (1.0 + gamma[j]) * row[j] + beta[j];
+        }
+    }
 }
 
 /// `AdaLayerNorm` on `[T, C]`: `LayerNorm(no affine, eps=1e-5)` then `(1 + gamma) * y + beta`.
@@ -946,15 +1185,7 @@ pub fn ada_layer_norm_inplace(
     fc_b: &[f32],
 ) {
     let mut gb = vec![0.0f32; 2 * c];
-    matvec(fc_w, Some(fc_b), style, &mut gb);
-    let (gamma, beta) = gb.split_at(c);
-    layer_norm_inplace(x, t, c, None, None, 1e-5);
-    for r in 0..t {
-        let row = &mut x[r * c..(r + 1) * c];
-        for j in 0..c {
-            row[j] = (1.0 + gamma[j]) * row[j] + beta[j];
-        }
-    }
+    ada_layer_norm_inplace_with_scratch(x, t, c, style, fc_w, fc_b, &mut gb);
 }
 
 /// `gelu_new` (Hendrycks & Gimpel tanh approximation used by ALBERT).
@@ -1011,11 +1242,9 @@ pub fn softmax_inplace(x: &mut [f32]) {
     }
 }
 
-/// Nearest-neighbor 1D upsample `[C, T]` -> `[C, T * scale]`.
-#[must_use]
-pub fn upsample_nearest_1d(x: &[f32], c: usize, t: usize, scale: usize) -> Vec<f32> {
+/// Nearest-neighbor 1D upsample `[C, T]` -> `out[..C * T * scale]`.
+pub fn upsample_nearest_1d_into(x: &[f32], c: usize, t: usize, scale: usize, out: &mut [f32]) {
     let t_out = t * scale;
-    let mut out = vec![0.0f32; c * t_out];
     for ch in 0..c {
         let src = &x[ch * t..(ch + 1) * t];
         let dst = &mut out[ch * t_out..(ch + 1) * t_out];
@@ -1023,15 +1252,21 @@ pub fn upsample_nearest_1d(x: &[f32], c: usize, t: usize, scale: usize) -> Vec<f
             dst[i * scale..(i + 1) * scale].fill(val);
         }
     }
+}
+
+/// Nearest-neighbor 1D upsample `[C, T]` -> `[C, T * scale]`.
+#[must_use]
+pub fn upsample_nearest_1d(x: &[f32], c: usize, t: usize, scale: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; c * t * scale];
+    upsample_nearest_1d_into(x, c, t, scale, &mut out);
     out
 }
 
-/// Linear 1D interpolation matching `PyTorch` `F.interpolate(..., mode='linear', align_corners=False)`.
-#[must_use]
-pub fn interpolate_linear_1d(x: &[f32], c: usize, n_in: usize, n_out: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; c * n_out];
+/// Linear 1D interpolation matching `PyTorch` `F.interpolate(..., mode='linear', align_corners=False)`,
+/// writing into `out[..c * n_out]`.
+pub fn interpolate_linear_1d_into(x: &[f32], c: usize, n_in: usize, n_out: usize, out: &mut [f32]) {
     if n_in == 0 || n_out == 0 {
-        return out;
+        return;
     }
     let ratio = (n_in as f64) / (n_out as f64);
     let max_idx = (n_in - 1) as f64;
@@ -1046,31 +1281,48 @@ pub fn interpolate_linear_1d(x: &[f32], c: usize, n_in: usize, n_out: usize) -> 
             *d = src[i0] * (1.0 - frac) + src[i1] * frac;
         }
     }
+}
+
+/// Linear 1D interpolation matching `PyTorch` `F.interpolate(..., mode='linear', align_corners=False)`.
+#[must_use]
+pub fn interpolate_linear_1d(x: &[f32], c: usize, n_in: usize, n_out: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; c * n_out];
+    interpolate_linear_1d_into(x, c, n_in, n_out, &mut out);
     out
 }
 
-/// `ReflectionPad1d((1, 0))` on channel-first `[C, T]` -> `[C, T + 1]`.
-#[must_use]
-pub fn reflection_pad_left_1(x: &[f32], c: usize, t: usize) -> Vec<f32> {
+/// `ReflectionPad1d((1, 0))` on channel-first `[C, T]` -> `out[..C * (T + 1)]`.
+pub fn reflection_pad_left_1_into(x: &[f32], c: usize, t: usize, out: &mut [f32]) {
     let t_out = t + 1;
-    let mut out = vec![0.0f32; c * t_out];
     for ch in 0..c {
         let src = &x[ch * t..(ch + 1) * t];
         let dst = &mut out[ch * t_out..(ch + 1) * t_out];
         dst[0] = if t > 1 { src[1] } else { src[0] };
         dst[1..].copy_from_slice(src);
     }
+}
+
+/// `ReflectionPad1d((1, 0))` on channel-first `[C, T]` -> `[C, T + 1]`.
+#[must_use]
+pub fn reflection_pad_left_1(x: &[f32], c: usize, t: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; c * (t + 1)];
+    reflection_pad_left_1_into(x, c, t, &mut out);
     out
+}
+
+/// Transpose `[rows, cols]` -> `out[..rows * cols]` (`[cols, rows]`).
+pub fn transpose_2d_into(x: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
+    for r in 0..rows {
+        for c in 0..cols {
+            out[c * rows + r] = x[r * cols + c];
+        }
+    }
 }
 
 /// Transpose `[rows, cols]` -> `[cols, rows]`.
 #[must_use]
 pub fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        for c in 0..cols {
-            out[c * rows + r] = x[r * cols + c];
-        }
-    }
+    transpose_2d_into(x, rows, cols, &mut out);
     out
 }
