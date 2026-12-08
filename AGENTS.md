@@ -20,7 +20,7 @@ Pure-Rust local voice assistant suite for Home Assistant (`quickwah` all-in-one,
 - **Pure Rust**: No Python, C/C++ FFI, or OpenSSL (`rustls` only). Keep `cact-core`, `whistle-engine`, `needle-engine`, and `tts-engine` sync and network-free.
 - **Baseline x86-64 + runtime SIMD**: Never add `-C target-cpu=native` or global AVX flags (must run on non-AVX CPUs like Celeron J4125); use runtime dispatch (`AVX2+FMA`, `SSSE3/SSE4.1`, `ARM64 NEON/dotprod`).
 - **CI gates**: Workspace warns on `unsafe_code`, `clippy::all`, `clippy::pedantic`; CI enforces `-D warnings`, `cargo deny check`, and `gitleaks`. Never commit secrets or log `QUICKWAH_HA_TOKEN`.
-- **Git**: Never commit directly to `main`. Branch from `main`, use Conventional Commits, push, and open a PR with `gh pr create`.
+- **Git**: Never commit directly to `main`. Branch from `main`, use Conventional Commits, push, open a PR with `gh pr create`, and watch PR checks to completion (`gh pr checks <num> --watch`) before reporting done.
 
 ## Commands
 - Checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check`, `gitleaks git --redact -c .github/gitleaks.toml .`
