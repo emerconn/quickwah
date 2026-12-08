@@ -26,7 +26,9 @@ use crate::kv_cache::KvCache;
 use crate::model::NeedleModel;
 use crate::probe::ProbeAccumulator;
 use crate::prompt::PromptError;
-use crate::tokenizer::{NeedleTokenizer, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID};
+use crate::tokenizer::{
+    NeedleTokenizer, THINK_CLOSE_ID, THINK_OPEN_ID, TOOL_CALL_CLOSE_ID, TOOL_CALL_OPEN_ID,
+};
 use crate::{NeedleError, Result};
 
 /// Maximum number of active NFA branches retained for `anyOf`/`oneOf` unions.
@@ -2074,23 +2076,54 @@ pub fn generate_constrained_with_probe(
     let mut generated = Vec::with_capacity(opts.max_new_tokens.min(256));
     let mut grammar_state: Option<GrammarState> = None;
     let mut masked_logits = Vec::with_capacity(model.out_vocab());
+    let mut in_think = false;
+    let mut think_tokens = 0usize;
 
     let select_token = |logits: &[f32],
                         g: Option<&TokenGrammarMask>,
                         st: Option<&GrammarState>,
+                        in_think_now: bool,
+                        think_count: usize,
+                        history: &[u32],
                         buf: &mut Vec<f32>|
      -> u32 {
+        if in_think_now && opts.max_think_tokens.is_some_and(|cap| think_count >= cap) {
+            return THINK_CLOSE_ID;
+        }
         if let (Some(mask), Some(state)) = (g, st) {
             buf.clear();
             buf.extend_from_slice(logits);
             mask.mask_logits(state, buf);
+            argmax(buf)
+        } else if in_think_now && opts.think_repetition_penalty > 1.0 && !history.is_empty() {
+            buf.clear();
+            buf.extend_from_slice(logits);
+            apply_think_repetition_penalty(
+                buf,
+                history,
+                opts.think_repetition_penalty,
+                &opts.stop_tokens,
+            );
             argmax(buf)
         } else {
             argmax(logits)
         }
     };
 
-    let update_grammar = |tok: u32, g: Option<&TokenGrammarMask>, st: &mut Option<GrammarState>| {
+    let update_state = |tok: u32,
+                        g: Option<&TokenGrammarMask>,
+                        st: &mut Option<GrammarState>,
+                        in_think_now: &mut bool,
+                        think_count: &mut usize| {
+        if tok == THINK_OPEN_ID {
+            *in_think_now = true;
+            *think_count = 0;
+        } else if tok == THINK_CLOSE_ID {
+            *in_think_now = false;
+        } else if *in_think_now {
+            *think_count += 1;
+        }
+
         if tok == TOOL_CALL_OPEN_ID {
             if let Some(mask) = g {
                 *st = Some(mask.grammar().initial_state());
@@ -2126,7 +2159,13 @@ pub fn generate_constrained_with_probe(
             });
         }
         generated.push(first);
-        update_grammar(first, grammar, &mut grammar_state);
+        update_state(
+            first,
+            grammar,
+            &mut grammar_state,
+            &mut in_think,
+            &mut think_tokens,
+        );
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
                 tokens: generated,
@@ -2143,7 +2182,15 @@ pub fn generate_constrained_with_probe(
             ws,
         )?
         .ok_or(NeedleError::EmptyPrompt)?;
-        select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits)
+        select_token(
+            logits,
+            grammar,
+            grammar_state.as_ref(),
+            in_think,
+            think_tokens,
+            &generated,
+            &mut masked_logits,
+        )
     } else {
         let logits = prefill_inner_with_probe(
             model,
@@ -2155,7 +2202,15 @@ pub fn generate_constrained_with_probe(
             ws,
         )?
         .ok_or(NeedleError::EmptyPrompt)?;
-        select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits)
+        select_token(
+            logits,
+            grammar,
+            grammar_state.as_ref(),
+            in_think,
+            think_tokens,
+            &generated,
+            &mut masked_logits,
+        )
     };
 
     loop {
@@ -2166,7 +2221,13 @@ pub fn generate_constrained_with_probe(
             });
         }
         generated.push(next_token);
-        update_grammar(next_token, grammar, &mut grammar_state);
+        update_state(
+            next_token,
+            grammar,
+            &mut grammar_state,
+            &mut in_think,
+            &mut think_tokens,
+        );
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
                 tokens: generated,
@@ -2183,6 +2244,55 @@ pub fn generate_constrained_with_probe(
             ws,
         )?
         .ok_or(NeedleError::EmptyPrompt)?;
-        next_token = select_token(logits, grammar, grammar_state.as_ref(), &mut masked_logits);
+        next_token = select_token(
+            logits,
+            grammar,
+            grammar_state.as_ref(),
+            in_think,
+            think_tokens,
+            &generated,
+            &mut masked_logits,
+        );
+    }
+}
+
+/// Applies a mild repetition penalty to recently generated tokens while inside `<think>...</think>`
+/// (never penalizing `</think>`, `<tool_call>`, or stop tokens) to break greedy repetition loops
+/// at reduced ladder depths (`L < 20`).
+fn apply_think_repetition_penalty(
+    logits: &mut [f32],
+    history: &[u32],
+    penalty: f32,
+    stop_tokens: &[u32],
+) {
+    const WINDOW: usize = 64;
+    let start = history.len().saturating_sub(WINDOW);
+    let mut seen = [0u32; WINDOW];
+    let mut seen_len = 0usize;
+
+    for &tok in &history[start..] {
+        if tok == THINK_OPEN_ID
+            || tok == THINK_CLOSE_ID
+            || tok == TOOL_CALL_OPEN_ID
+            || tok == TOOL_CALL_CLOSE_ID
+            || stop_tokens.contains(&tok)
+        {
+            continue;
+        }
+        if seen[..seen_len].contains(&tok) {
+            continue;
+        }
+        if seen_len < WINDOW {
+            seen[seen_len] = tok;
+            seen_len += 1;
+        }
+        let idx = tok as usize;
+        if let Some(val) = logits.get_mut(idx) {
+            if *val > 0.0 {
+                *val /= penalty;
+            } else {
+                *val *= penalty;
+            }
+        }
     }
 }

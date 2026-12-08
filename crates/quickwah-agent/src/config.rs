@@ -17,15 +17,16 @@ pub const DEFAULT_MAX_ENTITIES: usize = 20;
 
 /// Default confidence threshold at or above which tool calls execute automatically.
 ///
-/// Calibrated for `needle3.cact`'s `confidence_head` sigmoid range (where valid single- and
-/// multi-tool turns typically score `0.25–0.60` while explicit `<tool_call>[]</tool_call>`
-/// handles out-of-scope refusals).
-pub const DEFAULT_ACT_THRESHOLD: f32 = 0.25;
+/// Defaults to `0.0` (opt-in confidence gating) so Needle 3's native `<tool_call>[]</tool_call>`
+/// refusal handles out-of-scope utterances without blocking valid tool calls on single-turn
+/// Assist pipelines. Set `QUICKWAH_AGENT_ACT_THRESHOLD` / `QUICKWAH_AGENT_CONFIRM_THRESHOLD`
+/// to enable threshold gating.
+pub const DEFAULT_ACT_THRESHOLD: f32 = 0.0;
 
 /// Default confidence threshold at or above which the agent asks the user to confirm.
 ///
-/// Scores below this threshold are refused.
-pub const DEFAULT_CONFIRM_THRESHOLD: f32 = 0.10;
+/// Scores below this threshold are refused. Defaults to `0.0` (opt-in).
+pub const DEFAULT_CONFIRM_THRESHOLD: f32 = 0.0;
 
 /// Default maximum number of prefilled tool-schema prefixes kept in the KV cache.
 pub const DEFAULT_PREFIX_CACHE_CAPACITY: usize = 4;
