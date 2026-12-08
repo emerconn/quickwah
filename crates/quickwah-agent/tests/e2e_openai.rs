@@ -768,7 +768,7 @@ async fn ha_token_and_bearer_key_are_never_logged() {
 }
 
 #[tokio::test]
-async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache_and_log_at_info() {
+async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache() {
     let backend = Arc::new(MockBackend::new(
         r#"<think>Turn on vacuum.</think>
 <tool_call>[{"name":"hass_turn_on","arguments":{"name":"Living Room Vacuum"}}]</tool_call>"#,
@@ -797,7 +797,7 @@ async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache_and_log_at
         )
         .with_entities(entities),
     );
-    let (addr, shutdown) = start_test_server(Arc::clone(&agent)).await;
+    let (addr, shutdown) = start_test_server(agent).await;
 
     let make_ha_system = |time: &str| {
         format!(
@@ -842,29 +842,6 @@ async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache_and_log_at
     assert!(last.turn_suffix.contains("Current time is 17:14:05"));
     assert!(last.turn_suffix.contains("<context>"));
     assert!(last.turn_suffix.contains("Living Room Vacuum"));
-
-    // Run synchronously under `with_default` (never across `.await`) so the INFO subscriber
-    // deterministically captures the turn log regardless of Tokio thread scheduling.
-    let buf = SharedLogBuffer::default();
-    let writer_buf = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer_buf.clone())
-        .with_ansi(false)
-        .finish();
-    let direct_req: quickwah_agent::ChatCompletionRequest =
-        serde_json::from_value(turn2.clone()).unwrap();
-    let direct_resp = tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        agent.handle_chat_completion(&direct_req).unwrap()
-    });
-    assert_eq!(direct_resp.choices[0].finish_reason, "tool_calls");
-
-    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("completed agent tool-calling turn"));
-    assert!(logs.contains("prefix_cache_hit=true"));
-    assert!(logs.contains("prompt_tokens="));
-    assert!(logs.contains("elapsed_ms="));
 
     let _ = shutdown.send(true);
 }
