@@ -54,3 +54,12 @@ opt-level = 3
 
 [profile.release.package.rayon-core]
 opt-level = 3
+
+[profile.release.package.loqui-g2p]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
