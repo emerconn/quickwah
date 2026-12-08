@@ -2,7 +2,7 @@
 
 use std::f32::consts::PI;
 
-use crate::kernels::{interpolate_linear_1d, upsample_nearest_1d};
+use crate::kernels::{interpolate_linear_1d_into, upsample_nearest_1d_into};
 
 /// Pure-Rust implementation of `PyTorch`'s `TorchSTFT` (`torch.stft` / `torch.istft`)
 /// for small `n_fft` (e.g. `n_fft = 20, hop_length = 5`) using precomputed DFT + periodic Hann
@@ -72,16 +72,60 @@ impl TorchStft {
         }
     }
 
-    /// Forward STFT (`center=True, pad_mode='reflect'`).
-    ///
-    /// Returns `(magnitude, phase, n_frames)` where `magnitude` and `phase` are channel-first
-    /// `[freq_bins, n_frames]`.
+    /// FFT window size.
     #[must_use]
-    pub fn transform(&self, input: &[f32]) -> (Vec<f32>, Vec<f32>, usize) {
+    pub const fn n_fft(&self) -> usize {
+        self.n_fft
+    }
+
+    /// Hop length between adjacent STFT frames.
+    #[must_use]
+    pub const fn hop_length(&self) -> usize {
+        self.hop_length
+    }
+
+    /// Number of one-sided frequency bins (`n_fft / 2 + 1`).
+    #[must_use]
+    pub const fn freq_bins(&self) -> usize {
+        self.freq_bins
+    }
+
+    /// Number of output STFT frames for a waveform of length `input_len`.
+    #[must_use]
+    pub const fn transform_n_frames(&self, input_len: usize) -> usize {
+        let pad = self.n_fft / 2;
+        let padded_len = input_len + 2 * pad;
+        (padded_len - self.n_fft) / self.hop_length + 1
+    }
+
+    /// Padded overlap-add buffer length required by [`Self::inverse_into`].
+    #[must_use]
+    pub const fn inverse_pad_len(&self, n_frames: usize) -> usize {
+        (n_frames - 1) * self.hop_length + self.n_fft
+    }
+
+    /// Unpadded output waveform length produced by [`Self::inverse_into`].
+    #[must_use]
+    pub const fn inverse_out_len(&self, n_frames: usize) -> usize {
+        self.inverse_pad_len(n_frames) - 2 * (self.n_fft / 2)
+    }
+
+    /// Forward STFT (`center=True, pad_mode='reflect'`), writing into caller-provided buffers.
+    ///
+    /// `padded_scratch` must have length `>= input.len() + 2 * (n_fft / 2)`.
+    /// `mag_out` and `phase_out` must each have length `>= freq_bins * n_frames`.
+    /// Returns `n_frames`.
+    pub fn transform_into(
+        &self,
+        input: &[f32],
+        padded_scratch: &mut [f32],
+        mag_out: &mut [f32],
+        phase_out: &mut [f32],
+    ) -> usize {
         let pad = self.n_fft / 2;
         let len = input.len();
         let padded_len = len + 2 * pad;
-        let mut padded = vec![0.0f32; padded_len];
+        let padded = &mut padded_scratch[..padded_len];
 
         // Reflect padding matching torch.nn.functional.pad(..., mode='reflect')
         for (i, dst) in padded.iter_mut().enumerate().take(pad) {
@@ -94,9 +138,9 @@ impl TorchStft {
             padded[pad + len + i] = input[src];
         }
 
-        let n_frames = (padded_len - self.n_fft) / self.hop_length + 1;
-        let mut mag = vec![0.0f32; self.freq_bins * n_frames];
-        let mut phase = vec![0.0f32; self.freq_bins * n_frames];
+        let n_frames = self.transform_n_frames(len);
+        let mag = &mut mag_out[..self.freq_bins * n_frames];
+        let phase = &mut phase_out[..self.freq_bins * n_frames];
 
         for t in 0..n_frames {
             let frame = &padded[t * self.hop_length..t * self.hop_length + self.n_fft];
@@ -115,20 +159,50 @@ impl TorchStft {
             }
         }
 
-        (mag, phase, n_frames)
+        n_frames
     }
 
-    /// Inverse STFT (`center=True`, overlap-add normalized by squared Hann window).
+    /// Forward STFT (`center=True, pad_mode='reflect'`).
     ///
-    /// Takes `mag` and `phase` of shape `[freq_bins, n_frames]` and returns waveform `[L]`.
+    /// Returns `(magnitude, phase, n_frames)` where `magnitude` and `phase` are channel-first
+    /// `[freq_bins, n_frames]`.
     #[must_use]
-    pub fn inverse(&self, mag: &[f32], phase: &[f32], n_frames: usize) -> Vec<f32> {
+    pub fn transform(&self, input: &[f32]) -> (Vec<f32>, Vec<f32>, usize) {
         let pad = self.n_fft / 2;
-        let out_pad_len = (n_frames - 1) * self.hop_length + self.n_fft;
-        let mut out = vec![0.0f32; out_pad_len];
-        let mut win_sq = vec![0.0f32; out_pad_len];
-        let mut re_buf = vec![0.0f32; self.freq_bins];
-        let mut im_buf = vec![0.0f32; self.freq_bins];
+        let padded_len = input.len() + 2 * pad;
+        let n_frames = self.transform_n_frames(input.len());
+        let mut padded = vec![0.0f32; padded_len];
+        let mut mag = vec![0.0f32; self.freq_bins * n_frames];
+        let mut phase = vec![0.0f32; self.freq_bins * n_frames];
+        let nf = self.transform_into(input, &mut padded, &mut mag, &mut phase);
+        (mag, phase, nf)
+    }
+
+    /// Inverse STFT (`center=True`, overlap-add normalized by squared Hann window),
+    /// writing into `wav_out[..inverse_out_len(n_frames)]`.
+    ///
+    /// `out_pad_scratch` and `win_sq_scratch` must each have length `>= inverse_pad_len(n_frames)`.
+    /// `re_im_scratch` must have length `>= 2 * freq_bins`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inverse_into(
+        &self,
+        mag: &[f32],
+        phase: &[f32],
+        n_frames: usize,
+        out_pad_scratch: &mut [f32],
+        win_sq_scratch: &mut [f32],
+        re_im_scratch: &mut [f32],
+        wav_out: &mut [f32],
+    ) {
+        let pad = self.n_fft / 2;
+        let out_pad_len = self.inverse_pad_len(n_frames);
+        let out = &mut out_pad_scratch[..out_pad_len];
+        let win_sq = &mut win_sq_scratch[..out_pad_len];
+        out.fill(0.0);
+        win_sq.fill(0.0);
+
+        let (re_buf, rest) = re_im_scratch.split_at_mut(self.freq_bins);
+        let im_buf = &mut rest[..self.freq_bins];
 
         for t in 0..n_frames {
             for k in 0..self.freq_bins {
@@ -158,7 +232,30 @@ impl TorchStft {
             }
         }
 
-        out[pad..out_pad_len - pad].to_vec()
+        let out_len = out_pad_len - 2 * pad;
+        wav_out[..out_len].copy_from_slice(&out[pad..out_pad_len - pad]);
+    }
+
+    /// Inverse STFT (`center=True`, overlap-add normalized by squared Hann window).
+    ///
+    /// Takes `mag` and `phase` of shape `[freq_bins, n_frames]` and returns waveform `[L]`.
+    #[must_use]
+    pub fn inverse(&self, mag: &[f32], phase: &[f32], n_frames: usize) -> Vec<f32> {
+        let out_pad_len = self.inverse_pad_len(n_frames);
+        let mut out_pad = vec![0.0f32; out_pad_len];
+        let mut win_sq = vec![0.0f32; out_pad_len];
+        let mut re_im = vec![0.0f32; 2 * self.freq_bins];
+        let mut wav = vec![0.0f32; self.inverse_out_len(n_frames)];
+        self.inverse_into(
+            mag,
+            phase,
+            n_frames,
+            &mut out_pad,
+            &mut win_sq,
+            &mut re_im,
+            &mut wav,
+        );
+        wav
     }
 }
 
@@ -224,22 +321,43 @@ pub struct SourceModuleHnNsf {
 }
 
 impl SourceModuleHnNsf {
-    /// Generate `har_source` of length `f0_len * upsample_scale` from `f0` (`[f0_len]`).
+    /// Generate `har_source` of length `f0.len() * upsample_scale` into `out[..len]`
+    /// using caller-provided scratch buffers:
+    /// - `f0_up`: `>= len`
+    /// - `sines`: `>= (harmonic_num + 1) * len`
+    /// - `rad_buf`: `>= len` (reused as `phase_up`)
+    /// - `rad_ds`: `>= f0.len()`
+    /// - `phase_ds`: `>= f0.len()`
     ///
     /// When `zero_noise` is `true`, `rand_ini` and additive Gaussian noise are set to `0.0`
     /// for 100% deterministic golden parity against `PyTorch`.
-    #[must_use]
-    pub fn forward(&self, f0: &[f32], zero_noise: bool, rng: &mut SimpleRng) -> Vec<f32> {
-        let f0_up = upsample_nearest_1d(f0, 1, f0.len(), self.upsample_scale);
-        let len = f0_up.len();
-        let dim = self.harmonic_num + 1;
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_into(
+        &self,
+        f0: &[f32],
+        zero_noise: bool,
+        rng: &mut SimpleRng,
+        out: &mut [f32],
+        f0_up: &mut [f32],
+        sines: &mut [f32],
+        rad_buf: &mut [f32],
+        rad_ds: &mut [f32],
+        phase_ds: &mut [f32],
+    ) {
         let f0_len = f0.len();
+        let len = f0_len * self.upsample_scale;
+        let dim = self.harmonic_num + 1;
+
+        let f0_up = &mut f0_up[..len];
+        upsample_nearest_1d_into(f0, 1, f0_len, self.upsample_scale, f0_up);
+
+        let sines = &mut sines[..dim * len];
+        let rad_buf = &mut rad_buf[..len];
+        let rad_ds = &mut rad_ds[..f0_len];
+        let phase_ds = &mut phase_ds[..f0_len];
+        let out = &mut out[..len];
 
         // Generate harmonics: dim channels of length `len`.
-        let mut sines = vec![0.0f32; dim * len];
-        let mut rad_buf = vec![0.0f32; len];
-        let mut phase_ds = vec![0.0f32; f0_len];
-
         for h in 0..dim {
             let mult = (h + 1) as f32;
             for t in 0..len {
@@ -251,24 +369,23 @@ impl SourceModuleHnNsf {
             }
 
             // Downsample rad_values by 1/upsample_scale (linear, align_corners=False)
-            let rad_ds = interpolate_linear_1d(&rad_buf, 1, len, f0_len);
+            interpolate_linear_1d_into(rad_buf, 1, len, f0_len, rad_ds);
             // Cumulative sum * 2 * pi, then * upsample_scale (matching PyTorch op order)
             let mut acc = 0.0f32;
             for t in 0..f0_len {
                 acc += rad_ds[t];
                 phase_ds[t] = (acc * 2.0 * PI) * (self.upsample_scale as f32);
             }
-            // Upsample back to `len` (linear, align_corners=False)
-            let phase_up = interpolate_linear_1d(&phase_ds, 1, f0_len, len);
+            // Upsample back to `len` (linear, align_corners=False), reusing `rad_buf` as `phase_up`
+            interpolate_linear_1d_into(phase_ds, 1, f0_len, len, rad_buf);
 
             let dst = &mut sines[h * len..(h + 1) * len];
             for t in 0..len {
-                dst[t] = phase_up[t].sin() * self.sine_amp;
+                dst[t] = rad_buf[t].sin() * self.sine_amp;
             }
         }
 
         // Apply voiced/unvoiced mask + additive noise, then linear + tanh merge.
-        let mut out = vec![0.0f32; len];
         let unvoiced_amp = self.sine_amp / 3.0;
         for t in 0..len {
             let uv = if f0_up[t] > self.voiced_threshold {
@@ -289,6 +406,34 @@ impl SourceModuleHnNsf {
             }
             out[t] = sum.tanh();
         }
+    }
+
+    /// Generate `har_source` of length `f0_len * upsample_scale` from `f0` (`[f0_len]`).
+    ///
+    /// When `zero_noise` is `true`, `rand_ini` and additive Gaussian noise are set to `0.0`
+    /// for 100% deterministic golden parity against `PyTorch`.
+    #[must_use]
+    pub fn forward(&self, f0: &[f32], zero_noise: bool, rng: &mut SimpleRng) -> Vec<f32> {
+        let f0_len = f0.len();
+        let len = f0_len * self.upsample_scale;
+        let dim = self.harmonic_num + 1;
+        let mut out = vec![0.0f32; len];
+        let mut f0_up = vec![0.0f32; len];
+        let mut sines = vec![0.0f32; dim * len];
+        let mut rad_buf = vec![0.0f32; len];
+        let mut rad_ds = vec![0.0f32; f0_len];
+        let mut phase_ds = vec![0.0f32; f0_len];
+        self.forward_into(
+            f0,
+            zero_noise,
+            rng,
+            &mut out,
+            &mut f0_up,
+            &mut sines,
+            &mut rad_buf,
+            &mut rad_ds,
+            &mut phase_ds,
+        );
         out
     }
 }

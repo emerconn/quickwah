@@ -5,12 +5,17 @@
 use crate::TtsError;
 use crate::config::ArchitectureConfig;
 use crate::kernels::{
-    BiLstmWeights, LstmDirWeights, ada_layer_norm_inplace, adain1d, bilstm, conv_transpose1d,
-    conv1d, dot_f32, gelu_new_inplace, layer_norm_inplace, leaky_relu_inplace, linear_batch,
-    reflection_pad_left_1, snake1d_inplace, softmax_inplace, transpose_2d, upsample_nearest_1d,
+    BiLstmWeights, LstmDirWeights, ada_layer_norm_inplace, ada_layer_norm_inplace_with_scratch,
+    adain1d, adain1d_inplace, adain1d_into, bilstm, bilstm_into, bilstm_scratch_len,
+    conv_transpose1d, conv_transpose1d_into, conv_transpose1d_out_len, conv1d, conv1d_into,
+    conv1d_out_len, dot_f32, gelu_new_inplace, layer_norm_inplace, leaky_relu_inplace,
+    linear_batch, linear_batch_into, reflection_pad_left_1, reflection_pad_left_1_into,
+    snake1d_inplace, softmax_inplace, transpose_2d, transpose_2d_into, upsample_nearest_1d,
+    upsample_nearest_1d_into,
 };
 use crate::stft::{SimpleRng, SourceModuleHnNsf, TorchStft};
 use crate::weights::SafeTensors;
+use crate::workspace::{TtsWorkspace, ensure_len};
 
 const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
@@ -56,6 +61,19 @@ impl LinearLayer {
             self.out_dim,
             self.bias.as_deref(),
         )
+    }
+
+    fn forward_batch_into(&self, x: &[f32], rows: usize, out: &mut Vec<f32>) {
+        let dst = ensure_len(out, rows * self.out_dim);
+        linear_batch_into(
+            x,
+            rows,
+            self.in_dim,
+            &self.weight,
+            self.out_dim,
+            self.bias.as_deref(),
+            dst,
+        );
     }
 }
 
@@ -151,6 +169,30 @@ impl Conv1dLayer {
             self.dilation,
         )
     }
+
+    fn forward_into(&self, x: &[f32], t_in: usize, out: &mut Vec<f32>) -> usize {
+        let t_out = conv1d_out_len(
+            t_in,
+            self.kernel_size,
+            self.stride,
+            self.padding,
+            self.dilation,
+        );
+        let dst = ensure_len(out, self.c_out * t_out);
+        conv1d_into(
+            x,
+            self.c_in,
+            t_in,
+            &self.weight,
+            self.bias.as_deref(),
+            self.c_out,
+            self.kernel_size,
+            self.stride,
+            self.padding,
+            self.dilation,
+            dst,
+        )
+    }
 }
 
 struct ConvTranspose1dLayer {
@@ -213,6 +255,31 @@ impl ConvTranspose1dLayer {
             self.padding,
             self.output_padding,
             self.groups,
+        )
+    }
+
+    fn forward_into(&self, x: &[f32], t_in: usize, out: &mut Vec<f32>) -> usize {
+        let t_out = conv_transpose1d_out_len(
+            t_in,
+            self.kernel_size,
+            self.stride,
+            self.padding,
+            self.output_padding,
+        );
+        let dst = ensure_len(out, self.c_out * t_out);
+        conv_transpose1d_into(
+            x,
+            self.c_in,
+            t_in,
+            &self.weight,
+            self.bias.as_deref(),
+            self.c_out,
+            self.kernel_size,
+            self.stride,
+            self.padding,
+            self.output_padding,
+            self.groups,
+            dst,
         )
     }
 }
@@ -291,6 +358,45 @@ impl AdaIn1dLayer {
             self.norm_w.as_deref(),
             self.norm_b.as_deref(),
         )
+    }
+
+    fn forward_into(
+        &self,
+        x: &[f32],
+        t: usize,
+        style: &[f32],
+        out: &mut Vec<f32>,
+        gb: &mut Vec<f32>,
+    ) {
+        let dst = ensure_len(out, self.channels * t);
+        let gb_slice = ensure_len(gb, 2 * self.channels);
+        adain1d_into(
+            x,
+            self.channels,
+            t,
+            style,
+            &self.fc_w,
+            &self.fc_b,
+            self.norm_w.as_deref(),
+            self.norm_b.as_deref(),
+            dst,
+            gb_slice,
+        );
+    }
+
+    fn forward_inplace(&self, x: &mut [f32], t: usize, style: &[f32], gb: &mut Vec<f32>) {
+        let gb_slice = ensure_len(gb, 2 * self.channels);
+        adain1d_inplace(
+            x,
+            self.channels,
+            t,
+            style,
+            &self.fc_w,
+            &self.fc_b,
+            self.norm_w.as_deref(),
+            self.norm_b.as_deref(),
+            gb_slice,
+        );
     }
 }
 
@@ -416,6 +522,71 @@ impl AdainResBlk1d {
         }
         (res, t_out)
     }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn forward_into(
+        &self,
+        x: &[f32],
+        t_in: usize,
+        style: &[f32],
+        out: &mut Vec<f32>,
+        s1: &mut Vec<f32>,
+        s2: &mut Vec<f32>,
+        gb: &mut Vec<f32>,
+    ) -> usize {
+        // Residual branch
+        self.norm1.forward_into(x, t_in, style, s1, gb);
+        leaky_relu_inplace(&mut s1[..self.dim_in * t_in], 0.2);
+        let (t_mid, h_in_s1) = if let Some(ref pool) = self.pool {
+            let t_pool = pool.forward_into(&s1[..self.dim_in * t_in], t_in, s2);
+            let t_c1 = self
+                .conv1
+                .forward_into(&s2[..self.dim_in * t_pool], t_pool, s1);
+            (t_c1, true)
+        } else {
+            let t_c1 = self.conv1.forward_into(&s1[..self.dim_in * t_in], t_in, s2);
+            (t_c1, false)
+        };
+        let h_buf: &mut [f32] = if h_in_s1 { s1 } else { s2 };
+        let h_len = self.dim_out * t_mid;
+        self.norm2
+            .forward_inplace(&mut h_buf[..h_len], t_mid, style, gb);
+        leaky_relu_inplace(&mut h_buf[..h_len], 0.2);
+        let t_out = self.conv2.forward_into(&h_buf[..h_len], t_mid, out);
+
+        // Shortcut branch (both s1 and s2 are now free)
+        let out_len = self.dim_out * t_out;
+        let res = &mut out[..out_len];
+        if self.upsample {
+            let t_sc = t_in * 2;
+            let sc_up_len = self.dim_in * t_sc;
+            upsample_nearest_1d_into(x, self.dim_in, t_in, 2, ensure_len(s1, sc_up_len));
+            if let Some(ref c1x1) = self.conv1x1 {
+                let t_c = c1x1.forward_into(&s1[..sc_up_len], t_sc, s2);
+                debug_assert_eq!(t_out, t_c);
+                for (r, &s) in res.iter_mut().zip(s2[..out_len].iter()) {
+                    *r = (*r + s) * INV_SQRT_2;
+                }
+            } else {
+                debug_assert_eq!(t_out, t_sc);
+                for (r, &s) in res.iter_mut().zip(s1[..out_len].iter()) {
+                    *r = (*r + s) * INV_SQRT_2;
+                }
+            }
+        } else if let Some(ref c1x1) = self.conv1x1 {
+            let t_sc = c1x1.forward_into(x, t_in, s1);
+            debug_assert_eq!(t_out, t_sc);
+            for (r, &s) in res.iter_mut().zip(s1[..out_len].iter()) {
+                *r = (*r + s) * INV_SQRT_2;
+            }
+        } else {
+            debug_assert_eq!(t_out, t_in);
+            for (r, &s) in res.iter_mut().zip(x[..out_len].iter()) {
+                *r = (*r + s) * INV_SQRT_2;
+            }
+        }
+        t_out
+    }
 }
 
 struct AdaInResBlock1 {
@@ -512,6 +683,31 @@ impl AdaInResBlock1 {
         }
         x
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inplace(
+        &self,
+        x: &mut [f32],
+        t: usize,
+        style: &[f32],
+        s1: &mut Vec<f32>,
+        s2: &mut Vec<f32>,
+        gb: &mut Vec<f32>,
+    ) {
+        let len = self.channels * t;
+        let x = &mut x[..len];
+        for i in 0..self.convs1.len() {
+            self.adain1[i].forward_into(x, t, style, s1, gb);
+            snake1d_inplace(&mut s1[..len], self.channels, t, &self.alpha1[i]);
+            self.convs1[i].forward_into(&s1[..len], t, s2);
+            self.adain2[i].forward_inplace(&mut s2[..len], t, style, gb);
+            snake1d_inplace(&mut s2[..len], self.channels, t, &self.alpha2[i]);
+            self.convs2[i].forward_into(&s2[..len], t, s1);
+            for (dst, &add) in x.iter_mut().zip(s1[..len].iter()) {
+                *dst += add;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -579,6 +775,42 @@ impl TextEncoder {
         let tc = transpose_2d(&x, h, t);
         let lstm_out = bilstm(&tc, t, &self.lstm); // [T, H]
         transpose_2d(&lstm_out, t, h) // [H, T]
+    }
+
+    /// Writes `[H, T]` into `ws.t_en[..H * T]`.
+    fn forward_into(&self, tokens: &[usize], ws: &mut TtsWorkspace) {
+        let t = tokens.len();
+        let h = self.channels;
+        let n = t * h;
+
+        let emb_tc = ensure_len(&mut ws.buf_a, n);
+        for (i, &tok) in tokens.iter().enumerate() {
+            emb_tc[i * h..(i + 1) * h].copy_from_slice(&self.embedding[tok * h..(tok + 1) * h]);
+        }
+        transpose_2d_into(&ws.buf_a[..n], t, h, ensure_len(&mut ws.buf_b, n));
+
+        for (conv, gamma, beta) in &self.convs {
+            conv.forward_into(&ws.buf_b[..n], t, &mut ws.buf_a);
+            transpose_2d_into(&ws.buf_a[..n], h, t, ensure_len(&mut ws.buf_b, n));
+            layer_norm_inplace(&mut ws.buf_b[..n], t, h, Some(gamma), Some(beta), 1e-5);
+            leaky_relu_inplace(&mut ws.buf_b[..n], 0.2);
+            transpose_2d_into(&ws.buf_b[..n], t, h, ensure_len(&mut ws.buf_a, n));
+            std::mem::swap(&mut ws.buf_a, &mut ws.buf_b);
+        }
+
+        transpose_2d_into(&ws.buf_b[..n], h, t, ensure_len(&mut ws.buf_a, n));
+        let scratch = ensure_len(
+            &mut ws.bilstm_scratch,
+            bilstm_scratch_len(t, self.lstm.hidden_size),
+        );
+        bilstm_into(
+            &ws.buf_a[..n],
+            t,
+            &self.lstm,
+            ensure_len(&mut ws.buf_b, n),
+            scratch,
+        );
+        transpose_2d_into(&ws.buf_b[..n], t, h, ensure_len(&mut ws.t_en, n));
     }
 }
 
@@ -738,6 +970,102 @@ impl Albert {
         }
         x
     }
+
+    /// Writes `[T, hidden_size]` into `ws.buf_a[..T * hidden_size]`.
+    fn forward_into(&self, tokens: &[usize], ws: &mut TtsWorkspace) {
+        let t = tokens.len();
+        let e = self.emb_size;
+        let h = self.hidden_size;
+        let th = t * h;
+        let head_dim = h / self.num_heads;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        let emb = ensure_len(&mut ws.buf_b, t * e);
+        for (pos, &tok) in tokens.iter().enumerate() {
+            for j in 0..e {
+                emb[pos * e + j] =
+                    self.word_emb[tok * e + j] + self.pos_emb[pos * e + j] + self.type_emb[j];
+            }
+        }
+        layer_norm_inplace(
+            emb,
+            t,
+            e,
+            Some(&self.emb_ln_w),
+            Some(&self.emb_ln_b),
+            self.eps,
+        );
+        self.emb_proj
+            .forward_batch_into(&ws.buf_b[..t * e], t, &mut ws.buf_a);
+
+        for _ in 0..self.num_layers {
+            self.q_proj
+                .forward_batch_into(&ws.buf_a[..th], t, &mut ws.buf_b);
+            self.k_proj
+                .forward_batch_into(&ws.buf_a[..th], t, &mut ws.buf_c);
+            self.v_proj
+                .forward_batch_into(&ws.buf_a[..th], t, &mut ws.res_acc);
+
+            let scores = ensure_len(&mut ws.scores_buf, t);
+            let ctx = ensure_len(&mut ws.har_buf, th);
+            ctx.fill(0.0);
+            let q = &ws.buf_b[..th];
+            let k = &ws.buf_c[..th];
+            let v = &ws.res_acc[..th];
+
+            for head in 0..self.num_heads {
+                let ho = head * head_dim;
+                for i in 0..t {
+                    let qi = &q[i * h + ho..i * h + ho + head_dim];
+                    for j in 0..t {
+                        let kj = &k[j * h + ho..j * h + ho + head_dim];
+                        scores[j] = dot_f32(qi, kj) * scale;
+                    }
+                    softmax_inplace(scores);
+                    let ci = &mut ctx[i * h + ho..i * h + ho + head_dim];
+                    for (j, &w) in scores.iter().enumerate() {
+                        let vj = &v[j * h + ho..j * h + ho + head_dim];
+                        for d in 0..head_dim {
+                            ci[d] += w * vj[d];
+                        }
+                    }
+                }
+            }
+
+            self.o_proj
+                .forward_batch_into(&ws.har_buf[..th], t, &mut ws.buf_b);
+            for (a, &orig) in ws.buf_b[..th].iter_mut().zip(ws.buf_a[..th].iter()) {
+                *a += orig;
+            }
+            layer_norm_inplace(
+                &mut ws.buf_b[..th],
+                t,
+                h,
+                Some(&self.attn_ln_w),
+                Some(&self.attn_ln_b),
+                self.eps,
+            );
+
+            self.ffn
+                .forward_batch_into(&ws.buf_b[..th], t, &mut ws.buf_a);
+            let ff_len = t * self.ffn.out_dim;
+            gelu_new_inplace(&mut ws.buf_a[..ff_len]);
+            self.ffn_out
+                .forward_batch_into(&ws.buf_a[..ff_len], t, &mut ws.buf_c);
+            for (f, &a) in ws.buf_c[..th].iter_mut().zip(ws.buf_b[..th].iter()) {
+                *f += a;
+            }
+            layer_norm_inplace(
+                &mut ws.buf_c[..th],
+                t,
+                h,
+                Some(&self.full_ln_w),
+                Some(&self.full_ln_b),
+                self.eps,
+            );
+            std::mem::swap(&mut ws.buf_a, &mut ws.buf_c);
+        }
+    }
 }
 
 struct ProsodyPredictor {
@@ -873,6 +1201,146 @@ impl ProsodyPredictor {
         let (n_out, _) = self.n_proj.forward(&n, t_n);
 
         (f0_out, n_out)
+    }
+
+    /// Reads `d_en_tc` (`[T, H]`) from `ws.buf_b`, writes `d` (`[T, H + S]`) into `ws.buf_a`.
+    fn duration_encode_from_tc_into(&self, t: usize, sp: &[f32], ws: &mut TtsWorkspace) {
+        let h = self.hidden_dim;
+        let s = self.style_dim;
+        let hs = h + s;
+        concat_style_into(&ws.buf_b[..t * h], t, h, sp, &mut ws.buf_a);
+        for (lstm, fc_w, fc_b) in &self.dur_blocks {
+            let scratch = ensure_len(
+                &mut ws.bilstm_scratch,
+                bilstm_scratch_len(t, lstm.hidden_size),
+            );
+            bilstm_into(
+                &ws.buf_a[..t * hs],
+                t,
+                lstm,
+                ensure_len(&mut ws.buf_b, t * h),
+                scratch,
+            );
+            let gb = ensure_len(&mut ws.gb_scratch, 2 * h);
+            ada_layer_norm_inplace_with_scratch(&mut ws.buf_b[..t * h], t, h, sp, fc_w, fc_b, gb);
+            concat_style_into(&ws.buf_b[..t * h], t, h, sp, &mut ws.buf_a);
+        }
+    }
+
+    /// Reads `d` (`[T, H + S]`) from `ws.buf_a`, returns integer durations `[T]`.
+    fn predict_durations_into(&self, t: usize, speed: f32, ws: &mut TtsWorkspace) -> Vec<usize> {
+        let h = self.hidden_dim;
+        let hs = h + self.style_dim;
+        let scratch = ensure_len(
+            &mut ws.bilstm_scratch,
+            bilstm_scratch_len(t, self.lstm.hidden_size),
+        );
+        bilstm_into(
+            &ws.buf_a[..t * hs],
+            t,
+            &self.lstm,
+            ensure_len(&mut ws.buf_b, t * h),
+            scratch,
+        );
+        self.duration_proj
+            .forward_batch_into(&ws.buf_b[..t * h], t, &mut ws.buf_c);
+        let logits = &ws.buf_c[..t * self.max_dur];
+        let mut durations = Vec::with_capacity(t);
+        for i in 0..t {
+            let row = &logits[i * self.max_dur..(i + 1) * self.max_dur];
+            let sum: f32 = row.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).sum();
+            let dur = (sum / speed).round_ties_even().max(1.0) as usize;
+            durations.push(dur);
+        }
+        durations
+    }
+
+    /// Reads `en` (`[H + S, T_dur]`) from `ws.buf_a`, writes `f0` into `ws.f0_buf[..2 * T_dur]`
+    /// and `n` into `ws.n_buf[..2 * T_dur]`.
+    fn f0_n_train_into(&self, t_dur: usize, sp: &[f32], ws: &mut TtsWorkspace) {
+        let h = self.hidden_dim;
+        let hs = h + self.style_dim;
+        transpose_2d_into(
+            &ws.buf_a[..hs * t_dur],
+            hs,
+            t_dur,
+            ensure_len(&mut ws.buf_b, t_dur * hs),
+        );
+        let scratch = ensure_len(
+            &mut ws.bilstm_scratch,
+            bilstm_scratch_len(t_dur, self.shared.hidden_size),
+        );
+        bilstm_into(
+            &ws.buf_b[..t_dur * hs],
+            t_dur,
+            &self.shared,
+            ensure_len(&mut ws.buf_a, t_dur * h),
+            scratch,
+        );
+        transpose_2d_into(
+            &ws.buf_a[..t_dur * h],
+            t_dur,
+            h,
+            ensure_len(&mut ws.har_buf, h * t_dur),
+        );
+
+        // F0 branch (reads shared_ct from ws.har_buf without mutating it)
+        let mut t_f0 = t_dur;
+        for (idx, blk) in self.f0_blocks.iter().enumerate() {
+            if idx == 0 {
+                t_f0 = blk.forward_into(
+                    &ws.har_buf[..h * t_dur],
+                    t_f0,
+                    sp,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                    &mut ws.buf_c,
+                    &mut ws.gb_scratch,
+                );
+            } else {
+                t_f0 = blk.forward_into(
+                    &ws.buf_a[..blk.dim_in * t_f0],
+                    t_f0,
+                    sp,
+                    &mut ws.res_acc,
+                    &mut ws.buf_b,
+                    &mut ws.buf_c,
+                    &mut ws.gb_scratch,
+                );
+                std::mem::swap(&mut ws.buf_a, &mut ws.res_acc);
+            }
+        }
+        self.f0_proj
+            .forward_into(&ws.buf_a[..self.f0_proj.c_in * t_f0], t_f0, &mut ws.f0_buf);
+
+        // N branch (reads shared_ct from ws.har_buf)
+        let mut t_n = t_dur;
+        for (idx, blk) in self.n_blocks.iter().enumerate() {
+            if idx == 0 {
+                t_n = blk.forward_into(
+                    &ws.har_buf[..h * t_dur],
+                    t_n,
+                    sp,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                    &mut ws.buf_c,
+                    &mut ws.gb_scratch,
+                );
+            } else {
+                t_n = blk.forward_into(
+                    &ws.buf_a[..blk.dim_in * t_n],
+                    t_n,
+                    sp,
+                    &mut ws.res_acc,
+                    &mut ws.buf_b,
+                    &mut ws.buf_c,
+                    &mut ws.gb_scratch,
+                );
+                std::mem::swap(&mut ws.buf_a, &mut ws.res_acc);
+            }
+        }
+        self.n_proj
+            .forward_into(&ws.buf_a[..self.n_proj.c_in * t_n], t_n, &mut ws.n_buf);
     }
 }
 
@@ -1091,6 +1559,163 @@ impl Generator {
         let phase: Vec<f32> = post[half..2 * half].iter().map(|&v| v.sin()).collect();
         self.stft.inverse(&spec, &phase, t_post)
     }
+
+    /// Reads `pre_gen` (`[up_ch, t_in]`) from `ws.buf_a` and `f0` (`[f0_len]`) from `ws.f0_buf`,
+    /// returning the synthesized waveform `Vec<f32>`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn forward_into(
+        &self,
+        t_in: usize,
+        sa: &[f32],
+        f0_len: usize,
+        zero_noise: bool,
+        rng: &mut SimpleRng,
+        ws: &mut TtsWorkspace,
+    ) -> Vec<f32> {
+        let src_len = f0_len * self.source.upsample_scale;
+        let sines_len = (self.source.harmonic_num + 1) * src_len;
+        self.source.forward_into(
+            &ws.f0_buf[..f0_len],
+            zero_noise,
+            rng,
+            ensure_len(&mut ws.res_acc, src_len),
+            ensure_len(&mut ws.buf_c, src_len),
+            ensure_len(&mut ws.buf_b, sines_len),
+            ensure_len(&mut ws.har_buf, src_len),
+            ensure_len(&mut ws.f0_ds_buf, f0_len),
+            ensure_len(&mut ws.n_ds_buf, f0_len),
+        );
+
+        let padded_len = src_len + 2 * (self.stft.n_fft() / 2);
+        let n_frames = self.stft.transform_n_frames(src_len);
+        let half_har = self.stft.freq_bins() * n_frames;
+        let har_slice = ensure_len(&mut ws.har_buf, 2 * half_har);
+        let (mag_out, phase_out) = har_slice.split_at_mut(half_har);
+        let n_frames_out = self.stft.transform_into(
+            &ws.res_acc[..src_len],
+            ensure_len(&mut ws.buf_b, padded_len),
+            mag_out,
+            phase_out,
+        );
+        debug_assert_eq!(n_frames_out, n_frames);
+
+        let mut t = t_in;
+        let num_ups = self.ups.len();
+        for i in 0..num_ups {
+            let c_in = self.upsample_initial_channel >> i;
+            let c_cur = self.upsample_initial_channel >> (i + 1);
+
+            leaky_relu_inplace(&mut ws.buf_a[..c_in * t], 0.1);
+            let mut t_up = self.ups[i].forward_into(&ws.buf_a[..c_in * t], t, &mut ws.buf_b);
+            if i == num_ups - 1 {
+                let dst = ensure_len(&mut ws.buf_a, c_cur * (t_up + 1));
+                reflection_pad_left_1_into(&ws.buf_b[..c_cur * t_up], c_cur, t_up, dst);
+                t_up += 1;
+            } else {
+                std::mem::swap(&mut ws.buf_a, &mut ws.buf_b);
+            }
+
+            let t_src = self.noise_convs[i].forward_into(
+                &ws.har_buf[..2 * half_har],
+                n_frames,
+                &mut ws.buf_b,
+            );
+            debug_assert_eq!(t_src, t_up);
+            let cur_len = c_cur * t_up;
+            self.noise_res[i].forward_inplace(
+                &mut ws.buf_b[..cur_len],
+                t_src,
+                sa,
+                &mut ws.buf_c,
+                &mut ws.res_acc,
+                &mut ws.gb_scratch,
+            );
+            for (u, &s) in ws.buf_a[..cur_len]
+                .iter_mut()
+                .zip(ws.buf_b[..cur_len].iter())
+            {
+                *u += s;
+            }
+
+            // Resblocks: accumulate into ws.res_acc in exact order j = 0..num_kernels
+            ensure_len(&mut ws.res_acc, cur_len).copy_from_slice(&ws.buf_a[..cur_len]);
+            self.resblocks[i * self.num_kernels].forward_inplace(
+                &mut ws.res_acc[..cur_len],
+                t_up,
+                sa,
+                &mut ws.buf_b,
+                &mut ws.buf_c,
+                &mut ws.gb_scratch,
+            );
+            for j in 1..self.num_kernels {
+                if j + 1 < self.num_kernels {
+                    ensure_len(&mut ws.buf_d, cur_len).copy_from_slice(&ws.buf_a[..cur_len]);
+                    self.resblocks[i * self.num_kernels + j].forward_inplace(
+                        &mut ws.buf_d[..cur_len],
+                        t_up,
+                        sa,
+                        &mut ws.buf_b,
+                        &mut ws.buf_c,
+                        &mut ws.gb_scratch,
+                    );
+                    for (a, &b) in ws.res_acc[..cur_len]
+                        .iter_mut()
+                        .zip(ws.buf_d[..cur_len].iter())
+                    {
+                        *a += b;
+                    }
+                } else {
+                    self.resblocks[i * self.num_kernels + j].forward_inplace(
+                        &mut ws.buf_a[..cur_len],
+                        t_up,
+                        sa,
+                        &mut ws.buf_b,
+                        &mut ws.buf_c,
+                        &mut ws.gb_scratch,
+                    );
+                    for (a, &b) in ws.res_acc[..cur_len]
+                        .iter_mut()
+                        .zip(ws.buf_a[..cur_len].iter())
+                    {
+                        *a += b;
+                    }
+                }
+            }
+            let inv_k = 1.0 / (self.num_kernels as f32);
+            for v in &mut ws.res_acc[..cur_len] {
+                *v *= inv_k;
+            }
+            std::mem::swap(&mut ws.buf_a, &mut ws.res_acc);
+            t = t_up;
+        }
+
+        // NOTE: PyTorch F.leaky_relu(x) defaults to negative_slope = 0.01!
+        let last_ch = self.conv_post.c_in;
+        leaky_relu_inplace(&mut ws.buf_a[..last_ch * t], 0.01);
+        let t_post = self
+            .conv_post
+            .forward_into(&ws.buf_a[..last_ch * t], t, &mut ws.buf_b);
+        let freq_bins = self.post_n_fft / 2 + 1;
+        let half = freq_bins * t_post;
+        for v in &mut ws.buf_b[..half] {
+            *v = v.exp();
+        }
+        for v in &mut ws.buf_b[half..2 * half] {
+            *v = v.sin();
+        }
+        let out_pad_len = self.stft.inverse_pad_len(t_post);
+        let mut wav = vec![0.0f32; self.stft.inverse_out_len(t_post)];
+        self.stft.inverse_into(
+            &ws.buf_b[..half],
+            &ws.buf_b[half..2 * half],
+            t_post,
+            ensure_len(&mut ws.buf_a, out_pad_len),
+            ensure_len(&mut ws.res_acc, out_pad_len),
+            ensure_len(&mut ws.gb_scratch, 2 * freq_bins),
+            &mut wav,
+        );
+        wav
+    }
 }
 
 struct Decoder {
@@ -1181,6 +1806,88 @@ impl Decoder {
         let pre_gen = x.clone();
         let (wav, har_source, har_stft) = self.generator.forward(&x, t, sa, f0, zero_noise, rng);
         (wav, pre_gen, har_source, har_stft)
+    }
+
+    /// Reads `asr` (`ws.asr_buf`), `f0` (`ws.f0_buf`), `n` (`ws.n_buf`), and returns synthesized `wav`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn forward_into(
+        &self,
+        t_dur: usize,
+        sa: &[f32],
+        zero_noise: bool,
+        rng: &mut SimpleRng,
+        ws: &mut TtsWorkspace,
+    ) -> Vec<f32> {
+        let f0_len = 2 * t_dur;
+        let t_f0 = self
+            .f0_conv
+            .forward_into(&ws.f0_buf[..f0_len], f0_len, &mut ws.f0_ds_buf);
+        let t_n = self
+            .n_conv
+            .forward_into(&ws.n_buf[..f0_len], f0_len, &mut ws.n_ds_buf);
+        debug_assert_eq!(t_f0, t_dur);
+        debug_assert_eq!(t_n, t_dur);
+
+        let asr_len = self.asr_res.c_in * t_dur;
+        let enc_in_len = asr_len + 2 * t_dur;
+        {
+            let enc_in = ensure_len(&mut ws.buf_a, enc_in_len);
+            enc_in[..asr_len].copy_from_slice(&ws.asr_buf[..asr_len]);
+            enc_in[asr_len..asr_len + t_dur].copy_from_slice(&ws.f0_ds_buf[..t_dur]);
+            enc_in[asr_len + t_dur..enc_in_len].copy_from_slice(&ws.n_ds_buf[..t_dur]);
+        }
+        let mut t = self.encode.forward_into(
+            &ws.buf_a[..enc_in_len],
+            t_dur,
+            sa,
+            &mut ws.res_acc,
+            &mut ws.buf_b,
+            &mut ws.buf_c,
+            &mut ws.gb_scratch,
+        );
+
+        let asr_res_t = self
+            .asr_res
+            .forward_into(&ws.asr_buf[..asr_len], t_dur, &mut ws.har_buf);
+        debug_assert_eq!(asr_res_t, t_dur);
+        let asr_res_len = self.asr_res.c_out * t_dur;
+
+        let mut x_ch = self.encode.dim_out;
+        let mut concat_res = true;
+        for blk in &self.decode {
+            let in_len = if concat_res {
+                let x_len = x_ch * t;
+                let total = x_len + asr_res_len + 2 * t_dur;
+                let buf = ensure_len(&mut ws.buf_a, total);
+                buf[..x_len].copy_from_slice(&ws.res_acc[..x_len]);
+                buf[x_len..x_len + asr_res_len].copy_from_slice(&ws.har_buf[..asr_res_len]);
+                buf[x_len + asr_res_len..x_len + asr_res_len + t_dur]
+                    .copy_from_slice(&ws.f0_ds_buf[..t_dur]);
+                buf[x_len + asr_res_len + t_dur..total].copy_from_slice(&ws.n_ds_buf[..t_dur]);
+                total
+            } else {
+                std::mem::swap(&mut ws.buf_a, &mut ws.res_acc);
+                x_ch * t
+            };
+            t = blk.forward_into(
+                &ws.buf_a[..in_len],
+                t,
+                sa,
+                &mut ws.res_acc,
+                &mut ws.buf_b,
+                &mut ws.buf_c,
+                &mut ws.gb_scratch,
+            );
+            x_ch = blk.dim_out;
+            if blk.upsample {
+                concat_res = false;
+            }
+        }
+
+        // Move `pre_gen` into `ws.buf_a` for Generator
+        std::mem::swap(&mut ws.buf_a, &mut ws.res_acc);
+        self.generator
+            .forward_into(t, sa, f0_len, zero_noise, rng, ws)
     }
 }
 
@@ -1303,6 +2010,69 @@ impl KittenModel {
         }
     }
 
+    /// Run inference using a reusable [`TtsWorkspace`] and return `(raw_wav, durations)`.
+    ///
+    /// Produces bit-identical results to [`Self::forward_with_trace`] while reusing scratch
+    /// buffers across calls and dropping intermediate tensors immediately.
+    #[must_use]
+    pub fn forward_with_workspace(
+        &self,
+        tokens: &[usize],
+        style: &[f32],
+        speed: f32,
+        zero_noise: bool,
+        seed: u64,
+        ws: &mut TtsWorkspace,
+    ) -> (Vec<f32>, Vec<usize>) {
+        let t = tokens.len();
+        let sa = &style[..self.style_dim];
+        let sp = &style[self.style_dim..2 * self.style_dim];
+
+        // 1. TextEncoder: [H, T] -> ws.t_en
+        self.text_encoder.forward_into(tokens, ws);
+
+        // 2. PL-BERT (ALBERT): [T, albert_H] in ws.buf_a -> bert_encoder -> [T, H] in ws.buf_b
+        self.albert.forward_into(tokens, ws);
+        self.bert_encoder.forward_batch_into(
+            &ws.buf_a[..t * self.albert.hidden_size],
+            t,
+            &mut ws.buf_b,
+        );
+
+        // 3. ProsodyPredictor: DurationEncoder -> durations -> alignment -> F0Ntrain
+        self.predictor.duration_encode_from_tc_into(t, sp, ws);
+        let durations = self.predictor.predict_durations_into(t, speed, ws);
+        let t_dur: usize = durations.iter().sum();
+
+        // Expand d^T ([H+128, T]) and t_en ([H, T]) according to durations
+        let hs = self.hidden_dim + self.style_dim;
+        transpose_2d_into(
+            &ws.buf_a[..t * hs],
+            t,
+            hs,
+            ensure_len(&mut ws.buf_b, t * hs),
+        );
+        repeat_frames_ct_into(&ws.buf_b[..t * hs], hs, t, &durations, t_dur, &mut ws.buf_a);
+        repeat_frames_ct_into(
+            &ws.t_en[..self.hidden_dim * t],
+            self.hidden_dim,
+            t,
+            &durations,
+            t_dur,
+            &mut ws.asr_buf,
+        );
+
+        self.predictor.f0_n_train_into(t_dur, sp, ws);
+
+        // 4 & 5. Decoder + Generator
+        let mut rng = SimpleRng::new(seed);
+        let wav = self
+            .decoder
+            .forward_into(t_dur, sa, zero_noise, &mut rng, ws);
+
+        (wav, durations)
+    }
+
     /// Run inference and return `(raw_wav, durations)`.
     #[must_use]
     pub fn forward(
@@ -1313,8 +2083,8 @@ impl KittenModel {
         zero_noise: bool,
         seed: u64,
     ) -> (Vec<f32>, Vec<usize>) {
-        let trace = self.forward_with_trace(tokens, style, speed, zero_noise, seed);
-        (trace.wav, trace.durations)
+        let mut ws = TtsWorkspace::new();
+        self.forward_with_workspace(tokens, style, speed, zero_noise, seed, &mut ws)
     }
 
     /// Run `SourceModuleHnNSF` directly from a reference `f0` curve (for isolated golden parity).
@@ -1345,6 +2115,38 @@ impl KittenModel {
     }
 }
 
+/// Concatenate `[T, H]` features with style `[S]` per row into `out[..T * (H + S)]`.
+fn concat_style_into(feats: &[f32], t: usize, h: usize, sp: &[f32], out: &mut Vec<f32>) {
+    let row_w = h + sp.len();
+    let dst = ensure_len(out, t * row_w);
+    for i in 0..t {
+        dst[i * row_w..i * row_w + h].copy_from_slice(&feats[i * h..(i + 1) * h]);
+        dst[i * row_w + h..(i + 1) * row_w].copy_from_slice(sp);
+    }
+}
+
+/// Expand channel-first `[C, T]` to `[C, T_dur]` by repeating frame `t` `durations[t]` times,
+/// writing into `out[..C * T_dur]`.
+fn repeat_frames_ct_into(
+    src: &[f32],
+    channels: usize,
+    t_in: usize,
+    durations: &[usize],
+    t_out: usize,
+    out: &mut Vec<f32>,
+) {
+    let dst = ensure_len(out, channels * t_out);
+    for ch in 0..channels {
+        let s_row = &src[ch * t_in..(ch + 1) * t_in];
+        let d_row = &mut dst[ch * t_out..(ch + 1) * t_out];
+        let mut pos = 0usize;
+        for (t, &rep) in durations.iter().enumerate() {
+            d_row[pos..pos + rep].fill(s_row[t]);
+            pos += rep;
+        }
+    }
+}
+
 /// Expand channel-first `[C, T]` to `[C, T_dur]` by repeating frame `t` `durations[t]` times.
 fn repeat_frames_ct(
     src: &[f32],
@@ -1353,15 +2155,7 @@ fn repeat_frames_ct(
     durations: &[usize],
     t_out: usize,
 ) -> Vec<f32> {
-    let mut out = vec![0.0f32; channels * t_out];
-    for ch in 0..channels {
-        let s_row = &src[ch * t_in..(ch + 1) * t_in];
-        let d_row = &mut out[ch * t_out..(ch + 1) * t_out];
-        let mut pos = 0usize;
-        for (t, &rep) in durations.iter().enumerate() {
-            d_row[pos..pos + rep].fill(s_row[t]);
-            pos += rep;
-        }
-    }
+    let mut out = Vec::with_capacity(channels * t_out);
+    repeat_frames_ct_into(src, channels, t_in, durations, t_out, &mut out);
     out
 }
