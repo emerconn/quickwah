@@ -36,6 +36,9 @@ const PREFILL_CHUNK_TOKENS: usize = 128;
 /// Minimum attention window length to parallelize query heads across Rayon threads during prefill.
 const PARALLEL_ATTN_WINDOW_THRESHOLD: usize = 128;
 
+/// Minimum token batch length to parallelize per-token prefill stages across Rayon threads.
+const PARALLEL_PREFILL_TOKEN_THRESHOLD: usize = 4;
+
 /// Configuration for greedy autoregressive generation.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
@@ -91,7 +94,6 @@ struct PrefillScratch {
     u: Vec<f32>,
     x: Vec<f32>,
     nx: Vec<f32>,
-    h_norm: Vec<f32>,
     qkvg: Vec<f32>,
     mhc_out: Vec<f32>,
     attn_out: Vec<f32>,
@@ -114,11 +116,12 @@ impl PrefillScratch {
         let qkvg_stride = q_stride + k_stride + v_stride + d_model;
         let mhc_stride = lanes + lanes + lanes * lanes;
         let num_engrams = model.archive().engrams.len();
+        let engram_dim = h.num_engram_tables * h.engram_sub_dim;
+        let nx_stride = (lanes * d_model).max(engram_dim).max(d_model);
         self.streams.resize(t_len * lanes * d_model, 0.0);
         self.u.resize(t_len * d_model, 0.0);
         self.x.resize(t_len * d_model, 0.0);
-        self.nx.resize(lanes * d_model, 0.0);
-        self.h_norm.resize(d_model, 0.0);
+        self.nx.resize(t_len * nx_stride, 0.0);
         self.qkvg.resize(t_len * qkvg_stride, 0.0);
         self.mhc_out.resize(t_len * mhc_stride, 0.0);
         self.attn_out.resize(t_len * d_model, 0.0);
@@ -728,21 +731,45 @@ fn prefill_chunk<'ws>(
     ws.rope.ensure_len(end_pos);
 
     ws.prefill.ensure_sized(model, t_len);
+    let parallel_tokens =
+        t_len >= PARALLEL_PREFILL_TOKEN_THRESHOLD && rayon::current_num_threads() > 1;
 
     // 1. Token embeddings scaled by sqrt(d_model), broadcast across all 4 mHC lanes.
     let emb_scale = (d_model as f32).sqrt();
-    for (ti, &tok) in tokens.iter().enumerate() {
-        qmat_row_float(mmap, &archive.embedding, tok as usize, &mut ws.x);
-        for v in &mut ws.x {
-            *v *= emb_scale;
-        }
-        let s_base = ti * stream_dim;
-        for lane in 0..lanes {
-            ws.prefill.streams[s_base + lane * d_model..s_base + (lane + 1) * d_model]
-                .copy_from_slice(&ws.x);
-        }
+    if parallel_tokens {
+        tokens
+            .par_iter()
+            .zip(ws.prefill.streams[..t_len * stream_dim].par_chunks_mut(stream_dim))
+            .for_each(|(&tok, stream_t)| {
+                let (first_lane, rest) = stream_t.split_at_mut(d_model);
+                qmat_row_float(mmap, &archive.embedding, tok as usize, first_lane);
+                for v in first_lane.iter_mut() {
+                    *v *= emb_scale;
+                }
+                for lane_dst in rest.chunks_exact_mut(d_model) {
+                    lane_dst.copy_from_slice(first_lane);
+                }
+            });
         if let Some(acc) = probe_acc.as_deref_mut() {
-            acc.update_row(0, &ws.x);
+            for ti in 0..t_len {
+                let first_lane = &ws.prefill.streams[ti * stream_dim..ti * stream_dim + d_model];
+                acc.update_row(0, first_lane);
+            }
+        }
+    } else {
+        for (ti, &tok) in tokens.iter().enumerate() {
+            qmat_row_float(mmap, &archive.embedding, tok as usize, &mut ws.x);
+            for v in &mut ws.x {
+                *v *= emb_scale;
+            }
+            let s_base = ti * stream_dim;
+            for lane in 0..lanes {
+                ws.prefill.streams[s_base + lane * d_model..s_base + (lane + 1) * d_model]
+                    .copy_from_slice(&ws.x);
+            }
+            if let Some(acc) = probe_acc.as_deref_mut() {
+                acc.update_row(0, &ws.x);
+            }
         }
     }
 
@@ -771,22 +798,54 @@ fn prefill_chunk<'ws>(
             ws.prefill.engram_keys[site_idx].resize(t_len * d_model, 0.0);
             ws.prefill.engram_vals_tapped[site_idx].resize(t_len * d_model, 0.0);
 
-            for ti in 0..t_len {
-                let pos = start_pos + ti;
-                for k in 0..n_tables {
-                    let oi = k / heads;
-                    let head = k % heads;
-                    let order = h.engram_orders[oi];
-                    let dst = &mut ws.engram_embed[k * sub..(k + 1) * sub];
-                    if let Some(row) =
-                        engram_hash_row(&cache.tokens, pos, k, oi, head, order, stride, slots)
-                    {
-                        qmat_row_float(mmap, &site.tables, row, dst);
-                    } else {
-                        dst.fill(0.0);
+            let engram_dim = n_tables * sub;
+            if parallel_tokens {
+                ws.prefill.acts[..t_len]
+                    .par_iter_mut()
+                    .zip(ws.prefill.nx[..t_len * engram_dim].par_chunks_mut(engram_dim))
+                    .enumerate()
+                    .for_each(|(ti, (act, embed_t))| {
+                        let pos = start_pos + ti;
+                        for k in 0..n_tables {
+                            let oi = k / heads;
+                            let head = k % heads;
+                            let order = h.engram_orders[oi];
+                            let dst = &mut embed_t[k * sub..(k + 1) * sub];
+                            if let Some(row) = engram_hash_row(
+                                &cache.tokens,
+                                pos,
+                                k,
+                                oi,
+                                head,
+                                order,
+                                stride,
+                                slots,
+                            ) {
+                                qmat_row_float(mmap, &site.tables, row, dst);
+                            } else {
+                                dst.fill(0.0);
+                            }
+                        }
+                        act.set(embed_t, engram_kv_proj.group_size);
+                    });
+            } else {
+                for ti in 0..t_len {
+                    let pos = start_pos + ti;
+                    for k in 0..n_tables {
+                        let oi = k / heads;
+                        let head = k % heads;
+                        let order = h.engram_orders[oi];
+                        let dst = &mut ws.engram_embed[k * sub..(k + 1) * sub];
+                        if let Some(row) =
+                            engram_hash_row(&cache.tokens, pos, k, oi, head, order, stride, slots)
+                        {
+                            qmat_row_float(mmap, &site.tables, row, dst);
+                        } else {
+                            dst.fill(0.0);
+                        }
                     }
+                    ws.prefill.acts[ti].set(&ws.engram_embed, engram_kv_proj.group_size);
                 }
-                ws.prefill.acts[ti].set(&ws.engram_embed, engram_kv_proj.group_size);
             }
 
             qmat_mat(
@@ -841,10 +900,22 @@ fn prefill_chunk<'ws>(
 
         // 3a. Batched mHC begin (lane bias from `sub_pos % 4`, weights from original layer `l`).
         let mhc_proj = model.fused_mhc_proj(l);
-        for ti in 0..t_len {
-            let s = &ws.prefill.streams[ti * stream_dim..(ti + 1) * stream_dim];
-            rms_norm_unscaled(s, &mut ws.prefill.nx);
-            ws.prefill.acts[ti].set(&ws.prefill.nx, mhc_proj.group_size);
+        if parallel_tokens {
+            ws.prefill.streams[..t_len * stream_dim]
+                .par_chunks(stream_dim)
+                .zip(ws.prefill.nx[..t_len * stream_dim].par_chunks_mut(stream_dim))
+                .zip(ws.prefill.acts[..t_len].par_iter_mut())
+                .for_each(|((s_t, nx_t), act)| {
+                    rms_norm_unscaled(s_t, nx_t);
+                    act.set(nx_t, mhc_proj.group_size);
+                });
+        } else {
+            let nx_buf = &mut ws.prefill.nx[..stream_dim];
+            for ti in 0..t_len {
+                let s = &ws.prefill.streams[ti * stream_dim..(ti + 1) * stream_dim];
+                rms_norm_unscaled(s, nx_buf);
+                ws.prefill.acts[ti].set(nx_buf, mhc_proj.group_size);
+            }
         }
         batched_mhc_begin(
             mmap,
@@ -861,30 +932,59 @@ fn prefill_chunk<'ws>(
         );
         ws.prefill.x[..t_len * d_model].copy_from_slice(&ws.prefill.u[..t_len * d_model]);
 
-        // 3b. Engram injection if layer `l` is an engram site.
-        if let Some(site_idx) = model.engram_site_for_layer(l) {
-            let keys_all = &ws.prefill.engram_keys[site_idx];
-            let vals_all = &ws.prefill.engram_vals_tapped[site_idx];
-            for ti in 0..t_len {
-                let u_t = &ws.prefill.u[ti * d_model..(ti + 1) * d_model];
-                let k_t = &keys_all[ti * d_model..(ti + 1) * d_model];
-                let v_t = &vals_all[ti * d_model..(ti + 1) * d_model];
-                let alpha = engram_gate_alpha(u_t, k_t, d_model_f64, inv_sqrt_d);
-                let x_t = &mut ws.prefill.x[ti * d_model..(ti + 1) * d_model];
-                axpy_f32(x_t, v_t, alpha);
-            }
-        }
-
-        // 3c. Fused batched Q, K, V, gate projection via Rayon-parallel qmat_mat.
+        // 3b & 3c. Optional engram injection + QKVG pre-norm & activation quantization,
+        // followed by fused batched Q, K, V, gate projection via Rayon-parallel qmat_mat.
         let qkvg_proj = model.fused_qkvg_proj(l);
         let qkvg_stride = q_stride + k_stride + v_stride + d_model;
         let k_off = q_stride;
         let v_off = k_off + k_stride;
         let g_off = v_off + v_stride;
-        for ti in 0..t_len {
-            let x_t = &ws.prefill.x[ti * d_model..(ti + 1) * d_model];
-            zc_rms_norm(x_t, &blk.norm_in, &mut ws.prefill.h_norm);
-            ws.prefill.acts[ti].set(&ws.prefill.h_norm, qkvg_proj.group_size);
+        if parallel_tokens {
+            if let Some(site_idx) = model.engram_site_for_layer(l) {
+                let keys_all = &ws.prefill.engram_keys[site_idx];
+                let vals_all = &ws.prefill.engram_vals_tapped[site_idx];
+                ws.prefill.x[..t_len * d_model]
+                    .par_chunks_mut(d_model)
+                    .zip(ws.prefill.u[..t_len * d_model].par_chunks(d_model))
+                    .zip(keys_all[..t_len * d_model].par_chunks(d_model))
+                    .zip(vals_all[..t_len * d_model].par_chunks(d_model))
+                    .zip(ws.prefill.nx[..t_len * d_model].par_chunks_mut(d_model))
+                    .zip(ws.prefill.acts[..t_len].par_iter_mut())
+                    .for_each(|(((((x_t, u_t), k_t), v_t), h_norm_t), act)| {
+                        let alpha = engram_gate_alpha(u_t, k_t, d_model_f64, inv_sqrt_d);
+                        axpy_f32(x_t, v_t, alpha);
+                        zc_rms_norm(x_t, &blk.norm_in, h_norm_t);
+                        act.set(h_norm_t, qkvg_proj.group_size);
+                    });
+            } else {
+                ws.prefill.x[..t_len * d_model]
+                    .par_chunks(d_model)
+                    .zip(ws.prefill.nx[..t_len * d_model].par_chunks_mut(d_model))
+                    .zip(ws.prefill.acts[..t_len].par_iter_mut())
+                    .for_each(|((x_t, h_norm_t), act)| {
+                        zc_rms_norm(x_t, &blk.norm_in, h_norm_t);
+                        act.set(h_norm_t, qkvg_proj.group_size);
+                    });
+            }
+        } else {
+            if let Some(site_idx) = model.engram_site_for_layer(l) {
+                let keys_all = &ws.prefill.engram_keys[site_idx];
+                let vals_all = &ws.prefill.engram_vals_tapped[site_idx];
+                for ti in 0..t_len {
+                    let u_t = &ws.prefill.u[ti * d_model..(ti + 1) * d_model];
+                    let k_t = &keys_all[ti * d_model..(ti + 1) * d_model];
+                    let v_t = &vals_all[ti * d_model..(ti + 1) * d_model];
+                    let alpha = engram_gate_alpha(u_t, k_t, d_model_f64, inv_sqrt_d);
+                    let x_t = &mut ws.prefill.x[ti * d_model..(ti + 1) * d_model];
+                    axpy_f32(x_t, v_t, alpha);
+                }
+            }
+            let h_norm_buf = &mut ws.prefill.nx[..d_model];
+            for ti in 0..t_len {
+                let x_t = &ws.prefill.x[ti * d_model..(ti + 1) * d_model];
+                zc_rms_norm(x_t, &blk.norm_in, h_norm_buf);
+                ws.prefill.acts[ti].set(h_norm_buf, qkvg_proj.group_size);
+            }
         }
         qmat_mat(
             mmap,
@@ -1027,10 +1127,27 @@ fn prefill_chunk<'ws>(
                     attn_out_t,
                 );
             }
+        }
 
-            let gate_t = &qkvg_t[g_off..g_off + d_model];
-            mul_sigmoid_slice(attn_out_t, gate_t);
-            ws.prefill.acts[ti].set(attn_out_t, blk.out_proj.group_size);
+        // Per-token attention output gating + FWHT activation quantization for `out_proj`.
+        if parallel_tokens {
+            ws.prefill.attn_out[..t_len * d_model]
+                .par_chunks_mut(d_model)
+                .zip(ws.prefill.qkvg[..t_len * qkvg_stride].par_chunks(qkvg_stride))
+                .zip(ws.prefill.acts[..t_len].par_iter_mut())
+                .for_each(|((attn_out_t, qkvg_t), act)| {
+                    let gate_t = &qkvg_t[g_off..g_off + d_model];
+                    mul_sigmoid_slice(attn_out_t, gate_t);
+                    act.set(attn_out_t, blk.out_proj.group_size);
+                });
+        } else {
+            for ti in 0..t_len {
+                let attn_out_t = &mut ws.prefill.attn_out[ti * d_model..(ti + 1) * d_model];
+                let gate_t =
+                    &ws.prefill.qkvg[ti * qkvg_stride + g_off..ti * qkvg_stride + g_off + d_model];
+                mul_sigmoid_slice(attn_out_t, gate_t);
+                ws.prefill.acts[ti].set(attn_out_t, blk.out_proj.group_size);
+            }
         }
 
         // 3e. Batched out_proj, post_norm + attn_gate residual, Hadamard MLP, mHC finish.
@@ -1042,36 +1159,31 @@ fn prefill_chunk<'ws>(
         );
 
         let self_gate = sigmoid(blk.attn_gate);
-        if t_len >= 8 && rayon::current_num_threads() > 1 {
+        if parallel_tokens {
             ws.prefill.proj_out[..t_len * d_model]
                 .par_chunks_mut(d_model)
                 .zip(ws.prefill.x[..t_len * d_model].par_chunks_mut(d_model))
                 .zip(ws.prefill.u[..t_len * d_model].par_chunks(d_model))
                 .zip(ws.prefill.streams[..t_len * stream_dim].par_chunks_mut(stream_dim))
                 .zip(ws.prefill.mhc_steps[..t_len].par_iter())
+                .zip(ws.prefill.nx[..t_len * d_model].par_chunks_mut(d_model))
                 .for_each_init(
-                    || {
-                        (
-                            HadaMlp1024Scratch::default(),
-                            vec![0.0f32; d_model],
-                            vec![0.0f32; d_model],
-                        )
-                    },
-                    |(hada_scratch, h_norm, mlp_out),
-                     ((((proj_t, x_t), u_t), stream_t), mhc_step)| {
+                    HadaMlp1024Scratch::default,
+                    |hada_scratch, (((((proj_t, x_t), u_t), stream_t), mhc_step), h_norm)| {
                         zc_rms_norm_inplace(proj_t, &blk.post_norm);
                         axpy_f32(x_t, proj_t, self_gate);
 
                         zc_rms_norm(x_t, &blk.pre_hada, h_norm);
+                        // `proj_t` is dead after the residual axpy; reuse it for `mlp_out`.
                         hada_mlp_768_1024(
                             h_norm,
                             &blk.hada,
                             &archive.hada_p1,
                             &archive.hada_p2,
                             hada_scratch,
-                            mlp_out,
+                            proj_t,
                         );
-                        for (xv, &mv) in x_t.iter_mut().zip(mlp_out.iter()) {
+                        for (xv, &mv) in x_t.iter_mut().zip(proj_t.iter()) {
                             *xv += mv;
                         }
 
@@ -1079,6 +1191,7 @@ fn prefill_chunk<'ws>(
                     },
                 );
         } else {
+            let h_norm_buf = &mut ws.prefill.nx[..d_model];
             for ti in 0..t_len {
                 let proj_t = &mut ws.prefill.proj_out[ti * d_model..(ti + 1) * d_model];
                 zc_rms_norm_inplace(proj_t, &blk.post_norm);
@@ -1086,9 +1199,9 @@ fn prefill_chunk<'ws>(
                 let x_t = &mut ws.prefill.x[ti * d_model..(ti + 1) * d_model];
                 axpy_f32(x_t, proj_t, self_gate);
 
-                zc_rms_norm(x_t, &blk.pre_hada, &mut ws.prefill.h_norm);
+                zc_rms_norm(x_t, &blk.pre_hada, h_norm_buf);
                 hada_mlp_768_1024(
-                    &ws.prefill.h_norm,
+                    h_norm_buf,
                     &blk.hada,
                     &archive.hada_p1,
                     &archive.hada_p2,
@@ -1512,8 +1625,7 @@ fn batched_mhc_begin(
 
     qmat_mat(mmap, mhc_proj, acts, &mut mhc_out[..t_len * MHC_OUT]);
 
-    for ti in 0..t_len {
-        let out_t = &mhc_out[ti * MHC_OUT..(ti + 1) * MHC_OUT];
+    let apply_token = |out_t: &[f32], s_t: &[f32], u_t: &mut [f32], step_out: &mut MhcStep| {
         let pre = &out_t[..LANES];
         let post = &out_t[LANES..2 * LANES];
         let res = &out_t[2 * LANES..MHC_OUT];
@@ -1527,9 +1639,7 @@ fn batched_mhc_begin(
             h_post[i] = 2.0 * sigmoid(a_post * post[i] + mhc.b_post[layer * LANES + i] + post_bias);
         }
 
-        let u_t = &mut u_out[ti * d_model..(ti + 1) * d_model];
         u_t.fill(0.0);
-        let s_t = &streams[ti * stream_dim..(ti + 1) * stream_dim];
         for (i, &w) in h_pre.iter().enumerate() {
             let lane_slice = &s_t[i * d_model..(i + 1) * d_model];
             axpy_f32(u_t, lane_slice, w);
@@ -1543,11 +1653,31 @@ fn batched_mhc_begin(
             }
         }
         let h_res = sinkhorn_4x4(k);
-        steps_out[ti] = MhcStep {
+        *step_out = MhcStep {
             h_pre,
             h_post,
             h_res,
         };
+    };
+
+    if t_len >= PARALLEL_PREFILL_TOKEN_THRESHOLD && rayon::current_num_threads() > 1 {
+        mhc_out[..t_len * MHC_OUT]
+            .par_chunks(MHC_OUT)
+            .zip(streams[..t_len * stream_dim].par_chunks(stream_dim))
+            .zip(u_out[..t_len * d_model].par_chunks_mut(d_model))
+            .zip(steps_out[..t_len].par_iter_mut())
+            .for_each(|(((out_t, s_t), u_t), step_out)| {
+                apply_token(out_t, s_t, u_t, step_out);
+            });
+    } else {
+        for ti in 0..t_len {
+            apply_token(
+                &mhc_out[ti * MHC_OUT..(ti + 1) * MHC_OUT],
+                &streams[ti * stream_dim..(ti + 1) * stream_dim],
+                &mut u_out[ti * d_model..(ti + 1) * d_model],
+                &mut steps_out[ti],
+            );
+        }
     }
 }
 
@@ -2183,6 +2313,296 @@ mod tests {
             qmat_vec(mmap, &site.value_proj, &act_768, &mut ref_ev);
             assert_bits_eq(&fused_ekv[..768], &ref_ek, "model engram key");
             assert_bits_eq(&fused_ekv[768..1536], &ref_ev, "model engram val");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parallel_prefill_stages_match_serial_across_batch_sizes_1_to_65() {
+        let d_model = 768usize;
+        let lanes = 4usize;
+        let stream_dim = lanes * d_model;
+        let max_t = 65usize;
+
+        let mut mmap = Vec::new();
+        let phi_pre = make_test_qmat(&mut mmap, lanes, stream_dim, 4, 41);
+        let phi_post = make_test_qmat(&mut mmap, lanes, stream_dim, 4, 42);
+        let phi_res = make_test_qmat(&mut mmap, lanes * lanes, stream_dim, 4, 43);
+        let mhc = MhcWeights {
+            a_pre: vec![0.22],
+            a_post: vec![0.31],
+            a_res: vec![0.17],
+            b_pre: vec![-0.1, 0.05, 0.12, -0.04],
+            b_post: vec![0.08, -0.11, 0.03, 0.09],
+            b_res: (0..lanes * lanes)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.06)
+                .collect(),
+            phi_pre,
+            phi_post,
+            phi_res,
+        };
+        let mhc_proj = QMat::concat_row_slices(
+            &mmap,
+            &[
+                (&mhc.phi_pre, 0, lanes),
+                (&mhc.phi_post, 0, lanes),
+                (&mhc.phi_res, 0, lanes * lanes),
+            ],
+        )
+        .expect("fuse mhc_proj");
+
+        let norm_in: Vec<f32> = (0..d_model)
+            .map(|c| (((c * 13) % 41) as f32 - 20.0) * 0.01)
+            .collect();
+        let streams_all: Vec<f32> = (0..max_t * stream_dim)
+            .map(|i| (((i * 29 + 7) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+        let keys_all: Vec<f32> = (0..max_t * d_model)
+            .map(|i| (((i * 17 + 3) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let vals_all: Vec<f32> = (0..max_t * d_model)
+            .map(|i| (((i * 11 + 5) % 79) as f32 - 39.0) * 0.02)
+            .collect();
+        let gates_all: Vec<f32> = (0..max_t * d_model)
+            .map(|i| (((i * 19 + 1) % 71) as f32 - 35.0) * 0.03)
+            .collect();
+
+        // Precompute single-token reference outputs for all 65 tokens.
+        let inv_sqrt_d = 1.0 / (d_model as f64).sqrt();
+        let d_model_f64 = d_model as f64;
+        let mut ref_u = vec![0.0f32; max_t * d_model];
+        let mut ref_steps = Vec::with_capacity(max_t);
+        let mut ref_x = vec![0.0f32; max_t * d_model];
+        let mut ref_qkvg_acts = vec![QuantizedActivation::default(); max_t];
+        let mut ref_attn_out = vec![0.0f32; max_t * d_model];
+        let mut ref_out_acts = vec![QuantizedActivation::default(); max_t];
+        let mut nx_one = vec![0.0f32; stream_dim];
+        let mut h_norm_one = vec![0.0f32; d_model];
+        let mut q_one = QuantizedActivation::default();
+
+        for ti in 0..max_t {
+            let s_t = &streams_all[ti * stream_dim..(ti + 1) * stream_dim];
+            let u_t = &mut ref_u[ti * d_model..(ti + 1) * d_model];
+            let step = fused_mhc_begin(
+                &mmap,
+                &mhc,
+                &mhc_proj,
+                0,
+                1,
+                s_t,
+                d_model,
+                &mut nx_one,
+                &mut q_one,
+                u_t,
+            );
+            ref_steps.push(step);
+
+            let x_t = &mut ref_x[ti * d_model..(ti + 1) * d_model];
+            x_t.copy_from_slice(u_t);
+            let k_t = &keys_all[ti * d_model..(ti + 1) * d_model];
+            let v_t = &vals_all[ti * d_model..(ti + 1) * d_model];
+            let alpha = engram_gate_alpha(u_t, k_t, d_model_f64, inv_sqrt_d);
+            axpy_f32(x_t, v_t, alpha);
+            zc_rms_norm(x_t, &norm_in, &mut h_norm_one);
+            ref_qkvg_acts[ti].set(&h_norm_one, 128);
+
+            let attn_t = &mut ref_attn_out[ti * d_model..(ti + 1) * d_model];
+            attn_t.copy_from_slice(x_t);
+            let gate_t = &gates_all[ti * d_model..(ti + 1) * d_model];
+            mul_sigmoid_slice(attn_t, gate_t);
+            ref_out_acts[ti].set(attn_t, 128);
+        }
+
+        // Verify every batch size 1..=65 (covering 1,2,3,4,7,8,12,18,31,32,64,65).
+        let mut nx_buf = vec![0.0f32; max_t * stream_dim];
+        let mut acts = vec![QuantizedActivation::default(); max_t];
+        let mut mhc_out = vec![0.0f32; max_t * 24];
+        let mut u_buf = vec![0.0f32; max_t * d_model];
+        let mut x_buf = vec![0.0f32; max_t * d_model];
+        let mut attn_buf = vec![0.0f32; max_t * d_model];
+        let mut steps_buf = vec![
+            MhcStep {
+                h_pre: [0.0; 4],
+                h_post: [0.0; 4],
+                h_res: [[0.0; 4]; 4],
+            };
+            max_t
+        ];
+
+        for t_len in 1..=max_t {
+            // Parallel mHC norm + act.set
+            streams_all[..t_len * stream_dim]
+                .par_chunks(stream_dim)
+                .zip(nx_buf[..t_len * stream_dim].par_chunks_mut(stream_dim))
+                .zip(acts[..t_len].par_iter_mut())
+                .for_each(|((s_t, nx_t), act)| {
+                    rms_norm_unscaled(s_t, nx_t);
+                    act.set(nx_t, mhc_proj.group_size);
+                });
+
+            batched_mhc_begin(
+                &mmap,
+                &mhc,
+                &mhc_proj,
+                0,
+                1,
+                &streams_all[..t_len * stream_dim],
+                &acts[..t_len],
+                d_model,
+                &mut mhc_out[..t_len * 24],
+                &mut u_buf[..t_len * d_model],
+                &mut steps_buf[..t_len],
+            );
+
+            assert_bits_eq(
+                &u_buf[..t_len * d_model],
+                &ref_u[..t_len * d_model],
+                "batched_mhc_begin u",
+            );
+            for ti in 0..t_len {
+                assert_bits_eq(&steps_buf[ti].h_pre, &ref_steps[ti].h_pre, "h_pre");
+                assert_bits_eq(&steps_buf[ti].h_post, &ref_steps[ti].h_post, "h_post");
+                for r in 0..lanes {
+                    assert_bits_eq(&steps_buf[ti].h_res[r], &ref_steps[ti].h_res[r], "h_res");
+                }
+            }
+
+            // Parallel fused engram gate + QKVG zc_rms_norm + act.set
+            x_buf[..t_len * d_model].copy_from_slice(&u_buf[..t_len * d_model]);
+            x_buf[..t_len * d_model]
+                .par_chunks_mut(d_model)
+                .zip(u_buf[..t_len * d_model].par_chunks(d_model))
+                .zip(keys_all[..t_len * d_model].par_chunks(d_model))
+                .zip(vals_all[..t_len * d_model].par_chunks(d_model))
+                .zip(nx_buf[..t_len * d_model].par_chunks_mut(d_model))
+                .zip(acts[..t_len].par_iter_mut())
+                .for_each(|(((((x_t, u_t), k_t), v_t), h_norm_t), act)| {
+                    let alpha = engram_gate_alpha(u_t, k_t, d_model_f64, inv_sqrt_d);
+                    axpy_f32(x_t, v_t, alpha);
+                    zc_rms_norm(x_t, &norm_in, h_norm_t);
+                    act.set(h_norm_t, 128);
+                });
+            assert_bits_eq(&x_buf[..t_len * d_model], &ref_x[..t_len * d_model], "x");
+            for ti in 0..t_len {
+                assert_eq!(acts[ti].q, ref_qkvg_acts[ti].q, "qkvg act q t={t_len}");
+                assert_bits_eq(
+                    &acts[ti].scales,
+                    &ref_qkvg_acts[ti].scales,
+                    "qkvg act scales",
+                );
+            }
+
+            // Parallel attention gate multiply + out_proj act.set
+            attn_buf[..t_len * d_model].copy_from_slice(&x_buf[..t_len * d_model]);
+            attn_buf[..t_len * d_model]
+                .par_chunks_mut(d_model)
+                .zip(gates_all[..t_len * d_model].par_chunks(d_model))
+                .zip(acts[..t_len].par_iter_mut())
+                .for_each(|((attn_t, gate_t), act)| {
+                    mul_sigmoid_slice(attn_t, gate_t);
+                    act.set(attn_t, 128);
+                });
+            assert_bits_eq(
+                &attn_buf[..t_len * d_model],
+                &ref_attn_out[..t_len * d_model],
+                "attn_out",
+            );
+            for ti in 0..t_len {
+                assert_eq!(acts[ti].q, ref_out_acts[ti].q, "out act q t={t_len}");
+                assert_bits_eq(&acts[ti].scales, &ref_out_acts[ti].scales, "out act scales");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_prefill_matches_sequential_across_batch_sizes_and_438_tokens_if_model_present() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");
+        if !path.exists() {
+            return;
+        }
+
+        let model = NeedleModel::from_file(&path).expect("load needle3.cact");
+        let layers = model.active_layers(4).expect("active layers");
+        let base_prompt = "<s><|im_start|>system\nYou are a helpful Home Assistant voice assistant.<|im_end|>\n\
+            <|im_start|>user\nTurn on the kitchen lights, set the living room thermostat to 72 degrees, \
+            and check whether the garage door and front door are closed.<|im_end|>\n";
+        let base_tokens = model.tokenizer().encode_prompt(base_prompt);
+        let mut full_438 = Vec::with_capacity(438);
+        while full_438.len() < 438 {
+            let take = (438 - full_438.len()).min(base_tokens.len());
+            full_438.extend_from_slice(&base_tokens[..take]);
+        }
+        assert_eq!(full_438.len(), 438);
+
+        let serial_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("single-thread rayon pool");
+        let mut ws = model.new_workspace();
+
+        // Check representative batch sizes across 1..=65 plus full 438-token prompt.
+        let batch_sizes = [1usize, 2, 3, 4, 7, 8, 12, 18, 31, 32, 64, 65, 438];
+        for &t_len in &batch_sizes {
+            let tokens = &full_438[..t_len];
+
+            // Multi-threaded batched prefill.
+            let mut cache_par = model.new_kv_cache_with_max_seq(t_len + 4);
+            let logits_par = prefill(&model, &layers, &mut cache_par, tokens, &mut ws)
+                .expect("parallel prefill")
+                .to_vec();
+
+            // Single-threaded batched prefill: must be bit-for-bit identical.
+            let logits_1t = serial_pool.install(|| {
+                let mut cache_1t = model.new_kv_cache_with_max_seq(t_len + 4);
+                prefill(&model, &layers, &mut cache_1t, tokens, &mut ws)
+                    .expect("1-thread prefill")
+                    .to_vec()
+            });
+            assert_bits_eq(
+                &logits_par,
+                &logits_1t,
+                &format!("parallel vs 1-thread prefill t_len={t_len}"),
+            );
+
+            // Single-token sequential decode_step reference.
+            let mut cache_seq = model.new_kv_cache_with_max_seq(t_len + 4);
+            for &tok in &tokens[..t_len - 1] {
+                decode_step(&model, &layers, &mut cache_seq, tok, false, &mut ws)
+                    .expect("seq step");
+            }
+            let logits_seq = decode_step(
+                &model,
+                &layers,
+                &mut cache_seq,
+                tokens[t_len - 1],
+                true,
+                &mut ws,
+            )
+            .expect("seq last step")
+            .expect("seq logits")
+            .to_vec();
+
+            let mut dot = 0.0f64;
+            let mut n1 = 0.0f64;
+            let mut n2 = 0.0f64;
+            let mut max_diff = 0.0f32;
+            for (&a, &b) in logits_par.iter().zip(logits_seq.iter()) {
+                dot += f64::from(a) * f64::from(b);
+                n1 += f64::from(a) * f64::from(a);
+                n2 += f64::from(b) * f64::from(b);
+                max_diff = max_diff.max((a - b).abs());
+            }
+            let cos = dot / (n1.sqrt() * n2.sqrt());
+            assert!(
+                cos > 0.999_99,
+                "t_len={t_len}: batched vs seq cosine={cos}, max_diff={max_diff}"
+            );
+            assert_eq!(
+                argmax(&logits_par),
+                argmax(&logits_seq),
+                "t_len={t_len}: batched vs seq top-1 mismatch"
+            );
         }
     }
 }

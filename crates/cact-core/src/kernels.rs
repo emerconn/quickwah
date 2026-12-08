@@ -40,6 +40,31 @@ const VEC_MIN_ROWS_PER_SHARD: usize = 32;
 /// cross-CCX/CCD oversubscription on high-core-count CPUs.
 const VEC_MAX_SHARDS: usize = 8;
 
+/// Minimum padded MACs (`chunk_m * row_count * n_groups * group_size`) per Rayon shard
+/// for 2D `(token_chunk × row_tile)` sharding in `qmat_mat` on wide-SIMD backends (`AVX2+FMA`).
+/// Sized (`768 * 640`) so `out_proj` (`768x640`), `engram_kv_proj` (`1536x768`), and
+/// `qkvg_proj` (`1728x768`) saturate 16-core CPUs on 18-token suffixes and 4–12-token
+/// grammar batches while keeping tiny calls serial.
+#[cfg(target_arch = "x86_64")]
+const MAT_MIN_SHARD_WORK_WIDE_SIMD: usize = 480 * 1024;
+
+/// Minimum padded MACs per Rayon shard for 2D `(token_chunk × row_tile)` sharding in
+/// `qmat_mat` on narrower/edge backends (`SSSE3/SSE4.1`, `ARM64 NEON/dotprod`, `scalar`).
+/// Saturates all 4 cores on edge CPUs (e.g. Celeron J4125) down to `m = 2` on `out_proj`.
+const MAT_MIN_SHARD_WORK_EDGE: usize = 128 * 1024;
+
+/// Minimum output rows required before `qmat_mat` splits rows across Rayon threads.
+/// Guards tiny-row projections like `mhc_proj` (`24x3072`) from row splitting.
+const MAT_MIN_SHARD_ROWS: usize = 64;
+
+/// Minimum output rows per row shard in `qmat_mat` 2D sharding.
+const MAT_MIN_ROWS_PER_SHARD: usize = 32;
+
+/// Row-tile alignment for `qmat_mat` 2D row splits (16 `f32` = 64-byte cache line,
+/// and a multiple of 4 for `nf_tiled4` SIMD microkernels), eliminating false sharing
+/// on frame-major `out[i * rows + r]` buffers.
+const MAT_ROW_TILE_ALIGN: usize = 16;
+
 /// Converts an IEEE 754 binary16 (`fp16`) bit pattern to `f32`.
 #[inline]
 #[must_use]
@@ -633,6 +658,43 @@ impl QMatBackend {
         by_work.min(max_shards).min(by_rows).max(1)
     }
 
+    /// Minimum padded MAC work (`chunk_m * row_count * in_pad`) per shard for 2D
+    /// `(token_chunk × row_tile)` sharding in `qmat_mat` under this backend.
+    #[inline]
+    const fn mat_min_shard_work(self) -> usize {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Fma => MAT_MIN_SHARD_WORK_WIDE_SIMD,
+            #[cfg(target_arch = "x86_64")]
+            Self::Sse41 => MAT_MIN_SHARD_WORK_EDGE,
+            #[cfg(target_arch = "aarch64")]
+            Self::Dotprod | Self::Neon => MAT_MIN_SHARD_WORK_EDGE,
+            Self::Scalar => MAT_MIN_SHARD_WORK_EDGE,
+        }
+    }
+
+    /// Computes the target number of row shards for a single `chunk_m`-token chunk
+    /// in `qmat_mat`.
+    #[inline]
+    fn mat_target_row_shards(
+        self,
+        chunk_m: usize,
+        row_count: usize,
+        in_pad: usize,
+        max_shards: usize,
+    ) -> usize {
+        if max_shards <= 1 || row_count < MAT_MIN_SHARD_ROWS {
+            return 1;
+        }
+        let work = chunk_m.saturating_mul(row_count).saturating_mul(in_pad);
+        let by_work = work / self.mat_min_shard_work();
+        if by_work <= 1 {
+            return 1;
+        }
+        let by_rows = row_count / MAT_MIN_ROWS_PER_SHARD;
+        by_work.min(max_shards).min(by_rows).max(1)
+    }
+
     #[inline]
     fn run_slice(
         self,
@@ -1057,31 +1119,219 @@ pub fn qmat_mat_serial(mmap: &[u8], mat: &QMat, acts: &[QuantizedActivation], ou
     }
 }
 
-/// Minimum batch length to parallelize [`qmat_mat`] across frame chunks with Rayon.
-const PARALLEL_MAT_FRAME_THRESHOLD: usize = 16;
+/// Greatest common divisor for balancing 2D `(token_chunk × row_tile)` waves across threads.
+#[inline]
+const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Computes the 16-row-aligned split point for `run_mat_slice_sharded`.
+///
+/// Requires `row_start % MAT_ROW_TILE_ALIGN == 0` and `row_count >= MAT_ROW_TILE_ALIGN * 2`.
+#[inline]
+fn mat_aligned_split_mid(
+    row_start: usize,
+    row_count: usize,
+    left_shards: usize,
+    shards: usize,
+) -> usize {
+    let approx_mid = row_start + (row_count * left_shards) / shards;
+    let min_mid = row_start + MAT_ROW_TILE_ALIGN;
+    let max_mid = (row_start + row_count - MAT_ROW_TILE_ALIGN) & !(MAT_ROW_TILE_ALIGN - 1);
+    ((approx_mid + MAT_ROW_TILE_ALIGN / 2) & !(MAT_ROW_TILE_ALIGN - 1)).clamp(min_mid, max_mid)
+}
+
+/// Recursively shards a `1..=8`-token `run_mat_slice` across `shards` balanced,
+/// 16-row-aligned tiles using zero-allocation `rayon::join`.
+#[allow(clippy::too_many_arguments)]
+fn run_mat_slice_sharded(
+    backend: QMatBackend,
+    mmap: &[u8],
+    mat: &QMat,
+    row_start: usize,
+    row_count: usize,
+    acts: &[&QuantizedActivation],
+    outs: &mut [&mut [f32]],
+    shards: usize,
+) {
+    if shards <= 1 || row_count < MAT_ROW_TILE_ALIGN * 2 {
+        backend.run_mat_slice(mmap, mat, row_start, row_count, acts, outs);
+        return;
+    }
+
+    let left_shards = shards / 2;
+    let right_shards = shards - left_shards;
+    let aligned_mid = mat_aligned_split_mid(row_start, row_count, left_shards, shards);
+    let left_rows = aligned_mid - row_start;
+    let right_rows = row_count - left_rows;
+    let m = outs.len();
+    debug_assert!(m <= 8);
+
+    let mut left_arr: [&mut [f32]; 8] = Default::default();
+    let mut right_arr: [&mut [f32]; 8] = Default::default();
+    for (i, o) in outs.iter_mut().enumerate() {
+        let (l, r) = o.split_at_mut(left_rows);
+        left_arr[i] = l;
+        right_arr[i] = r;
+    }
+
+    rayon::join(
+        || {
+            run_mat_slice_sharded(
+                backend,
+                mmap,
+                mat,
+                row_start,
+                left_rows,
+                acts,
+                &mut left_arr[..m],
+                left_shards,
+            );
+        },
+        || {
+            run_mat_slice_sharded(
+                backend,
+                mmap,
+                mat,
+                aligned_mid,
+                right_rows,
+                acts,
+                &mut right_arr[..m],
+                right_shards,
+            );
+        },
+    );
+}
+
+/// Executes a `1..=8`-token chunk across `row_shards` 16-row-aligned Rayon shards
+/// with zero heap allocations.
+fn run_mat_chunk_sharded(
+    backend: QMatBackend,
+    mmap: &[u8],
+    mat: &QMat,
+    acts: &[QuantizedActivation],
+    out: &mut [f32],
+    row_shards: usize,
+) {
+    let m = acts.len();
+    let rows = mat.rows;
+    debug_assert!((1..=8).contains(&m));
+    debug_assert!(out.len() >= m * rows);
+
+    let mut act_refs: [&QuantizedActivation; 8] = [&acts[0]; 8];
+    for (dst, src) in act_refs.iter_mut().zip(acts.iter()).skip(1) {
+        *dst = src;
+    }
+    let mut out_slices: [&mut [f32]; 8] = Default::default();
+    let mut rem = &mut out[..m * rows];
+    for slice in out_slices.iter_mut().take(m) {
+        let (head, tail) = rem.split_at_mut(rows);
+        *slice = head;
+        rem = tail;
+    }
+
+    if row_shards <= 1 {
+        backend.run_mat_slice(mmap, mat, 0, rows, &act_refs[..m], &mut out_slices[..m]);
+    } else {
+        run_mat_slice_sharded(
+            backend,
+            mmap,
+            mat,
+            0,
+            rows,
+            &act_refs[..m],
+            &mut out_slices[..m],
+            row_shards,
+        );
+    }
+}
 
 /// Rayon-parallel batched quantized matrix-matrix multiply `out[i, :] = mat @ acts[i]`
 /// for all rows of `mat` across a contiguous slice of activation vectors.
 ///
-/// Shards frame chunks (multiples of 8 so the SIMD 8-frame microkernel stays full) across
-/// Rayon worker threads when `acts.len() >= 16`, producing bit-for-bit identical results
-/// to [`qmat_mat_serial`].
+/// Uses 1D token-chunk sharding (multiples of 8 frames) when `acts.len() >= threads * 8`,
+/// and 2D `(token_chunk × row_tile)` sharding with 16-row-aligned tiles when
+/// `2 <= acts.len() < threads * 8` so small batches saturate all cores without breaking
+/// 8-frame SIMD weight reuse. Produces bit-for-bit identical results to [`qmat_mat_serial`].
 pub fn qmat_mat(mmap: &[u8], mat: &QMat, acts: &[QuantizedActivation], out: &mut [f32]) {
     let m_total = acts.len();
     let rows = mat.rows;
     debug_assert!(out.len() >= m_total * rows);
 
+    if m_total == 0 || rows == 0 {
+        return;
+    }
+    if m_total == 1 {
+        qmat_vec(mmap, mat, &acts[0], &mut out[..rows]);
+        return;
+    }
+
     let threads = rayon::current_num_threads();
-    if m_total < PARALLEL_MAT_FRAME_THRESHOLD || rows == 0 || threads <= 1 {
+    if threads <= 1 {
         qmat_mat_serial(mmap, mat, acts, out);
         return;
     }
 
-    let chunk_frames = (m_total.div_ceil(threads).div_ceil(8) * 8).max(8);
-    acts.par_chunks(chunk_frames)
-        .zip(out[..m_total * rows].par_chunks_mut(chunk_frames * rows))
+    if m_total >= threads.saturating_mul(8) {
+        let chunk_frames = (m_total.div_ceil(threads).div_ceil(8) * 8).max(8);
+        acts.par_chunks(chunk_frames)
+            .zip(out[..m_total * rows].par_chunks_mut(chunk_frames * rows))
+            .for_each(|(act_chunk, out_chunk)| {
+                qmat_mat_serial(mmap, mat, act_chunk, out_chunk);
+            });
+        return;
+    }
+
+    let backend = QMatBackend::detect();
+    let in_pad = mat.n_groups.saturating_mul(mat.group_size);
+    let total_work = m_total.saturating_mul(rows).saturating_mul(in_pad);
+    if total_work < backend.mat_min_shard_work().saturating_mul(2) {
+        qmat_mat_serial(mmap, mat, acts, out);
+        return;
+    }
+
+    let full_chunks = m_total / 8;
+    let tail_len = m_total % 8;
+    let n_tok_chunks = full_chunks + usize::from(tail_len > 0);
+
+    let full_row_shards = if full_chunks > 0 {
+        let target = threads / gcd_usize(threads, full_chunks);
+        backend.mat_target_row_shards(8, rows, in_pad, target)
+    } else {
+        1
+    };
+    let tail_row_shards = if tail_len > 0 {
+        backend.mat_target_row_shards(tail_len, rows, in_pad, threads)
+    } else {
+        1
+    };
+
+    if n_tok_chunks == 1 {
+        run_mat_chunk_sharded(
+            backend,
+            mmap,
+            mat,
+            acts,
+            out,
+            tail_row_shards.max(full_row_shards),
+        );
+        return;
+    }
+
+    acts.par_chunks(8)
+        .zip(out[..m_total * rows].par_chunks_mut(8 * rows))
         .for_each(|(act_chunk, out_chunk)| {
-            qmat_mat_serial(mmap, mat, act_chunk, out_chunk);
+            let row_shards = if act_chunk.len() == 8 {
+                full_row_shards
+            } else {
+                tail_row_shards
+            };
+            run_mat_chunk_sharded(backend, mmap, mat, act_chunk, out_chunk, row_shards);
         });
 }
 
@@ -16775,6 +17025,196 @@ mod tests {
                         "SSE4.1 untiled fallback mismatch bits={bits} mi={mi} r={r}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn qmat_mat_2d_sharding_bit_exact_parity() {
+        let mut rng = XorShift64::new(0x1610_2D54_A2D1);
+        let group_size = 128usize;
+
+        // Shapes covering Needle 3 projections + edge/non-aligned row counts:
+        // (rows, cols): tiny mhc_proj (24x3072), boundary (64x512), odd non-16-aligned (77x512),
+        // out_proj (768x640), engram_kv_proj (1536x768), qkvg_proj (1728x768).
+        let shapes = [
+            (24usize, 3072usize),
+            (64, 512),
+            (77, 512),
+            (768, 640),
+            (1536, 768),
+            (1728, 768),
+        ];
+        let mut batch_sizes: Vec<usize> = (1..=33).collect();
+        batch_sizes.push(64);
+        batch_sizes.push(65);
+
+        for bits in [2u8, 4u8] {
+            let mut table = [0i8; 16];
+            for slot in &mut table {
+                let mut v = rng.next_i8();
+                if v == i8::MIN {
+                    v = -127;
+                }
+                *slot = v;
+            }
+
+            for &(rows, cols) in &shapes {
+                let mut mmap = Vec::new();
+                let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
+
+                let max_m = *batch_sizes.iter().max().unwrap();
+                let acts: Vec<QuantizedActivation> = (0..max_m)
+                    .map(|_| {
+                        let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+                        let mut qa = QuantizedActivation::default();
+                        qa.set(&x, group_size);
+                        qa
+                    })
+                    .collect();
+
+                let mut serial_full = vec![0.0f32; max_m * rows];
+                qmat_mat_serial(&mmap, &mat, &acts, &mut serial_full);
+
+                for &m in &batch_sizes {
+                    let mut par_out = vec![f32::NAN; m * rows];
+                    qmat_mat(&mmap, &mat, &acts[..m], &mut par_out);
+
+                    for i in 0..m * rows {
+                        assert_eq!(
+                            par_out[i].to_bits(),
+                            serial_full[i].to_bits(),
+                            "qmat_mat 2D parity mismatch bits={bits} rows={rows} cols={cols} m={m} idx={i}: got={}, expected={}",
+                            par_out[i],
+                            serial_full[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qmat_mat_2d_sharding_explicit_thread_counts() {
+        let mut rng = XorShift64::new(0x1610_742E_AD55);
+        let group_size = 128usize;
+        let shapes = [(24usize, 3072usize), (77, 640), (768, 640), (1728, 768)];
+        let batch_sizes = [1usize, 2, 4, 7, 8, 9, 12, 17, 18, 24, 31, 32, 33, 64, 65];
+
+        let mut table = [0i8; 16];
+        for (i, slot) in (0i16..).zip(table.iter_mut()) {
+            *slot = (i * 15 - 112) as i8;
+        }
+
+        for &(rows, cols) in &shapes {
+            let mut mmap = Vec::new();
+            let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, 4, table);
+            let max_m = *batch_sizes.iter().max().unwrap();
+            let acts: Vec<QuantizedActivation> = (0..max_m)
+                .map(|_| {
+                    let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+                    let mut qa = QuantizedActivation::default();
+                    qa.set(&x, group_size);
+                    qa
+                })
+                .collect();
+
+            let mut serial_full = vec![0.0f32; max_m * rows];
+            qmat_mat_serial(&mmap, &mat, &acts, &mut serial_full);
+
+            for threads in [1usize, 4, 8, 16] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("failed to build rayon test pool");
+                pool.install(|| {
+                    for &m in &batch_sizes {
+                        let mut par_out = vec![f32::NAN; m * rows];
+                        qmat_mat(&mmap, &mat, &acts[..m], &mut par_out);
+                        for i in 0..m * rows {
+                            assert_eq!(
+                                par_out[i].to_bits(),
+                                serial_full[i].to_bits(),
+                                "qmat_mat mismatch threads={threads} rows={rows} cols={cols} m={m} idx={i}"
+                            );
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn qmat_mat_row_shard_alignment_and_planner() {
+        fn collect_tiles(
+            row_start: usize,
+            row_count: usize,
+            shards: usize,
+            out: &mut Vec<(usize, usize)>,
+        ) {
+            assert_eq!(
+                row_start % MAT_ROW_TILE_ALIGN,
+                0,
+                "unaligned tile start {row_start}"
+            );
+            if shards <= 1 || row_count < MAT_ROW_TILE_ALIGN * 2 {
+                out.push((row_start, row_count));
+                return;
+            }
+            let left_shards = shards / 2;
+            let right_shards = shards - left_shards;
+            let mid = mat_aligned_split_mid(row_start, row_count, left_shards, shards);
+            assert_eq!(mid % MAT_ROW_TILE_ALIGN, 0, "unaligned split mid {mid}");
+            assert!(mid >= row_start + MAT_ROW_TILE_ALIGN);
+            assert!(row_start + row_count - mid >= MAT_ROW_TILE_ALIGN);
+            collect_tiles(row_start, mid - row_start, left_shards, out);
+            collect_tiles(mid, row_start + row_count - mid, right_shards, out);
+        }
+
+        assert_eq!(gcd_usize(4, 1), 1);
+        assert_eq!(gcd_usize(4, 2), 2);
+        assert_eq!(gcd_usize(4, 3), 1);
+        assert_eq!(gcd_usize(16, 2), 2);
+        assert_eq!(gcd_usize(16, 8), 8);
+
+        // Verify tiny-row mats (`mhc_proj` = 24 rows) never split rows on any backend.
+        let backend = QMatBackend::detect();
+        assert_eq!(backend.mat_target_row_shards(8, 24, 3072, 16), 1);
+        assert_eq!(backend.mat_target_row_shards(4, 24, 3072, 4), 1);
+
+        // Verify Needle projections (`out_proj` 768x640, `qkvg_proj` 1728x768) saturate
+        // 4 cores on Edge/Scalar and 16 cores (2x8 for m=18, 1x16 for m=8) on Wide SIMD.
+        assert_eq!(QMatBackend::Scalar.mat_target_row_shards(8, 768, 640, 2), 2);
+        assert_eq!(QMatBackend::Scalar.mat_target_row_shards(2, 768, 640, 4), 4);
+        assert_eq!(
+            QMatBackend::Scalar.mat_target_row_shards(4, 1728, 768, 4),
+            4
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                QMatBackend::Avx2Fma.mat_target_row_shards(8, 768, 640, 8),
+                8
+            );
+            assert_eq!(
+                QMatBackend::Avx2Fma.mat_target_row_shards(8, 1728, 768, 16),
+                16
+            );
+            assert_eq!(QMatBackend::Sse41.mat_target_row_shards(2, 768, 640, 4), 4);
+        }
+
+        // Verify every recursive split boundary is strictly 16-row aligned and covers [0, rows).
+        for rows in [64usize, 65, 77, 95, 96, 128, 768, 1536, 1728] {
+            for shards in [2usize, 3, 4, 5, 7, 8, 16] {
+                let mut tiles = Vec::new();
+                collect_tiles(0, rows, shards, &mut tiles);
+                let mut cursor = 0usize;
+                for (start, count) in tiles {
+                    assert_eq!(start, cursor);
+                    assert!(count > 0);
+                    cursor += count;
+                }
+                assert_eq!(cursor, rows);
             }
         }
     }
