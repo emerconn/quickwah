@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use needle_engine::prompt::{EOS_TAG, IM_END, TOOL_CALL_OPEN};
 use needle_engine::tokenizer::THINK_OPEN_ID;
 use needle_engine::{
-    DecoderWorkspace, GenerateOptions, NeedleModel, ParsedResponse, PrefixKvCache,
-    TokenGrammarMask, ToolCall, ToolCallGrammar, cactus_embed, generate_constrained_with_probe,
-    parse_response,
+    DecoderWorkspace, GenerateOptions, KvCache, NeedleModel, ParsedResponse, PrefixKvCache,
+    ProbeAccumulator, TokenGrammarMask, ToolCall, ToolCallGrammar, cactus_embed,
+    generate_constrained_with_probe, parse_response,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -77,8 +77,15 @@ pub struct InferenceRequest {
     pub depth: usize,
     /// Maximum number of newly generated tokens.
     pub max_new_tokens: usize,
+    /// Optional cap on `<think>` reasoning tokens (`None` = unlimited, `Some(0)` = immediate `</think>`).
+    pub max_think_tokens: Option<usize>,
     /// Whether to enforce byte-level JSON grammar masking after `<tool_call>`.
     pub use_grammar: bool,
+    /// Whether to accumulate and finalize `confidence_head` probe scores for this turn.
+    ///
+    /// When `false` (default when confidence thresholds are `0.0 / 0.0`), `ProbeAccumulator`
+    /// work is completely skipped during prefill, decode, and finalization.
+    pub compute_confidence: bool,
 }
 
 /// Result returned by [`AgentBackend::infer`].
@@ -127,6 +134,8 @@ struct CachedPrefix {
 
 struct NeedleRuntimeState {
     ws: DecoderWorkspace,
+    working_kv: KvCache,
+    working_probe: Option<ProbeAccumulator>,
     cache_order: VecDeque<PrefixKey>,
     prefix_caches: HashMap<PrefixKey, CachedPrefix>,
     stats: PrefixCacheStats,
@@ -140,14 +149,18 @@ pub struct NeedleBackend {
 }
 
 impl NeedleBackend {
-    /// Creates a new [`NeedleBackend`] wrapping `model` with a bounded prefix KV cache.
+    /// Creates a new [`NeedleBackend`] wrapping `model` with a bounded prefix KV cache
+    /// and a pre-allocated working [`KvCache`] reused across turns via in-place restore.
     #[must_use]
     pub fn new(model: Arc<NeedleModel>, max_cached_prefixes: usize) -> Self {
+        let working_kv = model.new_kv_cache_with_max_seq(model.header().max_seq_len);
         Self {
             model,
             max_cached_prefixes: max_cached_prefixes.max(1),
             state: Mutex::new(NeedleRuntimeState {
                 ws: DecoderWorkspace::default(),
+                working_kv,
+                working_probe: None,
                 cache_order: VecDeque::new(),
                 prefix_caches: HashMap::new(),
                 stats: PrefixCacheStats::default(),
@@ -160,6 +173,76 @@ impl NeedleBackend {
     pub fn model(&self) -> &Arc<NeedleModel> {
         &self.model
     }
+
+    /// Looks up or builds the cached prefix KV state, restoring it in-place into `rt.working_kv`
+    /// (and `rt.working_probe` when `req.compute_confidence` is enabled).
+    fn prepare_prefix_state(
+        &self,
+        rt: &mut NeedleRuntimeState,
+        req: &InferenceRequest,
+    ) -> Result<(usize, Option<Arc<TokenGrammarMask>>, bool), AgentError> {
+        let cache_hit = rt
+            .prefix_caches
+            .get(&req.prefix_key)
+            .is_some_and(|entry| !req.compute_confidence || entry.prefix.has_probe());
+
+        if cache_hit {
+            let entry = &rt.prefix_caches[&req.prefix_key];
+            entry.prefix.restore_into(&mut rt.working_kv);
+            if req.compute_confidence {
+                entry.prefix.restore_probe_into(&mut rt.working_probe);
+            }
+            let len = entry.prefix.prefix_len();
+            let mask = entry.grammar_mask.clone();
+            rt.stats.hits += 1;
+            return Ok((len, mask, true));
+        }
+
+        let tokenizer = self.model.tokenizer();
+        let prefix_tokens = tokenizer.encode_prompt(&req.prefix_text);
+        let prefix_cache = PrefixKvCache::build_with_probe(
+            &self.model,
+            &prefix_tokens,
+            req.depth,
+            self.model.header().max_seq_len,
+            req.compute_confidence,
+            &mut rt.ws,
+        )?;
+        let prefix_len = prefix_cache.prefix_len();
+        prefix_cache.restore_into(&mut rt.working_kv);
+        if req.compute_confidence {
+            prefix_cache.restore_probe_into(&mut rt.working_probe);
+        }
+        let compiled_mask = if req.normalized_tools.is_empty() {
+            None
+        } else {
+            let grammar = ToolCallGrammar::from_tools(&req.normalized_tools)?;
+            Some(Arc::new(TokenGrammarMask::new(tokenizer, grammar)))
+        };
+
+        // If replacing an existing key (e.g. upgrading a probe-less entry), keep cache_order deduplicated.
+        if rt.prefix_caches.contains_key(&req.prefix_key) {
+            rt.cache_order.retain(|k| k != &req.prefix_key);
+        } else {
+            while rt.prefix_caches.len() >= self.max_cached_prefixes {
+                if let Some(oldest) = rt.cache_order.pop_front() {
+                    rt.prefix_caches.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        rt.cache_order.push_back(req.prefix_key.clone());
+        rt.prefix_caches.insert(
+            req.prefix_key.clone(),
+            CachedPrefix {
+                prefix: prefix_cache,
+                grammar_mask: compiled_mask.clone(),
+            },
+        );
+        rt.stats.misses += 1;
+        Ok((prefix_len, compiled_mask, false))
+    }
 }
 
 impl AgentBackend for NeedleBackend {
@@ -171,59 +254,16 @@ impl AgentBackend for NeedleBackend {
             .state
             .lock()
             .map_err(|_| AgentError::Internal("needle backend mutex poisoned".to_owned()))?;
+        let rt = &mut *guard;
 
-        // 1. Prefix KV cache lookup or cold prefix prefill (with cached compiled grammar mask
-        //    and streaming probe accumulator snapshot).
-        let (mut kv, mut probe_acc, prefix_len, grammar_mask, prefix_cache_hit) =
-            if let Some(entry) = guard.prefix_caches.get(&req.prefix_key) {
-                let kv = entry.prefix.clone_kv();
-                let acc = entry.prefix.clone_probe_accumulator();
-                let len = entry.prefix.prefix_len();
-                let mask = entry.grammar_mask.clone();
-                guard.stats.hits += 1;
-                (kv, acc, len, mask, true)
-            } else {
-                let prefix_tokens = tokenizer.encode_prompt(&req.prefix_text);
-                let prefix_cache = PrefixKvCache::build(
-                    &self.model,
-                    &prefix_tokens,
-                    req.depth,
-                    self.model.header().max_seq_len,
-                    &mut guard.ws,
-                )?;
-                let prefix_len = prefix_cache.prefix_len();
-                let kv_for_turn = prefix_cache.clone_kv();
-                let acc_for_turn = prefix_cache.clone_probe_accumulator();
-                let compiled_mask = if req.normalized_tools.is_empty() {
-                    None
-                } else {
-                    let grammar = ToolCallGrammar::from_tools(&req.normalized_tools)?;
-                    Some(Arc::new(TokenGrammarMask::new(tokenizer, grammar)))
-                };
+        // 1. Prefix KV cache lookup or cold prefix prefill into persistent `working_kv`
+        //    (0 KvCache heap allocations on cached turns).
+        let (prefix_len, grammar_mask, prefix_cache_hit) = self.prepare_prefix_state(rt, req)?;
 
-                // Evict oldest prefix if cache is at capacity.
-                while guard.prefix_caches.len() >= self.max_cached_prefixes {
-                    if let Some(oldest) = guard.cache_order.pop_front() {
-                        guard.prefix_caches.remove(&oldest);
-                    } else {
-                        break;
-                    }
-                }
-                guard.cache_order.push_back(req.prefix_key.clone());
-                guard.prefix_caches.insert(
-                    req.prefix_key.clone(),
-                    CachedPrefix {
-                        prefix: prefix_cache,
-                        grammar_mask: compiled_mask.clone(),
-                    },
-                );
-                guard.stats.misses += 1;
-                (kv_for_turn, acc_for_turn, prefix_len, compiled_mask, false)
-            };
-
-        // 2. Generation options: force `<think>` (token 6) first, guard `<think>` and plain-text
-        //    output against greedy repetition loops at reduced ladder depths, and force + mask
-        //    `<tool_call>[...]</tool_call>` when tools are active (refusals emit `<tool_call>[]</tool_call>`).
+        // 2. Generation options: force `<think>` (token 6) first, apply optional think-token
+        //    budget, guard `<think>` and plain-text output against greedy repetition loops at
+        //    reduced ladder depths, and force + mask `<tool_call>[...]</tool_call>` when tools
+        //    are active (refusals emit `<tool_call>[]</tool_call>`).
         let active_mask = if req.use_grammar {
             grammar_mask.as_deref()
         } else {
@@ -233,10 +273,16 @@ impl AgentBackend for NeedleBackend {
             depth: req.depth,
             max_new_tokens: req.max_new_tokens,
             forced_first_token: Some(THINK_OPEN_ID),
-            max_think_tokens: Some(96),
+            max_think_tokens: req.max_think_tokens,
             think_repetition_penalty: 1.15,
             force_tool_call_after_think: active_mask.is_some(),
             ..GenerateOptions::default()
+        };
+
+        let active_probe = if req.compute_confidence {
+            rt.working_probe.as_mut()
+        } else {
+            None
         };
 
         let generated = generate_constrained_with_probe(
@@ -244,22 +290,26 @@ impl AgentBackend for NeedleBackend {
             &suffix_tokens,
             &opts,
             active_mask,
-            &mut kv,
-            probe_acc.as_mut(),
-            &mut guard.ws,
+            &mut rt.working_kv,
+            active_probe,
+            &mut rt.ws,
         )?;
         let prompt_tokens = prefix_len + suffix_tokens.len();
         let completion_tokens = generated.tokens.len();
         let raw_output = tokenizer.decode(&generated.tokens);
         let parsed = parse_response_with_recovery(&raw_output, prompt_tokens, completion_tokens);
 
-        // 3. Finalize `confidence_head` (`code = 2`) from the streaming accumulator (<0.1 ms,
-        //    zero extra prefill pass).
-        let confidence = probe_acc
-            .as_ref()
-            .map(|acc| acc.finalize(&self.model))
-            .transpose()?
-            .and_then(|out| out.confidence);
+        // 3. Finalize `confidence_head` (`code = 2`) only when confidence gating is enabled,
+        //    skipping unused `l2_normalize` embedding work.
+        let confidence = if req.compute_confidence {
+            rt.working_probe
+                .as_ref()
+                .map(|acc| acc.finalize_confidence(&self.model))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
 
         Ok(InferenceResult {
             raw_output,

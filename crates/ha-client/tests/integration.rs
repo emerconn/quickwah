@@ -11,7 +11,8 @@ use futures_util::{SinkExt, StreamExt};
 use ha_client::{
     DEFAULT_MAX_ENTITIES, HaClientConfig, HaRegistry, MAX_SHORTLIST_CAP, PROBE_EMBED_DIM,
     ShortlistCandidate, ShortlistConfig, TextEmbedder, embed_registry_entities, fetch_keywords,
-    fetch_registry, run_registry_sync_loop, shortlist_entities, shortlist_tools,
+    fetch_registry, run_registry_sync_loop, shortlist_entities, shortlist_entity_summaries,
+    shortlist_tools,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -409,6 +410,27 @@ async fn end_to_end_registry_and_hybrid_shortlisting() {
         &ShortlistConfig::for_entities(),
     );
     assert_eq!(galley[0].entity_id, "light.kitchen");
+
+    // Precomputed entity summaries + lexical terms are populated on WS sync and share Arc.
+    assert!(Arc::ptr_eq(
+        &registry.entity_summaries(),
+        &registry.entity_summaries()
+    ));
+    assert!(Arc::ptr_eq(
+        &registry.entity_lexical_terms(),
+        &registry.entity_lexical_terms()
+    ));
+    let galley_summaries = shortlist_entity_summaries(
+        &registry,
+        "turn on the galley",
+        None,
+        None,
+        &ShortlistConfig::for_entities(),
+    );
+    assert_eq!(galley_summaries.len(), galley.len());
+    assert_eq!(galley_summaries[0].entity_id, "light.kitchen");
+    assert_eq!(galley_summaries[0].name, "Kitchen Ceiling");
+    assert_eq!(galley_summaries[0].area.as_deref(), Some("Kitchen"));
 
     // Tool shortlisting caps > 24 candidates cleanly.
     let tool_names: Vec<String> = (0..40).map(|i| format!("hass_tool_{i}")).collect();

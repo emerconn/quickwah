@@ -18,8 +18,9 @@ use needle_engine::tokenizer::{
     TOOL_RESULT_OPEN_ID, TOOLS_CLOSE_ID, TOOLS_OPEN_ID, UNK_ID,
 };
 use needle_engine::{
-    GenerateOptions, NeedleError, NeedleModel, PROBE_EMBED_DIM, PrefixKvCache, argmax,
-    cactus_embed, forward_with_probe, score_confidence,
+    GenerateOptions, NeedleError, NeedleModel, PROBE_EMBED_DIM, PrefixKvCache, ProbeAccumulator,
+    argmax, cactus_embed, forward_with_probe, generate_constrained,
+    generate_constrained_with_probe, score_confidence,
 };
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -488,4 +489,236 @@ fn probe_embed_and_confidence_end_to_end_synthetic() {
     let emb_a = cactus_embed(&model, &[BOS_ID, 20, 21], 2, &mut ws).expect("emb_a");
     let emb_b = cactus_embed(&model, &[BOS_ID, 40, 41], 2, &mut ws).expect("emb_b");
     assert_ne!(emb_a, emb_b);
+}
+
+#[test]
+fn restore_into_matches_clone_kv_bit_exact_and_avoids_reallocation() {
+    let tmp = build_synthetic_2layer_needle(8);
+    let model = NeedleModel::from_file(&tmp.path).expect("load synthetic 2-layer needle");
+    let mut ws = model.new_workspace();
+
+    let prefix_tokens = [BOS_ID, IM_START_ID, TOOLS_OPEN_ID, 20, 21, TOOLS_CLOSE_ID];
+    let suffix_a = [22, 23, 24, 25, IM_END_ID, IM_START_ID];
+    let suffix_b = [30, 31, IM_END_ID, IM_START_ID];
+
+    let prefix = PrefixKvCache::build_with_probe(&model, &prefix_tokens, 2, 64, false, &mut ws)
+        .expect("build prefix without probe");
+    assert!(!prefix.has_probe());
+    assert!(prefix.clone_probe_accumulator().is_none());
+
+    // Pre-allocate working KvCache once and warm it up with a longer suffix.
+    let mut working = prefix.clone_kv();
+    let _ = prefix
+        .prefill_from_prefix(&model, &suffix_a, &mut working, &mut ws)
+        .expect("warmup suffix_a");
+    let mem_after_warmup = working.memory_bytes();
+    let tokens_ptr_before = working.tokens().as_ptr();
+
+    // Repeated restore_into + suffix prefill must reuse heap allocations (same memory_bytes and
+    // token buffer pointer) and match fresh clone_kv() bit-for-bit.
+    for suffix in [&suffix_a[..], &suffix_b[..], &suffix_a[..]] {
+        let mut cloned = prefix.clone_kv();
+        let logits_cloned = needle_engine::decoder::prefill(
+            &model,
+            prefix.active_layers(),
+            &mut cloned,
+            suffix,
+            &mut ws,
+        )
+        .expect("cloned prefill")
+        .to_vec();
+
+        prefix.restore_into(&mut working);
+        assert_eq!(working.seq_len(), prefix.prefix_len());
+        assert_eq!(working.tokens(), prefix.tokens());
+        assert_eq!(
+            working.memory_bytes(),
+            mem_after_warmup,
+            "restore_into must not reallocate KvCache buffers"
+        );
+        assert_eq!(
+            working.tokens().as_ptr(),
+            tokens_ptr_before,
+            "restore_into must reuse tokens Vec allocation"
+        );
+
+        let logits_reused = needle_engine::decoder::prefill(
+            &model,
+            prefix.active_layers(),
+            &mut working,
+            suffix,
+            &mut ws,
+        )
+        .expect("reused prefill")
+        .to_vec();
+
+        assert_eq!(
+            logits_reused, logits_cloned,
+            "restore_into must match clone_kv bit-for-bit"
+        );
+        assert_eq!(
+            working.memory_bytes(),
+            mem_after_warmup,
+            "reused suffix prefill within capacity must not grow KvCache"
+        );
+    }
+}
+
+#[test]
+fn conditional_probe_accumulator_and_split_finalizers() {
+    let tmp = build_synthetic_2layer_needle(16);
+    let model = NeedleModel::from_file(&tmp.path).expect("load synthetic 2-layer needle");
+    let mut ws = model.new_workspace();
+
+    let prefix_tokens = [BOS_ID, IM_START_ID, TOOLS_OPEN_ID, 20, 21, TOOLS_CLOSE_ID];
+    let suffix_tokens = [22, 23, 24, IM_END_ID, IM_START_ID];
+
+    let prefix_with = PrefixKvCache::build_with_probe(&model, &prefix_tokens, 2, 64, true, &mut ws)
+        .expect("build prefix with probe");
+    let prefix_without =
+        PrefixKvCache::build_with_probe(&model, &prefix_tokens, 2, 64, false, &mut ws)
+            .expect("build prefix without probe");
+
+    assert!(prefix_with.has_probe());
+    assert!(!prefix_without.has_probe());
+    assert!(prefix_without.clone_probe_accumulator().is_none());
+
+    let opts = GenerateOptions {
+        depth: 2,
+        max_new_tokens: 12,
+        forced_first_token: Some(THINK_OPEN_ID),
+        max_think_tokens: Some(4),
+        ..GenerateOptions::default()
+    };
+
+    // 1. Generation with probe_acc = None vs Some(&mut acc) produces identical tokens.
+    let mut kv_none = prefix_without.clone_kv();
+    let out_none = generate_constrained_with_probe(
+        &model,
+        &suffix_tokens,
+        &opts,
+        None,
+        &mut kv_none,
+        None,
+        &mut ws,
+    )
+    .expect("generate without probe");
+
+    let mut kv_some = prefix_with.clone_kv();
+    let mut working_probe: Option<ProbeAccumulator> = None;
+    prefix_with.restore_probe_into(&mut working_probe);
+    assert!(working_probe.is_some());
+    let probe_mem_before = working_probe.as_ref().expect("probe").memory_bytes();
+
+    let out_some = generate_constrained_with_probe(
+        &model,
+        &suffix_tokens,
+        &opts,
+        None,
+        &mut kv_some,
+        working_probe.as_mut(),
+        &mut ws,
+    )
+    .expect("generate with probe");
+
+    assert_eq!(out_none, out_some);
+
+    // 2. finalize_confidence() and finalize_embedding() match finalize() bit-for-bit.
+    let acc = working_probe.as_ref().expect("probe acc present");
+    let full = acc.finalize(&model).expect("finalize");
+    let conf_only = acc
+        .finalize_confidence(&model)
+        .expect("finalize_confidence");
+    let emb_only = acc.finalize_embedding(&model).expect("finalize_embedding");
+
+    assert_eq!(conf_only, full.confidence);
+    assert_eq!(emb_only, full.embedding);
+
+    // 3. Reusing working_probe via restore_probe_into avoids reallocation and matches fresh clone.
+    prefix_with.restore_probe_into(&mut working_probe);
+    assert_eq!(
+        working_probe.as_ref().expect("probe").memory_bytes(),
+        probe_mem_before
+    );
+    prefix_with.restore_into(&mut kv_some);
+    let out_some_2 = generate_constrained_with_probe(
+        &model,
+        &suffix_tokens,
+        &opts,
+        None,
+        &mut kv_some,
+        working_probe.as_mut(),
+        &mut ws,
+    )
+    .expect("second generate with reused probe");
+    assert_eq!(out_some_2, out_some);
+    let conf_2 = working_probe
+        .as_ref()
+        .expect("probe")
+        .finalize_confidence(&model)
+        .expect("finalize_confidence 2");
+    assert_eq!(conf_2, conf_only);
+
+    // Restoring from a probe-less prefix clears working_probe to None.
+    prefix_without.restore_probe_into(&mut working_probe);
+    assert!(working_probe.is_none());
+}
+
+#[test]
+fn max_think_tokens_enforces_budget_in_constrained_and_greedy() {
+    let tmp = build_synthetic_2layer_needle(16);
+    let model = NeedleModel::from_file(&tmp.path).expect("load synthetic 2-layer needle");
+    let mut ws = model.new_workspace();
+
+    let prompt = [BOS_ID, IM_START_ID, 20, 21, 22, IM_END_ID, IM_START_ID];
+
+    for budget in [Some(0usize), Some(8), Some(16), None] {
+        let opts = GenerateOptions {
+            depth: 2,
+            max_new_tokens: 24,
+            forced_first_token: Some(THINK_OPEN_ID),
+            stop_tokens: Vec::new(),
+            max_think_tokens: budget,
+            ..GenerateOptions::default()
+        };
+
+        let mut kv_con = model.new_kv_cache_with_max_seq(64);
+        let out_con = generate_constrained(&model, &prompt, &opts, None, &mut kv_con, &mut ws)
+            .expect("generate_constrained");
+
+        let mut kv_greedy = model.new_kv_cache_with_max_seq(64);
+        let out_greedy = generate_greedy(&model, &prompt, &opts, &mut kv_greedy, &mut ws)
+            .expect("generate_greedy");
+
+        assert_eq!(
+            out_con, out_greedy,
+            "constrained (grammar=None) and greedy must match for max_think_tokens={budget:?}"
+        );
+        assert_eq!(out_con.tokens.first().copied(), Some(THINK_OPEN_ID));
+
+        if let Some(cap) = budget {
+            let close_pos = out_con
+                .tokens
+                .iter()
+                .position(|&t| t == THINK_CLOSE_ID)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "THINK_CLOSE_ID must be emitted when max_think_tokens={cap}; tokens={:?}",
+                        out_con.tokens
+                    )
+                });
+            // Tokens strictly between THINK_OPEN_ID (index 0) and THINK_CLOSE_ID (index close_pos).
+            let think_count = close_pos - 1;
+            assert!(
+                think_count <= cap,
+                "budget={cap}: emitted {think_count} think tokens before </think>"
+            );
+            if cap == 0 {
+                assert_eq!(
+                    out_con.tokens[1], THINK_CLOSE_ID,
+                    "budget=0 must immediately emit </think> right after <think>"
+                );
+            }
+        }
+    }
 }

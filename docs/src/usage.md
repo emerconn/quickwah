@@ -64,10 +64,11 @@ All options can be configured via CLI flags or environment variables using a uni
 | `--model-path` | `--agent-model-path` | `QUICKWAH_AGENT_MODEL_PATH` | `/models/needle3.cact` | Path to `needle3.cact` |
 | `--depth` | `--agent-depth` | `QUICKWAH_AGENT_DEPTH` | `20` | Active Needle 3 ladder depth (`2..=20`) |
 | `--max-concurrent` | `--agent-max-concurrent` | `QUICKWAH_AGENT_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
-| `--act-threshold` | `--agent-act-threshold` | `QUICKWAH_AGENT_ACT_THRESHOLD` | `0.0` | Confidence threshold to execute tool calls automatically (`0.0..=1.0`; `0.0` = opt-in) |
-| `--confirm-threshold` | `--agent-confirm-threshold` | `QUICKWAH_AGENT_CONFIRM_THRESHOLD` | `0.0` | Confidence threshold to ask for confirmation; lower refuses (`0.0` = opt-in) |
+| `--act-threshold` | `--agent-act-threshold` | `QUICKWAH_AGENT_ACT_THRESHOLD` | `0.0` | Confidence threshold to execute tool calls automatically (`0.0..=1.0`; `0.0` = disabled, skips `ProbeAccumulator` overhead) |
+| `--confirm-threshold` | `--agent-confirm-threshold` | `QUICKWAH_AGENT_CONFIRM_THRESHOLD` | `0.0` | Confidence threshold to ask for confirmation; lower refuses (`0.0` = disabled, skips `ProbeAccumulator` overhead) |
 | `--max-tools` | `--agent-max-tools` | `QUICKWAH_AGENT_MAX_TOOLS` | `20` | Max active tools retained after shortlisting (`1..=24`) |
 | `--prefix-cache-capacity` | `--agent-prefix-cache-capacity` | `QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY` | `4` | Max prefilled tool prefixes retained in KV cache |
+| `--max-think-tokens` | `--agent-max-think-tokens` | `QUICKWAH_AGENT_MAX_THINK_TOKENS` | *(unlimited)* | Optional cap on `<think>` reasoning tokens (`0` = immediate `</think><tool_call>` low-latency mode) |
 | `--api-key` | `--agent-api-key` | `QUICKWAH_AGENT_API_KEY` | *(none)* | Optional bearer API key required on `/v1/*` requests (never logged) |
 
 ### Text-to-Speech (`quickwah-tts` / `quickwah`)
@@ -113,4 +114,6 @@ Synced names and `QUICKWAH_STT_EXTRA_KEYWORDS` are deduplicated and biased durin
 - **Force your language (`QUICKWAH_STT_LANGUAGE`)**: Setting `QUICKWAH_STT_LANGUAGE=en` (or one of `de`, `fr`, `es`, `it`, `nl`, `pl`) skips language-ID detection and saves latency on every command.
 - **Decoder layer depth (`QUICKWAH_STT_LAYERS` / `QUICKWAH_AGENT_DEPTH`)**: Whistle supports early-exit decoding at `2..=8` layers (`8` default; `6` or `4` cuts latency and CPU time by ~15–30% on low-power CPUs — see [Benchmarks](benchmarks.md#decoder-layer-scaling-quickwah_layers)). Needle 3 supports dynamic ladder depth `2..=20` (`20` default; `12` cuts cached-prefix E2E latency by ~30–35% on low-power CPUs).
 - **Thread count (`QUICKWAH_THREADS`)**: Automatically defaults to available CPU cores capped at `8` to avoid cross-CCX/NUMA overhead on high-core CPUs. Override if you want to pin CPU usage on a shared NAS. In all-in-one `quickwah`, `QUICKWAH_THREADS` sizes the single shared Rayon pool across STT, Agent, and TTS.
+- **Think-token budget (`QUICKWAH_AGENT_MAX_THINK_TOKENS`)**: Needle 3 normally spends ~25–31 tokens inside `<think>...</think>` before emitting `<tool_call>`. Setting `QUICKWAH_AGENT_MAX_THINK_TOKENS=0` (or `8`) forces `</think>` once the budget is reached, cutting generated tokens by ~35–55% for lower latency on edge hardware (evaluate on your target ladder depth — see [Benchmarks](benchmarks.md#think-token-budget-sweep-max_think_tokens)).
+- **Opt-in confidence gating (`QUICKWAH_AGENT_ACT_THRESHOLD` / `QUICKWAH_AGENT_CONFIRM_THRESHOLD`)**: Both default to `0.0`, which completely skips `ProbeAccumulator` allocation and per-token probe pooling during generation. When enabled (`> 0.0`), only `confidence_head` is finalized (skipping unused `cactus_embed` L2 normalization).
 - **Concurrency (`QUICKWAH_STT_MAX_CONCURRENT` / `QUICKWAH_AGENT_MAX_CONCURRENT` / `QUICKWAH_TTS_MAX_CONCURRENT`)**: STT and Agent default to `1` (TTS defaults to `2`) so simultaneous requests queue cleanly instead of thrashing CPU caches on low-power hardware.

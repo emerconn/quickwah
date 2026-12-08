@@ -1,9 +1,12 @@
 //! Home Assistant registry data models (entities, areas, floors) and keyword extraction.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::shortlist::{EntityLexicalTerms, build_entity_lexical_terms_with_maps};
 
 /// An exposed Home Assistant entity from the entity registry and state machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +74,27 @@ pub struct HaFloor {
     pub aliases: Vec<String>,
 }
 
-/// Snapshot of exposed Home Assistant entities, areas, and floors.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Precomputed lightweight summary of an exposed Home Assistant entity with
+/// its resolved area name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HaEntitySummary {
+    /// Full entity ID (e.g. `"light.kitchen_ceiling"`).
+    pub entity_id: String,
+    /// Entity domain (e.g. `"light"`).
+    pub domain: String,
+    /// Preferred display or friendly name (e.g. `"Kitchen Ceiling"`).
+    pub name: String,
+    /// Optional resolved area name (e.g. `"Kitchen"`).
+    pub area: Option<String>,
+    /// Configured voice aliases.
+    pub aliases: Vec<String>,
+}
+
+/// Snapshot of exposed Home Assistant entities, areas, and floors, together with
+/// precomputed [`HaEntitySummary`] entries and pre-tokenized [`EntityLexicalTerms`]
+/// for zero-allocation per-turn shortlisting.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "HaRegistrySerde")]
 pub struct HaRegistry {
     /// Exposed conversation entities.
     pub entities: Vec<HaEntity>,
@@ -80,9 +102,95 @@ pub struct HaRegistry {
     pub areas: Vec<HaArea>,
     /// Floors from the floor registry (empty on older HA instances without floor support).
     pub floors: Vec<HaFloor>,
+    /// Precomputed lightweight entity summaries shared via `Arc::clone` across turns.
+    #[serde(skip)]
+    entity_summaries: Arc<Vec<HaEntitySummary>>,
+    /// Pre-normalized and pre-tokenized lexical lookup terms index-aligned with `entities`.
+    #[serde(skip)]
+    entity_lexical_terms: Arc<Vec<EntityLexicalTerms>>,
 }
 
+#[derive(Deserialize)]
+struct HaRegistrySerde {
+    entities: Vec<HaEntity>,
+    areas: Vec<HaArea>,
+    floors: Vec<HaFloor>,
+}
+
+impl From<HaRegistrySerde> for HaRegistry {
+    fn from(raw: HaRegistrySerde) -> Self {
+        Self::new(raw.entities, raw.areas, raw.floors)
+    }
+}
+
+impl Default for HaRegistry {
+    fn default() -> Self {
+        Self {
+            entities: Vec::new(),
+            areas: Vec::new(),
+            floors: Vec::new(),
+            entity_summaries: Arc::new(Vec::new()),
+            entity_lexical_terms: Arc::new(Vec::new()),
+        }
+    }
+}
+
+impl PartialEq for HaRegistry {
+    fn eq(&self, other: &Self) -> bool {
+        self.entities == other.entities && self.areas == other.areas && self.floors == other.floors
+    }
+}
+
+impl Eq for HaRegistry {}
+
 impl HaRegistry {
+    /// Constructs a [`HaRegistry`] snapshot and precomputes its cached entity
+    /// summaries and pre-tokenized lexical lookup terms.
+    #[must_use]
+    pub fn new(entities: Vec<HaEntity>, areas: Vec<HaArea>, floors: Vec<HaFloor>) -> Self {
+        let (entity_summaries, entity_lexical_terms) = build_caches(&entities, &areas, &floors);
+        Self {
+            entities,
+            areas,
+            floors,
+            entity_summaries,
+            entity_lexical_terms,
+        }
+    }
+
+    /// Recomputes the cached entity summaries and pre-tokenized lexical lookup
+    /// terms from the current `entities`, `areas`, and `floors`.
+    pub fn rebuild_cache(&mut self) {
+        let (entity_summaries, entity_lexical_terms) =
+            build_caches(&self.entities, &self.areas, &self.floors);
+        self.entity_summaries = entity_summaries;
+        self.entity_lexical_terms = entity_lexical_terms;
+    }
+
+    /// Returns a shared handle (`Arc::clone`) to the precomputed entity summaries.
+    #[must_use]
+    pub fn entity_summaries(&self) -> Arc<Vec<HaEntitySummary>> {
+        Arc::clone(&self.entity_summaries)
+    }
+
+    /// Returns a borrowed slice of the precomputed entity summaries.
+    #[must_use]
+    pub fn entity_summaries_slice(&self) -> &[HaEntitySummary] {
+        &self.entity_summaries
+    }
+
+    /// Returns a shared handle (`Arc::clone`) to the pre-tokenized lexical lookup
+    /// terms (index-aligned with `self.entities` and `self.entity_summaries()`).
+    #[must_use]
+    pub fn entity_lexical_terms(&self) -> Arc<Vec<EntityLexicalTerms>> {
+        Arc::clone(&self.entity_lexical_terms)
+    }
+
+    /// Returns a borrowed slice of the pre-tokenized lexical lookup terms.
+    #[must_use]
+    pub fn entity_lexical_terms_slice(&self) -> &[EntityLexicalTerms] {
+        &self.entity_lexical_terms
+    }
     /// Looks up an area by `area_id`.
     #[must_use]
     pub fn area_by_id(&self, area_id: &str) -> Option<&HaArea> {
@@ -217,12 +325,51 @@ impl HaRegistry {
             }
         }
 
-        Self {
-            entities: entity_map.into_values().collect(),
-            areas,
-            floors,
-        }
+        Self::new(entity_map.into_values().collect(), areas, floors)
     }
+}
+
+fn build_caches(
+    entities: &[HaEntity],
+    areas: &[HaArea],
+    floors: &[HaFloor],
+) -> (Arc<Vec<HaEntitySummary>>, Arc<Vec<EntityLexicalTerms>>) {
+    let mut areas_by_id: HashMap<&str, &HaArea> = HashMap::with_capacity(areas.len());
+    for area in areas {
+        areas_by_id.entry(area.area_id.as_str()).or_insert(area);
+    }
+
+    let mut floors_by_id: HashMap<&str, &HaFloor> = HashMap::with_capacity(floors.len());
+    for floor in floors {
+        floors_by_id.entry(floor.floor_id.as_str()).or_insert(floor);
+    }
+
+    let mut summaries = Vec::with_capacity(entities.len());
+    let mut lexical_terms = Vec::with_capacity(entities.len());
+
+    for entity in entities {
+        let area_name = entity
+            .area_id
+            .as_deref()
+            .and_then(|id| areas_by_id.get(id).copied())
+            .map(|a| a.name.clone());
+
+        summaries.push(HaEntitySummary {
+            entity_id: entity.entity_id.clone(),
+            domain: entity.domain.clone(),
+            name: entity.display_name().to_owned(),
+            area: area_name,
+            aliases: entity.aliases.clone(),
+        });
+
+        lexical_terms.push(build_entity_lexical_terms_with_maps(
+            entity,
+            &areas_by_id,
+            &floors_by_id,
+        ));
+    }
+
+    (Arc::new(summaries), Arc::new(lexical_terms))
 }
 
 /// Cleans, deduplicates (case-insensitively), and sorts a list of keyword candidates.
@@ -351,5 +498,127 @@ mod tests {
         assert_eq!(e.display_name(), "Original");
         e.original_name = None;
         assert_eq!(e.display_name(), "light.kitchen");
+    }
+
+    #[test]
+    fn cached_summaries_and_lexical_terms_share_arc_and_resolve_areas() {
+        let reg = HaRegistry::new(
+            vec![
+                HaEntity {
+                    entity_id: "light.kitchen_ceiling".to_owned(),
+                    domain: "light".to_owned(),
+                    name: Some("Kitchen Ceiling".to_owned()),
+                    original_name: Some("Original Ceiling".to_owned()),
+                    friendly_name: Some("Friendly Ceiling".to_owned()),
+                    area_id: Some("kitchen".to_owned()),
+                    aliases: vec!["Counter Lights".to_owned()],
+                    state: Some("on".to_owned()),
+                },
+                HaEntity {
+                    entity_id: "climate.hallway".to_owned(),
+                    domain: "climate".to_owned(),
+                    name: None,
+                    original_name: None,
+                    friendly_name: Some("Hallway Thermostat".to_owned()),
+                    area_id: Some("unknown_area".to_owned()),
+                    aliases: vec![],
+                    state: None,
+                },
+            ],
+            vec![HaArea {
+                area_id: "kitchen".to_owned(),
+                name: "Kitchen".to_owned(),
+                floor_id: Some("downstairs".to_owned()),
+                aliases: vec!["Galley".to_owned()],
+            }],
+            vec![HaFloor {
+                floor_id: "downstairs".to_owned(),
+                name: "Downstairs".to_owned(),
+                aliases: vec!["First Floor".to_owned()],
+            }],
+        );
+
+        let s1 = reg.entity_summaries();
+        let s2 = reg.entity_summaries();
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(s1.len(), 2);
+        assert_eq!(
+            s1[0],
+            HaEntitySummary {
+                entity_id: "light.kitchen_ceiling".to_owned(),
+                domain: "light".to_owned(),
+                name: "Kitchen Ceiling".to_owned(),
+                area: Some("Kitchen".to_owned()),
+                aliases: vec!["Counter Lights".to_owned()],
+            }
+        );
+        assert_eq!(
+            s1[1],
+            HaEntitySummary {
+                entity_id: "climate.hallway".to_owned(),
+                domain: "climate".to_owned(),
+                name: "Hallway Thermostat".to_owned(),
+                area: None,
+                aliases: vec![],
+            }
+        );
+
+        let t1 = reg.entity_lexical_terms();
+        let t2 = reg.entity_lexical_terms();
+        assert!(Arc::ptr_eq(&t1, &t2));
+        assert_eq!(t1.len(), 2);
+        assert!(t1[0].dedup_tokens.contains(&"galley".to_owned()));
+        assert!(t1[0].dedup_tokens.contains(&"downstairs".to_owned()));
+        assert!(t1[0].dedup_tokens.contains(&"counter".to_owned()));
+    }
+
+    #[test]
+    fn rebuild_cache_and_serde_roundtrip_keep_caches_in_sync() {
+        let mut reg = HaRegistry::new(
+            vec![HaEntity {
+                entity_id: "light.office".to_owned(),
+                domain: "light".to_owned(),
+                name: Some("Desk Lamp".to_owned()),
+                original_name: None,
+                friendly_name: None,
+                area_id: Some("office".to_owned()),
+                aliases: vec!["Work Light".to_owned()],
+                state: None,
+            }],
+            vec![HaArea {
+                area_id: "office".to_owned(),
+                name: "Office".to_owned(),
+                floor_id: None,
+                aliases: vec!["Study".to_owned()],
+            }],
+            vec![],
+        );
+
+        let old_summaries = reg.entity_summaries();
+        let old_terms = reg.entity_lexical_terms();
+
+        reg.areas[0].name = "Home Office".to_owned();
+        reg.entities[0].aliases.push("Studio Lamp".to_owned());
+        reg.rebuild_cache();
+
+        let new_summaries = reg.entity_summaries();
+        let new_terms = reg.entity_lexical_terms();
+        assert!(!Arc::ptr_eq(&old_summaries, &new_summaries));
+        assert!(!Arc::ptr_eq(&old_terms, &new_terms));
+        assert_eq!(new_summaries[0].area.as_deref(), Some("Home Office"));
+        assert!(new_terms[0].dedup_tokens.contains(&"studio".to_owned()));
+
+        // Serde roundtrip must also repopulate caches automatically.
+        let json = serde_json::to_string(&reg).unwrap();
+        let decoded: HaRegistry = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, reg);
+        assert_eq!(
+            decoded.entity_summaries_slice(),
+            reg.entity_summaries_slice()
+        );
+        assert_eq!(
+            decoded.entity_lexical_terms_slice(),
+            reg.entity_lexical_terms_slice()
+        );
     }
 }

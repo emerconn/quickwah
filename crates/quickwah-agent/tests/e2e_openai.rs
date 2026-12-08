@@ -875,3 +875,277 @@ async fn real_needle_model_end_to_end_when_weights_present() {
 
     let _ = shutdown.send(true);
 }
+
+#[tokio::test]
+async fn confidence_gating_flag_and_max_think_tokens_propagate_to_backend() {
+    let backend = Arc::new(MockBackend::new(
+        r#"<think></think>
+<tool_call>[{"name":"hass_turn_on","arguments":{"name":"kitchen lights"}}]</tool_call>"#,
+        Some(0.88),
+    ));
+
+    // Default config: confidence gating disabled (0.0/0.0), max_think_tokens None.
+    let agent_default = Arc::new(ConversationAgent::new(
+        Arc::clone(&backend) as Arc<dyn AgentBackend>,
+        AgentConfig::default(),
+    ));
+    let (addr1, shutdown1) = start_test_server(agent_default).await;
+    let payload = json!({
+        "model": "needle3",
+        "messages": [{"role": "user", "content": "turn on the kitchen lights"}],
+        "tools": ha_assist_tools()
+    });
+    let (s1, _, _) = post_chat(addr1, &payload, None).await;
+    assert_eq!(s1, 200);
+    let req1 = backend.last_request();
+    assert!(!req1.compute_confidence);
+    assert_eq!(req1.max_think_tokens, None);
+    let _ = shutdown1.send(true);
+
+    // Enabled confidence gating + max_think_tokens = Some(0).
+    let mut cfg_enabled = AgentConfig::default();
+    cfg_enabled.confidence = ConfidenceThresholds::new(0.70, 0.35);
+    cfg_enabled.max_think_tokens = Some(0);
+    let agent_enabled = Arc::new(ConversationAgent::new(
+        Arc::clone(&backend) as Arc<dyn AgentBackend>,
+        cfg_enabled,
+    ));
+    let (addr2, shutdown2) = start_test_server(agent_enabled).await;
+    let (s2, _, _) = post_chat(addr2, &payload, None).await;
+    assert_eq!(s2, 200);
+    let req2 = backend.last_request();
+    assert!(req2.compute_confidence);
+    assert_eq!(req2.max_think_tokens, Some(0));
+    let _ = shutdown2.send(true);
+
+    // max_think_tokens = Some(8).
+    let mut cfg_eight = AgentConfig::default();
+    cfg_eight.max_think_tokens = Some(8);
+    let agent_eight = Arc::new(ConversationAgent::new(
+        Arc::clone(&backend) as Arc<dyn AgentBackend>,
+        cfg_eight,
+    ));
+    let (addr3, shutdown3) = start_test_server(agent_eight).await;
+    let (s3, _, _) = post_chat(addr3, &payload, None).await;
+    assert_eq!(s3, 200);
+    let req3 = backend.last_request();
+    assert!(!req3.compute_confidence);
+    assert_eq!(req3.max_think_tokens, Some(8));
+    let _ = shutdown3.send(true);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ha_registry_shares_precomputed_entity_summaries_and_shortlists_zero_clone() {
+    use arc_swap::ArcSwap;
+    use ha_client::{HaArea, HaEntity, HaRegistry};
+
+    let mut entities: Vec<HaEntity> = (0..25)
+        .map(|i| HaEntity {
+            entity_id: format!("sensor.dummy_{i}"),
+            domain: "sensor".to_owned(),
+            name: Some(format!("Dummy Sensor {i}")),
+            original_name: None,
+            friendly_name: None,
+            area_id: Some("garage".to_owned()),
+            aliases: Vec::new(),
+            state: Some("ok".to_owned()),
+        })
+        .collect();
+    entities.push(HaEntity {
+        entity_id: "light.kitchen_pendant".to_owned(),
+        domain: "light".to_owned(),
+        name: Some("Kitchen Pendant".to_owned()),
+        original_name: None,
+        friendly_name: None,
+        area_id: Some("kitchen".to_owned()),
+        aliases: vec!["island lights".to_owned()],
+        state: Some("off".to_owned()),
+    });
+    let areas = vec![
+        HaArea {
+            area_id: "garage".to_owned(),
+            name: "Garage".to_owned(),
+            floor_id: None,
+            aliases: Vec::new(),
+        },
+        HaArea {
+            area_id: "kitchen".to_owned(),
+            name: "Kitchen".to_owned(),
+            floor_id: None,
+            aliases: Vec::new(),
+        },
+    ];
+
+    let reg_v1 = HaRegistry::new(entities, areas.clone(), Vec::new());
+    // Verify Arc snapshot sharing returns identical pointer with zero cloning.
+    assert!(Arc::ptr_eq(
+        &reg_v1.entity_summaries(),
+        &reg_v1.entity_summaries()
+    ));
+    assert!(Arc::ptr_eq(
+        &reg_v1.entity_lexical_terms(),
+        &reg_v1.entity_lexical_terms()
+    ));
+
+    let shared_reg = Arc::new(ArcSwap::from_pointee(reg_v1));
+    let backend = Arc::new(MockBackend::new(
+        r#"<think>Turn on island lights.</think>
+<tool_call>[{"name":"hass_turn_on","arguments":{"name":"Kitchen Pendant"}}]</tool_call>"#,
+        None,
+    ));
+    let agent = Arc::new(
+        ConversationAgent::new(
+            Arc::clone(&backend) as Arc<dyn AgentBackend>,
+            AgentConfig::default(),
+        )
+        .with_ha_registry(Arc::clone(&shared_reg)),
+    );
+    let (addr, shutdown) = start_test_server(agent).await;
+
+    let (s1, _, _) = post_chat(
+        addr,
+        &json!({
+            "model": "needle3",
+            "messages": [{"role": "user", "content": "turn on the island lights"}],
+            "tools": ha_assist_tools()
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s1, 200);
+    let req1 = backend.last_request();
+    assert!(req1.turn_suffix.contains("<context>"));
+    assert!(req1.turn_suffix.contains("Kitchen Pendant (Kitchen)"));
+
+    // Hot-swap the HaRegistry snapshot and verify the next turn sees updated entities
+    // while still hitting the static prefix KV cache.
+    let reg_v2 = HaRegistry::new(
+        vec![HaEntity {
+            entity_id: "light.office_lamp".to_owned(),
+            domain: "light".to_owned(),
+            name: Some("Office Lamp".to_owned()),
+            original_name: None,
+            friendly_name: None,
+            area_id: Some("kitchen".to_owned()),
+            aliases: vec!["desk lamp".to_owned()],
+            state: Some("off".to_owned()),
+        }],
+        areas,
+        Vec::new(),
+    );
+    shared_reg.store(Arc::new(reg_v2));
+
+    let (s2, _, _) = post_chat(
+        addr,
+        &json!({
+            "model": "needle3",
+            "messages": [{"role": "user", "content": "turn on the desk lamp"}],
+            "tools": ha_assist_tools()
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s2, 200);
+    let req2 = backend.last_request();
+    assert!(req2.turn_suffix.contains("Office Lamp (Kitchen)"));
+    assert_eq!(backend.prefix_cache_stats().misses, 1);
+    assert_eq!(backend.prefix_cache_stats().hits, 1);
+
+    let _ = shutdown.send(true);
+}
+
+#[test]
+fn real_needle_working_kv_reuse_conditional_probe_and_think_budget() {
+    let model_path = std::env::var("QUICKWAH_AGENT_TEST_MODEL").map_or_else(
+        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact"),
+        PathBuf::from,
+    );
+    if !model_path.exists() {
+        return;
+    }
+
+    let model = Arc::new(NeedleModel::from_file(&model_path).unwrap());
+    let backend = NeedleBackend::new(Arc::clone(&model), 4);
+
+    let raw_tools = ha_assist_tools();
+    let normalized = needle_engine::normalize_openai_tools(&raw_tools).unwrap();
+    let prefix_text = needle_engine::format_prefix(
+        Some("You are a Home Assistant voice assistant."),
+        &normalized.tools,
+    )
+    .unwrap();
+    let depth = 8;
+    let prefix_key = PrefixKey::compute(&prefix_text, depth);
+
+    let make_req = |utterance: &str, max_think_tokens: Option<usize>, compute_confidence: bool| {
+        InferenceRequest {
+            system: Some("You are a Home Assistant voice assistant.".to_owned()),
+            normalized_tools: normalized.tools.clone(),
+            prefix_key: prefix_key.clone(),
+            prefix_text: prefix_text.clone(),
+            turn_suffix: needle_engine::format_first_user_turn(utterance),
+            depth,
+            max_new_tokens: 96,
+            max_think_tokens,
+            use_grammar: true,
+            compute_confidence,
+        }
+    };
+
+    // 1. Confidence-gating disabled (default 0.0/0.0) + max_think_tokens = Some(0).
+    let r1 = backend
+        .infer(&make_req("turn on the kitchen lights", Some(0), false))
+        .unwrap();
+    assert!(!r1.prefix_cache_hit);
+    assert!(r1.confidence.is_none());
+    assert!(
+        r1.raw_output.starts_with("<think></think>"),
+        "max_think_tokens=0 should force immediate </think>, got: {}",
+        r1.raw_output
+    );
+
+    // 2. Different utterance reusing `working_kv` via `restore_into` (cache hit).
+    let r2 = backend
+        .infer(&make_req("turn off the bedroom lamp", Some(8), false))
+        .unwrap();
+    assert!(r2.prefix_cache_hit);
+    assert!(r2.confidence.is_none());
+    if let Some(thinking) = &r2.parsed.thinking {
+        let think_toks = model.tokenizer().encode(thinking);
+        assert!(
+            think_toks.len() <= 8,
+            "max_think_tokens=8 exceeded: {} tokens ({thinking:?})",
+            think_toks.len()
+        );
+    }
+
+    // 3. Repeat Turn 1 utterance on the same `working_kv` — must be bit-identical (no stale KV/conv/engram leakage).
+    let r3 = backend
+        .infer(&make_req("turn on the kitchen lights", Some(0), false))
+        .unwrap();
+    assert!(r3.prefix_cache_hit);
+    assert_eq!(r3.raw_output, r1.raw_output);
+    assert_eq!(r3.prompt_tokens, r1.prompt_tokens);
+    assert_eq!(r3.completion_tokens, r1.completion_tokens);
+
+    // 4. Confidence-gating enabled upgrades the probe-less cached prefix and computes calibrated confidence.
+    let r4 = backend
+        .infer(&make_req("turn on the kitchen lights", Some(0), true))
+        .unwrap();
+    assert!(
+        r4.confidence
+            .is_some_and(|c| (0.0..=1.0).contains(&c) && !c.is_nan()),
+        "expected calibrated confidence in [0.0, 1.0], got {:?}",
+        r4.confidence
+    );
+    assert_eq!(r4.raw_output, r1.raw_output);
+
+    // 5. Subsequent confidence-enabled turn hits the upgraded prefix cache and still returns confidence.
+    let r5 = backend
+        .infer(&make_req("turn on the kitchen lights", Some(0), true))
+        .unwrap();
+    assert!(r5.prefix_cache_hit);
+    assert_eq!(r5.confidence, r4.confidence);
+    assert_eq!(r5.raw_output, r1.raw_output);
+}

@@ -62,6 +62,30 @@ impl ConfidenceThresholds {
         let confirm = confirm.clamp(0.0, act);
         Self { act, confirm }
     }
+
+    /// Returns `true` when at least one confidence threshold is enabled (`> 0.0`).
+    ///
+    /// When `false` (the default `0.0 / 0.0`), the backend skips `ProbeAccumulator` work
+    /// completely during prefill and decode.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.act > 0.0 || self.confirm > 0.0
+    }
+}
+
+/// Parses an optional `QUICKWAH_AGENT_MAX_THINK_TOKENS` value into `Option<usize>`.
+///
+/// An empty or whitespace-only string maps to `Ok(None)` (unlimited thinking).
+/// `"0"` maps to `Ok(Some(0))` (immediate `</think>` low-latency mode).
+///
+/// # Errors
+/// Returns [`std::num::ParseIntError`] if the trimmed value is not a valid non-negative integer.
+pub fn parse_max_think_tokens(raw: &str) -> Result<Option<usize>, std::num::ParseIntError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed.parse::<usize>().map(Some)
 }
 
 /// Configuration for [`crate::agent::ConversationAgent`].
@@ -71,6 +95,8 @@ pub struct AgentConfig {
     pub depth: usize,
     /// Maximum newly generated tokens per turn.
     pub max_new_tokens: usize,
+    /// Optional cap on `<think>` reasoning tokens (`None` = unlimited, `Some(0)` = immediate `</think>`).
+    pub max_think_tokens: Option<usize>,
     /// Whether to apply byte-level JSON grammar constraints during `<tool_call>` decoding.
     pub use_grammar: bool,
     /// Confidence gating thresholds (act / confirm / refuse).
@@ -94,6 +120,7 @@ impl Default for AgentConfig {
         Self {
             depth: MAX_LAYERS,
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
+            max_think_tokens: None,
             use_grammar: true,
             confidence: ConfidenceThresholds::default(),
             max_tools: DEFAULT_MAX_TOOLS,
@@ -157,6 +184,7 @@ impl fmt::Debug for AgentConfig {
         f.debug_struct("AgentConfig")
             .field("depth", &self.depth)
             .field("max_new_tokens", &self.max_new_tokens)
+            .field("max_think_tokens", &self.max_think_tokens)
             .field("use_grammar", &self.use_grammar)
             .field("confidence", &self.confidence)
             .field("max_tools", &self.max_tools)
@@ -207,5 +235,25 @@ mod tests {
         };
         assert_eq!(cfg.effective_max_tools(), HARD_MAX_TOOLS);
         assert_eq!(cfg.effective_max_entities(), 1);
+    }
+
+    #[test]
+    fn confidence_thresholds_enabled_flag() {
+        assert!(!ConfidenceThresholds::default().is_enabled());
+        assert!(!ConfidenceThresholds::new(0.0, 0.0).is_enabled());
+        assert!(ConfidenceThresholds::new(0.5, 0.0).is_enabled());
+        assert!(ConfidenceThresholds::new(0.7, 0.35).is_enabled());
+    }
+
+    #[test]
+    fn parse_max_think_tokens_handles_unset_zero_positive_and_invalid() {
+        assert_eq!(AgentConfig::default().max_think_tokens, None);
+        assert_eq!(parse_max_think_tokens("").unwrap(), None);
+        assert_eq!(parse_max_think_tokens("   ").unwrap(), None);
+        assert_eq!(parse_max_think_tokens("0").unwrap(), Some(0));
+        assert_eq!(parse_max_think_tokens("8").unwrap(), Some(8));
+        assert_eq!(parse_max_think_tokens(" 32 ").unwrap(), Some(32));
+        assert!(parse_max_think_tokens("-1").is_err());
+        assert!(parse_max_think_tokens("abc").is_err());
     }
 }

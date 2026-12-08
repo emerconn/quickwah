@@ -10,7 +10,7 @@ The fastest & lightest pure-Rust local voice assistant suite for Home Assistant:
 `quickwah` runs **entirely on CPU**, no GPU required—built for low-end hardware like an Intel Celeron J4125 NAS or Raspberry Pi 4:
 
 - **7–70× faster STT** than `faster-whisper` (`0.08–0.11s` for a 3.75s voice command, ~20 MB image)
-- **Fast local tool-calling** via Needle 3 with prefix KV caching (`0.84–1.27s` on Celeron J4125, `< 100 MiB` RAM) and JSON Schema grammar constraints
+- **Fast local tool-calling** via Needle 3 with zero-alloc prefix KV caching (`0.34–0.68s` at `L=12` on Celeron J4125, `< 80 MiB` RAM) and JSON Schema grammar constraints
 - **Real-time 24 kHz TTS** via KittenTTS 2 Pico/Nano (`3.8×` real-time on Celeron J4125, espeak-free English G2P)
 - **Modular or all-in-one**: deploy the all-in-one `quickwah` container sharing a single `rayon` thread pool and Home Assistant WebSocket entity cache, or individual `FROM scratch` images (`quickwah-stt`, `quickwah-agent`, `quickwah-tts`)
 
@@ -28,18 +28,18 @@ The fastest & lightest pure-Rust local voice assistant suite for Home Assistant:
 | Target | GHCR Package | Baked Models | Unpacked | Compressed (Pull) |
 | --- | --- | --- | ---: | ---: |
 | `stt` | `ghcr.io/emerconn/quickwah-stt` | `whistle.cact` (16.9&nbsp;MB) | **20.1&nbsp;MB** | **17.5&nbsp;MB** |
-| `agent` | `ghcr.io/emerconn/quickwah-agent` | `needle3.cact` (35.3&nbsp;MB) | **38.4&nbsp;MB** | **35.1&nbsp;MB** |
+| `agent` | `ghcr.io/emerconn/quickwah-agent` | `needle3.cact` (35.3&nbsp;MB) | **38.6&nbsp;MB** | **35.1&nbsp;MB** |
 | `tts` | `ghcr.io/emerconn/quickwah-tts` | `kitten-tts-2-pico` (31.1&nbsp;MB) | **45.1&nbsp;MB** | **34.9&nbsp;MB** |
-| `all` | `ghcr.io/emerconn/quickwah` | All 3 models (83.3&nbsp;MB) | **99.4&nbsp;MB** | **85.4&nbsp;MB** |
+| `all` | `ghcr.io/emerconn/quickwah` | All 3 models (83.3&nbsp;MB) | **99.6&nbsp;MB** | **85.5&nbsp;MB** |
 
-**All-in-One Container (`ghcr.io/emerconn/quickwah`) — End-to-End Pipeline** (`STT L=8` + `Agent` 6-tool `ha_assist_multi` w/ grammar & confidence head + `TTS Pico` 3.08s reply):
+**All-in-One Container (`ghcr.io/emerconn/quickwah`) — End-to-End Pipeline** (`STT L=8` + `Agent` 6-tool `ha_assist_multi` w/ grammar & opt-in confidence head + `TTS Pico` 3.08s reply):
 
 | Hardware | Cached E2E (`L=4` / `L=12` / `L=20`) | STT (`L=8`) | TTS (Pico) | Peak RSS (`L=4`–`L=20`) |
 | --- | ---: | ---: | ---: | ---: |
-| **NAS** — Celeron J4125 (no AVX) | **2.47s / 5.36s / 8.30s** | **112–152 ms** | **820–837 ms** | **252.7–298.3&nbsp;MiB** |
-| **Desktop** — Ryzen 9 5950X (AVX2) | **0.48s / 1.05s / 1.59s** | **13–14 ms** | **160–168 ms** | **250.7–296.7&nbsp;MiB** |
+| **NAS** — Celeron J4125 (no AVX) | **1.17s / 1.51s / 1.55s** | **113–159 ms** | **828–838 ms** | **245.8–269.9&nbsp;MiB** |
+| **Desktop** — Ryzen 9 5950X (AVX2) | **0.22s / 0.28s / 0.28s** | **12–14 ms** | **157–176 ms** | **243.5–269.9&nbsp;MiB** |
 
-*(Running `quickwah` all-in-one saves **14–60 MiB peak RSS** vs running the 3 standalone containers separately while sharing one `rayon` thread pool and one Home Assistant WebSocket connection.)*
+*(Running `quickwah` all-in-one saves **11–25 MiB peak RSS** at `L=4..12` vs running the 3 standalone containers separately while sharing one `rayon` thread pool and one Home Assistant WebSocket connection.)*
 
 **Speech-to-Text (`quickwah-stt` / Whistle)** — typical CPU-only performance on low-power hardware for a ~3.75s voice command:
 
@@ -54,8 +54,8 @@ The fastest & lightest pure-Rust local voice assistant suite for Home Assistant:
 
 | Hardware | Cold E2E (`L=12` / `L=20`) | Cached-Prefix E2E (`L=12` / `L=20`) | Grammar Overhead (`L=12`–`L=20`) | Probe Embed (7 tok, `L=12`) | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **NAS** — Celeron J4125 (no AVX) | 3.66s / 6.00s | **0.84s / 1.27s** (4.3–4.7× faster) | **+0.4% to +3.2%** | **32.2 ms** | 94.3&nbsp;MiB |
-| **Desktop** — Ryzen 9 5950X (AVX2) | 0.70s / 1.11s | **0.16s / 0.22s** (4.4–5.0× faster) | **-0.4% to +1.7%** | **5.1 ms** | 97.9&nbsp;MiB |
+| **NAS** — Celeron J4125 (no AVX) | 1.92s / 3.07s | **0.68s / 1.02s** (2.8–3.0× faster; **0.34s** at `L=12` w/ `max_think_tokens=0`) | **-0.2% to +1.3%** | **31.8 ms** | 78.7&nbsp;MiB |
+| **Desktop** — Ryzen 9 5950X (AVX2) | 0.48s / 0.77s | **0.15s / 0.22s** (3.2–3.5× faster; **0.08s** at `L=12` w/ `max_think_tokens=0`) | **-1.5% to +1.6%** | **5.3 ms** | 88.2&nbsp;MiB |
 
 **Text-to-Speech (`quickwah-tts` / KittenTTS 2)** — pure-Rust 24 kHz synthesis (FP32, voice `eleanor`, 4 Home Assistant utterances from `"Done."` to a 13-word timer confirmation):
 

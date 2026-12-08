@@ -20,7 +20,7 @@ pub use backend::{
 pub use config::{
     AgentConfig, ConfidenceThresholds, DEFAULT_ACT_THRESHOLD, DEFAULT_CONFIRM_THRESHOLD,
     DEFAULT_MAX_ENTITIES, DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_TOOLS, DEFAULT_PREFIX_CACHE_CAPACITY,
-    HARD_MAX_TOOLS,
+    HARD_MAX_TOOLS, parse_max_think_tokens,
 };
 pub use gating::{ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, evaluate_confidence};
 pub use http::{HttpServerState, run_http_server};

@@ -18,13 +18,17 @@ use std::time::Instant;
 use needle_engine::decoder::{
     DecoderWorkspace, GenerateOptions, argmax, decode_step, prefill_inner,
 };
-use needle_engine::grammar::{TokenGrammarMask, ToolCallGrammar, generate_constrained};
+use needle_engine::grammar::{
+    TokenGrammarMask, ToolCallGrammar, generate_constrained, generate_constrained_with_probe,
+};
 use needle_engine::kv_cache::KvCache;
 use needle_engine::model::NeedleModel;
 use needle_engine::prefix_cache::PrefixKvCache;
-use needle_engine::probe::{confidence_score, forward_with_probe, l2_normalize, probe_pool};
+use needle_engine::probe::{
+    ProbeAccumulator, confidence_score, forward_with_probe, l2_normalize, probe_pool,
+};
 use needle_engine::prompt::{format_prefix, format_single_turn_prompt, parse_response};
-use needle_engine::tokenizer::{STOP_TOKEN_IDS, THINK_OPEN_ID};
+use needle_engine::tokenizer::{STOP_TOKEN_IDS, THINK_CLOSE_ID, THINK_OPEN_ID};
 use serde_json::{Value, json};
 
 const DEFAULT_MODEL_PATH: &str = "models/needle3.cact";
@@ -32,6 +36,7 @@ const DEFAULT_RUNS: usize = 5;
 const DEFAULT_WARMUP: usize = 1;
 const DEFAULT_MAX_TOKENS: usize = 128;
 const DEFAULT_DEPTHS: &[usize] = &[2, 4, 8, 12, 16, 20];
+const DEFAULT_THINK_BUDGETS: &[Option<usize>] = &[Some(0), Some(8), Some(16), Some(32), None];
 
 struct Config {
     model_path: PathBuf,
@@ -39,6 +44,7 @@ struct Config {
     warmup: usize,
     max_tokens: usize,
     depths: Vec<usize>,
+    think_budgets: Vec<Option<usize>>,
     skip_cold: bool,
     skip_agent: bool,
 }
@@ -73,12 +79,14 @@ struct DepthSummary {
     output_summary: String,
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_args() -> Result<Config, String> {
     let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
     let mut runs = DEFAULT_RUNS;
     let mut warmup = DEFAULT_WARMUP;
     let mut max_tokens = DEFAULT_MAX_TOKENS;
     let mut depths = DEFAULT_DEPTHS.to_vec();
+    let mut think_budgets = DEFAULT_THINK_BUDGETS.to_vec();
     let mut skip_cold = false;
     let mut skip_agent = false;
 
@@ -133,6 +141,27 @@ fn parse_args() -> Result<Config, String> {
                     return Err("--depths must not be empty".to_owned());
                 }
             }
+            "--think-budgets" => {
+                let val = args.next().ok_or(
+                    "--think-budgets requires a comma-separated list (e.g. 0,8,16,32,none)",
+                )?;
+                think_budgets = val
+                    .split(',')
+                    .map(|part| {
+                        let p = part.trim();
+                        if p.eq_ignore_ascii_case("none") || p.eq_ignore_ascii_case("unlimited") {
+                            Ok(None)
+                        } else {
+                            p.parse::<usize>()
+                                .map(Some)
+                                .map_err(|_| format!("invalid think budget: {p}"))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if think_budgets.is_empty() {
+                    return Err("--think-budgets must not be empty".to_owned());
+                }
+            }
             "--skip-cold" => {
                 skip_cold = true;
             }
@@ -141,7 +170,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: bench_needle [--model PATH] [--runs N] [--warmup N] [--depths 2,4,8,12,16,20] [--max-tokens N] [--skip-cold] [--skip-agent]"
+                    "Usage: bench_needle [--model PATH] [--runs N] [--warmup N] [--depths 2,4,8,12,16,20] [--max-tokens N] [--think-budgets 0,8,16,32,none] [--skip-cold] [--skip-agent]"
                 );
                 process::exit(0);
             }
@@ -155,6 +184,7 @@ fn parse_args() -> Result<Config, String> {
         warmup,
         max_tokens,
         depths,
+        think_budgets,
         skip_cold,
         skip_agent,
     })
@@ -955,6 +985,335 @@ fn run_probe_benchmarks(
     }
 }
 
+fn count_think_tokens(tokens: &[u32]) -> usize {
+    let mut in_think = false;
+    let mut count = 0usize;
+    for &tok in tokens {
+        if tok == THINK_OPEN_ID {
+            in_think = true;
+        } else if tok == THINK_CLOSE_ID {
+            in_think = false;
+        } else if in_think {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn is_ha_assist_thermostat_correct(raw: &str) -> bool {
+    let Ok(parsed) = parse_response(raw) else {
+        return false;
+    };
+    if !parsed.has_tool_call_block || parsed.tool_calls.len() != 1 {
+        return false;
+    }
+    let call = &parsed.tool_calls[0];
+    if call.name != "set_temperature" {
+        return false;
+    }
+    let room_ok = call
+        .arguments
+        .get("room")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.to_ascii_lowercase().contains("living"));
+    let temp_ok = call
+        .arguments
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| (t - 70.0).abs() < 1e-6);
+    room_ok && temp_ok
+}
+
+struct ThinkBudgetBenchSummary {
+    depth: usize,
+    budget: Option<usize>,
+    e2e_ms: f64,
+    gen_tokens: usize,
+    think_tokens: usize,
+    valid_json: bool,
+    correct_call: bool,
+    output_summary: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_think_budget_at_depth(
+    model: &NeedleModel,
+    prefix_cache: &PrefixKvCache,
+    suffix_tokens: &[u32],
+    mask: &TokenGrammarMask,
+    depth: usize,
+    budget: Option<usize>,
+    cfg: &Config,
+    cache: &mut KvCache,
+    ws: &mut DecoderWorkspace,
+) -> Result<ThinkBudgetBenchSummary, needle_engine::NeedleError> {
+    let opts = GenerateOptions {
+        depth,
+        max_new_tokens: cfg.max_tokens,
+        forced_first_token: Some(THINK_OPEN_ID),
+        max_think_tokens: budget,
+        think_repetition_penalty: 1.15,
+        force_tool_call_after_think: true,
+        ..GenerateOptions::default()
+    };
+
+    for _ in 0..cfg.warmup {
+        prefix_cache.restore_into(cache);
+        generate_constrained(model, suffix_tokens, &opts, Some(mask), cache, ws)?;
+    }
+
+    let mut e2e_ms = Vec::with_capacity(cfg.runs);
+    let mut last_tokens = Vec::new();
+    for _ in 0..cfg.runs {
+        let t0 = Instant::now();
+        prefix_cache.restore_into(cache);
+        let out = generate_constrained(model, suffix_tokens, &opts, Some(mask), cache, ws)?;
+        e2e_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        last_tokens = out.tokens;
+    }
+
+    let decoded = model.tokenizer().decode(&last_tokens);
+    let valid_json = parse_response(&decoded).is_ok_and(|p| p.has_tool_call_block);
+    let correct_call = is_ha_assist_thermostat_correct(&decoded);
+
+    Ok(ThinkBudgetBenchSummary {
+        depth,
+        budget,
+        e2e_ms: median(&e2e_ms),
+        gen_tokens: last_tokens.len(),
+        think_tokens: count_think_tokens(&last_tokens),
+        valid_json,
+        correct_call,
+        output_summary: summarize_output(&decoded),
+    })
+}
+
+fn run_think_budget_benchmarks(
+    model: &NeedleModel,
+    prompts: &[BenchPrompt],
+    depths: &[usize],
+    cfg: &Config,
+    ws: &mut DecoderWorkspace,
+) {
+    let Some(ha_prompt) = prompts.iter().find(|p| p.name == "ha_assist_multi") else {
+        return;
+    };
+
+    let prefix_str = format_prefix(ha_prompt.system, &ha_prompt.tools).expect("valid ha prefix");
+    let full_str =
+        format_single_turn_prompt(ha_prompt.system, &ha_prompt.tools, ha_prompt.utterance)
+            .expect("valid ha prompt");
+    let prefix_tokens = model.tokenizer().encode_prompt(&prefix_str);
+    let full_tokens = model.tokenizer().encode_prompt(&full_str);
+    let suffix_tokens = &full_tokens[prefix_tokens.len()..];
+    let max_seq = full_tokens.len() + cfg.max_tokens + 16;
+
+    let grammar =
+        ToolCallGrammar::from_tools(&ha_prompt.tools).expect("compile ha_assist_multi grammar");
+    let mask = TokenGrammarMask::new(model.tokenizer(), grammar);
+
+    println!();
+    println!(
+        "## Think-Token Budget Sweep (`max_think_tokens`): `ha_assist_multi` (cached prefix, `restore_into`, probe off)"
+    );
+    println!();
+    println!("| Depth | Budget | E2E (ms) | Gen Tok | Think Tok | Valid JSON | Correct | Output |");
+    println!("|---:|---:|---:|---:|---:|:---:|:---:|---|");
+
+    for &depth in depths {
+        let prefix_cache =
+            match PrefixKvCache::build_with_probe(model, &prefix_tokens, depth, max_seq, false, ws)
+            {
+                Ok(pc) => pc,
+                Err(err) => {
+                    eprintln!("prefix build failed at L={depth}: {err}");
+                    process::exit(1);
+                }
+            };
+        let mut cache = prefix_cache.clone_kv();
+
+        for &budget in &cfg.think_budgets {
+            match bench_think_budget_at_depth(
+                model,
+                &prefix_cache,
+                suffix_tokens,
+                &mask,
+                depth,
+                budget,
+                cfg,
+                &mut cache,
+                ws,
+            ) {
+                Ok(s) => {
+                    let budget_str = s
+                        .budget
+                        .map_or_else(|| "unlimited".to_owned(), |b| b.to_string());
+                    let valid = if s.valid_json { "yes" } else { "NO" };
+                    let correct = if s.correct_call { "yes" } else { "NO" };
+                    println!(
+                        "| `L={}` | `{}` | {:.2} | {} | {} | {} | {} | `{}` |",
+                        s.depth,
+                        budget_str,
+                        s.e2e_ms,
+                        s.gen_tokens,
+                        s.think_tokens,
+                        valid,
+                        correct,
+                        s.output_summary.replace('|', "\\|"),
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "think budget benchmark failed at L={depth} budget={budget:?}: {err}"
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_cached_probe_toggle_benchmarks(
+    model: &NeedleModel,
+    prompts: &[BenchPrompt],
+    depths: &[usize],
+    cfg: &Config,
+    ws: &mut DecoderWorkspace,
+) {
+    let Some(ha_prompt) = prompts.iter().find(|p| p.name == "ha_assist_multi") else {
+        return;
+    };
+
+    let prefix_str = format_prefix(ha_prompt.system, &ha_prompt.tools).expect("valid ha prefix");
+    let full_str =
+        format_single_turn_prompt(ha_prompt.system, &ha_prompt.tools, ha_prompt.utterance)
+            .expect("valid ha prompt");
+    let prefix_tokens = model.tokenizer().encode_prompt(&prefix_str);
+    let full_tokens = model.tokenizer().encode_prompt(&full_str);
+    let suffix_tokens = &full_tokens[prefix_tokens.len()..];
+    let max_seq = full_tokens.len() + cfg.max_tokens + 16;
+
+    let grammar =
+        ToolCallGrammar::from_tools(&ha_prompt.tools).expect("compile ha_assist_multi grammar");
+    let mask = TokenGrammarMask::new(model.tokenizer(), grammar);
+
+    println!();
+    println!(
+        "## Cached-Prefix `ProbeAccumulator` Off vs On (`ha_assist_multi`, `restore_into` + `finalize_confidence`)"
+    );
+    println!();
+    println!(
+        "| Depth | Probe Off E2E (ms) | Probe On E2E (ms) | Savings (ms) | Savings (%) | Confidence |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|");
+
+    for &depth in depths {
+        let opts = GenerateOptions {
+            depth,
+            max_new_tokens: cfg.max_tokens,
+            forced_first_token: Some(THINK_OPEN_ID),
+            think_repetition_penalty: 1.15,
+            force_tool_call_after_think: true,
+            ..GenerateOptions::default()
+        };
+        let prefix_off =
+            PrefixKvCache::build_with_probe(model, &prefix_tokens, depth, max_seq, false, ws)
+                .expect("build prefix without probe");
+        let prefix_on =
+            PrefixKvCache::build_with_probe(model, &prefix_tokens, depth, max_seq, true, ws)
+                .expect("build prefix with probe");
+        let mut cache = prefix_off.clone_kv();
+        let mut working_probe: Option<ProbeAccumulator> = None;
+
+        for _ in 0..cfg.warmup {
+            prefix_off.restore_into(&mut cache);
+            let _ = generate_constrained_with_probe(
+                model,
+                suffix_tokens,
+                &opts,
+                Some(&mask),
+                &mut cache,
+                None,
+                ws,
+            )
+            .expect("warmup probe off");
+
+            prefix_on.restore_into(&mut cache);
+            prefix_on.restore_probe_into(&mut working_probe);
+            let _ = generate_constrained_with_probe(
+                model,
+                suffix_tokens,
+                &opts,
+                Some(&mask),
+                &mut cache,
+                working_probe.as_mut(),
+                ws,
+            )
+            .expect("warmup probe on");
+            let _ = working_probe
+                .as_ref()
+                .map(|acc| acc.finalize_confidence(model))
+                .transpose()
+                .expect("finalize confidence");
+        }
+
+        let mut off_ms = Vec::with_capacity(cfg.runs);
+        let mut on_ms = Vec::with_capacity(cfg.runs);
+        let mut last_conf = 0.0f32;
+
+        for _ in 0..cfg.runs {
+            let t0 = Instant::now();
+            prefix_off.restore_into(&mut cache);
+            let _ = generate_constrained_with_probe(
+                model,
+                suffix_tokens,
+                &opts,
+                Some(&mask),
+                &mut cache,
+                None,
+                ws,
+            )
+            .expect("bench probe off");
+            off_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            prefix_on.restore_into(&mut cache);
+            prefix_on.restore_probe_into(&mut working_probe);
+            let _ = generate_constrained_with_probe(
+                model,
+                suffix_tokens,
+                &opts,
+                Some(&mask),
+                &mut cache,
+                working_probe.as_mut(),
+                ws,
+            )
+            .expect("bench probe on");
+            last_conf = working_probe
+                .as_ref()
+                .map(|acc| acc.finalize_confidence(model))
+                .transpose()
+                .expect("finalize confidence")
+                .flatten()
+                .unwrap_or(0.0);
+            on_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let med_off = median(&off_ms);
+        let med_on = median(&on_ms);
+        let savings_ms = med_on - med_off;
+        let savings_pct = if med_on > 0.0 {
+            (savings_ms / med_on) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "| `L={depth}` | {med_off:.2} | {med_on:.2} | {savings_ms:+.2} | {savings_pct:+.1}% | {last_conf:.4} |"
+        );
+    }
+}
+
 fn run_agent_benchmarks(
     model: &NeedleModel,
     prompts: &[BenchPrompt],
@@ -964,6 +1323,8 @@ fn run_agent_benchmarks(
     let depths = agent_depths(&cfg.depths);
     run_prefix_benchmarks(model, prompts, &depths, cfg, ws);
     run_grammar_benchmarks(model, prompts, &depths, cfg, ws);
+    run_think_budget_benchmarks(model, prompts, &depths, cfg, ws);
+    run_cached_probe_toggle_benchmarks(model, prompts, &depths, cfg, ws);
     run_probe_benchmarks(model, prompts, &depths, cfg, ws);
 }
 
