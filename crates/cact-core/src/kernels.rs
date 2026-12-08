@@ -690,6 +690,15 @@ impl QMatBackend {
         acts: &[&QuantizedActivation],
         outs: &mut [&mut [f32]],
     ) {
+        match acts.len() {
+            0 => return,
+            1 => {
+                self.run_slice(mmap, mat, row_start, row_count, acts[0], outs[0]);
+                return;
+            }
+            _ if row_count == 0 => return,
+            _ => {}
+        }
         match self {
             #[cfg(target_arch = "x86_64")]
             Self::Avx2Fma => {
@@ -1012,25 +1021,36 @@ pub fn qmat_mat_serial(mmap: &[u8], mat: &QMat, acts: &[QuantizedActivation], ou
             while batch_start < m_total {
                 let batch_end = (batch_start + 8).min(m_total);
                 let batch_len = batch_end - batch_start;
-                let mut act_refs: [&QuantizedActivation; 8] = [&acts[batch_start]; 8];
-                for i in 0..batch_len {
-                    act_refs[i] = &acts[batch_start + i];
+                if batch_len == 1 {
+                    backend.run_slice(
+                        mmap,
+                        mat,
+                        0,
+                        rows,
+                        &acts[batch_start],
+                        &mut out[batch_start * rows..batch_end * rows],
+                    );
+                } else {
+                    let mut act_refs: [&QuantizedActivation; 8] = [&acts[batch_start]; 8];
+                    for i in 0..batch_len {
+                        act_refs[i] = &acts[batch_start + i];
+                    }
+                    let mut out_slices: [&mut [f32]; 8] = Default::default();
+                    let mut rem = &mut out[batch_start * rows..batch_end * rows];
+                    for slice in out_slices.iter_mut().take(batch_len) {
+                        let (head, tail) = rem.split_at_mut(rows);
+                        *slice = head;
+                        rem = tail;
+                    }
+                    backend.run_mat_slice(
+                        mmap,
+                        mat,
+                        0,
+                        rows,
+                        &act_refs[..batch_len],
+                        &mut out_slices[..batch_len],
+                    );
                 }
-                let mut out_slices: [&mut [f32]; 8] = Default::default();
-                let mut rem = &mut out[batch_start * rows..batch_end * rows];
-                for slice in out_slices.iter_mut().take(batch_len) {
-                    let (head, tail) = rem.split_at_mut(rows);
-                    *slice = head;
-                    rem = tail;
-                }
-                backend.run_mat_slice(
-                    mmap,
-                    mat,
-                    0,
-                    rows,
-                    &act_refs[..batch_len],
-                    &mut out_slices[..batch_len],
-                );
                 batch_start = batch_end;
             }
         }
@@ -4008,8 +4028,591 @@ pub(crate) mod simd_x86 {
         }
     }
 
+    /// Unpacks 4 rows of a CQ2 128-element weight group (32 packed bytes per row) into
+    /// activation-ordered `[subblock 0..4][row 0..4]` `i8` vectors (`w_buf[k][r]`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn unpack_cq2_group128_4rows_avx2(
+        p0: *const u8,
+        p1: *const u8,
+        p2: *const u8,
+        p3: *const u8,
+        lut256: __m256i,
+        mask_03: __m256i,
+    ) -> [[__m256i; 4]; 4] {
+        // SAFETY: AVX2 enabled; caller guarantees `p0..p3` each readable for 32 bytes.
+        unsafe {
+            let mut w = [[_mm256_setzero_si256(); 4]; 4];
+            let ptrs = [p0, p1, p2, p3];
+            for (r, &ptr) in ptrs.iter().enumerate() {
+                let p = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                w[0][r] = _mm256_shuffle_epi8(lut256, _mm256_and_si256(p, mask_03));
+                w[1][r] = _mm256_shuffle_epi8(
+                    lut256,
+                    _mm256_and_si256(_mm256_srli_epi16::<2>(p), mask_03),
+                );
+                w[2][r] = _mm256_shuffle_epi8(
+                    lut256,
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(p), mask_03),
+                );
+                w[3][r] = _mm256_shuffle_epi8(
+                    lut256,
+                    _mm256_and_si256(_mm256_srli_epi16::<6>(p), mask_03),
+                );
+            }
+            w
+        }
+    }
+
+    /// Unpacks 4 rows of a CQ4 128-element weight group (64 packed bytes per row) into
+    /// activation-ordered `[subblock 0..4][row 0..4]` `i8` vectors (`w_buf[k][r]`, matching
+    /// `q_cq4` offsets `0, 32, 64, 96`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn unpack_cq4_group128_4rows_avx2(
+        p0: *const u8,
+        p1: *const u8,
+        p2: *const u8,
+        p3: *const u8,
+        lut256: __m256i,
+        mask_0f: __m256i,
+    ) -> [[__m256i; 4]; 4] {
+        // SAFETY: AVX2 enabled; caller guarantees `p0..p3` each readable for 64 bytes.
+        unsafe {
+            let mut w = [[_mm256_setzero_si256(); 4]; 4];
+            let ptrs = [p0, p1, p2, p3];
+            for (r, &ptr) in ptrs.iter().enumerate() {
+                let p_lo = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                let p_hi = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+                w[0][r] = _mm256_shuffle_epi8(lut256, _mm256_and_si256(p_lo, mask_0f));
+                w[1][r] = _mm256_shuffle_epi8(lut256, _mm256_and_si256(p_hi, mask_0f));
+                w[2][r] = _mm256_shuffle_epi8(
+                    lut256,
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(p_lo), mask_0f),
+                );
+                w[3][r] = _mm256_shuffle_epi8(
+                    lut256,
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(p_hi), mask_0f),
+                );
+            }
+            w
+        }
+    }
+
+    /// Accumulates one 128-element group for 4 output rows × 2 activation columns (`m0, m1`)
+    /// from pre-unpacked `w_buf[k][r]` into `acc0` and `acc1` (each 4 × `f64`).
+    ///
+    /// Keeps all 8 integer dot accumulators (`d[4][2]`) + `(q0, a0, q1, a1)` + `w` + `t` + `ones_16`
+    /// within the 16 YMM register budget on x86-64.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    unsafe fn accum_4x2_group128_avx2_fma(
+        w_buf: &[[__m256i; 4]; 4],
+        q0_ptr: *const i8,
+        a0_ptr: *const u8,
+        q1_ptr: *const i8,
+        a1_ptr: *const u8,
+        s0: f32,
+        s1: f32,
+        nf_pd: std::arch::x86_64::__m256d,
+        ones_16: __m256i,
+        acc0: &mut std::arch::x86_64::__m256d,
+        acc1: &mut std::arch::x86_64::__m256d,
+    ) {
+        // SAFETY: AVX2+FMA enabled; caller guarantees `q*_ptr` and `a*_ptr` readable for 128 bytes.
+        unsafe {
+            let q0 = _mm256_loadu_si256(q0_ptr.cast::<__m256i>());
+            let a0 = _mm256_loadu_si256(a0_ptr.cast::<__m256i>());
+            let q1 = _mm256_loadu_si256(q1_ptr.cast::<__m256i>());
+            let a1 = _mm256_loadu_si256(a1_ptr.cast::<__m256i>());
+
+            let w0 = w_buf[0][0];
+            let mut d00 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w0, q0)), ones_16);
+            let mut d01 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w0, q1)), ones_16);
+            let w1 = w_buf[0][1];
+            let mut d10 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w1, q0)), ones_16);
+            let mut d11 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w1, q1)), ones_16);
+            let w2 = w_buf[0][2];
+            let mut d20 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w2, q0)), ones_16);
+            let mut d21 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w2, q1)), ones_16);
+            let w3 = w_buf[0][3];
+            let mut d30 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w3, q0)), ones_16);
+            let mut d31 =
+                _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w3, q1)), ones_16);
+
+            for (k, wk) in w_buf.iter().enumerate().skip(1) {
+                let off = k * 32;
+                let q0 = _mm256_loadu_si256(q0_ptr.add(off).cast::<__m256i>());
+                let a0 = _mm256_loadu_si256(a0_ptr.add(off).cast::<__m256i>());
+                let q1 = _mm256_loadu_si256(q1_ptr.add(off).cast::<__m256i>());
+                let a1 = _mm256_loadu_si256(a1_ptr.add(off).cast::<__m256i>());
+
+                let w0 = wk[0];
+                d00 = _mm256_add_epi32(
+                    d00,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w0, q0)), ones_16),
+                );
+                d01 = _mm256_add_epi32(
+                    d01,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w0, q1)), ones_16),
+                );
+
+                let w1 = wk[1];
+                d10 = _mm256_add_epi32(
+                    d10,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w1, q0)), ones_16),
+                );
+                d11 = _mm256_add_epi32(
+                    d11,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w1, q1)), ones_16),
+                );
+
+                let w2 = wk[2];
+                d20 = _mm256_add_epi32(
+                    d20,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w2, q0)), ones_16),
+                );
+                d21 = _mm256_add_epi32(
+                    d21,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w2, q1)), ones_16),
+                );
+
+                let w3 = wk[3];
+                d30 = _mm256_add_epi32(
+                    d30,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(w3, q0)), ones_16),
+                );
+                d31 = _mm256_add_epi32(
+                    d31,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(w3, q1)), ones_16),
+                );
+            }
+
+            let dots0 = hsum4_epi32_avx2(d00, d10, d20, d30);
+            let dots1 = hsum4_epi32_avx2(d01, d11, d21, d31);
+            *acc0 = _mm256_fmadd_pd(
+                _mm256_mul_pd(_mm256_cvtepi32_pd(dots0), nf_pd),
+                _mm256_set1_pd(f64::from(s0)),
+                *acc0,
+            );
+            *acc1 = _mm256_fmadd_pd(
+                _mm256_mul_pd(_mm256_cvtepi32_pd(dots1), nf_pd),
+                _mm256_set1_pd(f64::from(s1)),
+                *acc1,
+            );
+        }
+    }
+
+    /// Accumulates one 128-element group for 4 output rows × 1 activation column
+    /// from pre-unpacked `w_buf[k][r]` into `acc` (4 × `f64`).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn accum_4x1_group128_avx2_fma(
+        w_buf: &[[__m256i; 4]; 4],
+        q_ptr: *const i8,
+        a_ptr: *const u8,
+        s: f32,
+        nf_pd: std::arch::x86_64::__m256d,
+        ones_16: __m256i,
+        acc: &mut std::arch::x86_64::__m256d,
+    ) {
+        // SAFETY: AVX2+FMA enabled; caller guarantees `q_ptr` and `a_ptr` readable for 128 bytes.
+        unsafe {
+            let q = _mm256_loadu_si256(q_ptr.cast::<__m256i>());
+            let a = _mm256_loadu_si256(a_ptr.cast::<__m256i>());
+            let mut d0 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(a, _mm256_sign_epi8(w_buf[0][0], q)),
+                ones_16,
+            );
+            let mut d1 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(a, _mm256_sign_epi8(w_buf[0][1], q)),
+                ones_16,
+            );
+            let mut d2 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(a, _mm256_sign_epi8(w_buf[0][2], q)),
+                ones_16,
+            );
+            let mut d3 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(a, _mm256_sign_epi8(w_buf[0][3], q)),
+                ones_16,
+            );
+
+            for (k, wk) in w_buf.iter().enumerate().skip(1) {
+                let off = k * 32;
+                let q = _mm256_loadu_si256(q_ptr.add(off).cast::<__m256i>());
+                let a = _mm256_loadu_si256(a_ptr.add(off).cast::<__m256i>());
+                d0 = _mm256_add_epi32(
+                    d0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_sign_epi8(wk[0], q)), ones_16),
+                );
+                d1 = _mm256_add_epi32(
+                    d1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_sign_epi8(wk[1], q)), ones_16),
+                );
+                d2 = _mm256_add_epi32(
+                    d2,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_sign_epi8(wk[2], q)), ones_16),
+                );
+                d3 = _mm256_add_epi32(
+                    d3,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_sign_epi8(wk[3], q)), ones_16),
+                );
+            }
+
+            let dots = hsum4_epi32_avx2(d0, d1, d2, d3);
+            *acc = _mm256_fmadd_pd(
+                _mm256_mul_pd(_mm256_cvtepi32_pd(dots), nf_pd),
+                _mm256_set1_pd(f64::from(s)),
+                *acc,
+            );
+        }
+    }
+
+    /// Computes a single output row across `M` (`2..=8`) activation columns using SIMD `f64`
+    /// horizontal reduction and FMA accumulation (no scalar stack spills per group).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::many_single_char_names
+    )]
+    unsafe fn qmat_mat_1row_g128_avx2_fma<const M: usize, const BITS: u8>(
+        p_row: *const u8,
+        nf_row: *const f32,
+        n_g: usize,
+        q_ptrs: &[*const i8; M],
+        a_ptrs: &[*const u8; M],
+        s_ptrs: &[*const f32; M],
+        out_ptrs: &[*mut f32; M],
+        local_r: usize,
+        lut256: __m256i,
+        mask: __m256i,
+        ones_16: __m256i,
+    ) {
+        // SAFETY: AVX2+FMA enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut acc_lo = _mm256_setzero_pd();
+            let mut acc_hi = _mm256_setzero_pd();
+            let zero = _mm256_setzero_si256();
+
+            for gi in 0..n_g {
+                let q_base = gi * 128;
+                let w: [__m256i; 4] = if BITS == 2 {
+                    let p = _mm256_loadu_si256(p_row.add(gi * 32).cast::<__m256i>());
+                    [
+                        _mm256_shuffle_epi8(lut256, _mm256_and_si256(p, mask)),
+                        _mm256_shuffle_epi8(
+                            lut256,
+                            _mm256_and_si256(_mm256_srli_epi16::<2>(p), mask),
+                        ),
+                        _mm256_shuffle_epi8(
+                            lut256,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(p), mask),
+                        ),
+                        _mm256_shuffle_epi8(
+                            lut256,
+                            _mm256_and_si256(_mm256_srli_epi16::<6>(p), mask),
+                        ),
+                    ]
+                } else {
+                    let p_lo = _mm256_loadu_si256(p_row.add(gi * 64).cast::<__m256i>());
+                    let p_hi = _mm256_loadu_si256(p_row.add(gi * 64 + 32).cast::<__m256i>());
+                    [
+                        _mm256_shuffle_epi8(lut256, _mm256_and_si256(p_lo, mask)),
+                        _mm256_shuffle_epi8(lut256, _mm256_and_si256(p_hi, mask)),
+                        _mm256_shuffle_epi8(
+                            lut256,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(p_lo), mask),
+                        ),
+                        _mm256_shuffle_epi8(
+                            lut256,
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(p_hi), mask),
+                        ),
+                    ]
+                };
+
+                let mut d = [zero; M];
+                for m in 0..M {
+                    let q = _mm256_loadu_si256(q_ptrs[m].add(q_base).cast::<__m256i>());
+                    let a = _mm256_loadu_si256(a_ptrs[m].add(q_base).cast::<__m256i>());
+                    d[m] = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(a, _mm256_sign_epi8(w[0], q)),
+                        ones_16,
+                    );
+                }
+                for (k, &wk) in w.iter().enumerate().skip(1) {
+                    let off = q_base + k * 32;
+                    for m in 0..M {
+                        let q = _mm256_loadu_si256(q_ptrs[m].add(off).cast::<__m256i>());
+                        let a = _mm256_loadu_si256(a_ptrs[m].add(off).cast::<__m256i>());
+                        let t = _mm256_madd_epi16(
+                            _mm256_maddubs_epi16(a, _mm256_sign_epi8(wk, q)),
+                            ones_16,
+                        );
+                        d[m] = _mm256_add_epi32(d[m], t);
+                    }
+                }
+
+                let nf_pd = _mm256_set1_pd(f64::from(*nf_row.add(gi)));
+                let d0 = d[0];
+                let d1 = if M > 1 { d[1] } else { zero };
+                let d2 = if M > 2 { d[2] } else { zero };
+                let d3 = if M > 3 { d[3] } else { zero };
+                let dots_lo = hsum4_epi32_avx2(d0, d1, d2, d3);
+                let s_lo = _mm256_setr_pd(
+                    f64::from(*s_ptrs[0].add(gi)),
+                    if M > 1 {
+                        f64::from(*s_ptrs[1].add(gi))
+                    } else {
+                        0.0
+                    },
+                    if M > 2 {
+                        f64::from(*s_ptrs[2].add(gi))
+                    } else {
+                        0.0
+                    },
+                    if M > 3 {
+                        f64::from(*s_ptrs[3].add(gi))
+                    } else {
+                        0.0
+                    },
+                );
+                acc_lo = _mm256_fmadd_pd(
+                    _mm256_mul_pd(_mm256_cvtepi32_pd(dots_lo), nf_pd),
+                    s_lo,
+                    acc_lo,
+                );
+
+                if M > 4 {
+                    let d4 = d[4];
+                    let d5 = if M > 5 { d[5] } else { zero };
+                    let d6 = if M > 6 { d[6] } else { zero };
+                    let d7 = if M > 7 { d[7] } else { zero };
+                    let dots_hi = hsum4_epi32_avx2(d4, d5, d6, d7);
+                    let s_hi = _mm256_setr_pd(
+                        f64::from(*s_ptrs[4].add(gi)),
+                        if M > 5 {
+                            f64::from(*s_ptrs[5].add(gi))
+                        } else {
+                            0.0
+                        },
+                        if M > 6 {
+                            f64::from(*s_ptrs[6].add(gi))
+                        } else {
+                            0.0
+                        },
+                        if M > 7 {
+                            f64::from(*s_ptrs[7].add(gi))
+                        } else {
+                            0.0
+                        },
+                    );
+                    acc_hi = _mm256_fmadd_pd(
+                        _mm256_mul_pd(_mm256_cvtepi32_pd(dots_hi), nf_pd),
+                        s_hi,
+                        acc_hi,
+                    );
+                }
+            }
+
+            let mut lo_f32 = [0.0f32; 4];
+            _mm_storeu_ps(
+                lo_f32.as_mut_ptr(),
+                std::arch::x86_64::_mm256_cvtpd_ps(acc_lo),
+            );
+            for m in 0..M.min(4) {
+                *out_ptrs[m].add(local_r) = lo_f32[m];
+            }
+            if M > 4 {
+                let mut hi_f32 = [0.0f32; 4];
+                _mm_storeu_ps(
+                    hi_f32.as_mut_ptr(),
+                    std::arch::x86_64::_mm256_cvtpd_ps(acc_hi),
+                );
+                for m in 4..M {
+                    *out_ptrs[m].add(local_r) = hi_f32[m - 4];
+                }
+            }
+        }
+    }
+
+    /// Runs the 4-row × `M`-col tiled loop + 1-row leading/trailing tails for `group_size == 128`
+    /// and a compile-time `BITS` (`2` for CQ2, `4` for CQ4).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::many_single_char_names
+    )]
+    unsafe fn qmat_mat_loop_g128_avx2_fma<const M: usize, const BITS: u8>(
+        idx_base: *const u8,
+        nf_base: *const f32,
+        nf_tiled_base: *const f32,
+        use_tiled: bool,
+        lead: usize,
+        row_start: usize,
+        row_count: usize,
+        row_bytes: usize,
+        n_g: usize,
+        q_ptrs: &[*const i8; M],
+        a_ptrs: &[*const u8; M],
+        s_ptrs: &[*const f32; M],
+        out_ptrs: &[*mut f32; M],
+        lut256: __m256i,
+        mask: __m256i,
+        ones_16: __m256i,
+    ) {
+        // SAFETY: AVX2+FMA enabled; caller verified all pointer bounds.
+        unsafe {
+            let group_bytes = if BITS == 2 { 32 } else { 64 };
+            let mut local_r = 0usize;
+
+            // Peel leading rows until `row_start + local_r` is 4-row aligned for tiled loads.
+            while local_r < lead {
+                let r = row_start + local_r;
+                qmat_mat_1row_g128_avx2_fma::<M, BITS>(
+                    idx_base.add(r * row_bytes),
+                    nf_base.add(r * n_g),
+                    n_g,
+                    q_ptrs,
+                    a_ptrs,
+                    s_ptrs,
+                    out_ptrs,
+                    local_r,
+                    lut256,
+                    mask,
+                    ones_16,
+                );
+                local_r += 1;
+            }
+
+            // Primary 4-row × M-col tile loop.
+            while local_r + 4 <= row_count {
+                let r0 = row_start + local_r;
+                let p0 = idx_base.add(r0 * row_bytes);
+                let p1 = p0.add(row_bytes);
+                let p2 = p1.add(row_bytes);
+                let p3 = p2.add(row_bytes);
+
+                let nf_quad = if use_tiled {
+                    nf_tiled_base.add((r0 / 4) * n_g * 4)
+                } else {
+                    nf_base.add(r0 * n_g)
+                };
+
+                let mut acc = [_mm256_setzero_pd(); M];
+
+                for gi in 0..n_g {
+                    let off = gi * group_bytes;
+                    let w_buf = if BITS == 2 {
+                        unpack_cq2_group128_4rows_avx2(
+                            p0.add(off),
+                            p1.add(off),
+                            p2.add(off),
+                            p3.add(off),
+                            lut256,
+                            mask,
+                        )
+                    } else {
+                        unpack_cq4_group128_4rows_avx2(
+                            p0.add(off),
+                            p1.add(off),
+                            p2.add(off),
+                            p3.add(off),
+                            lut256,
+                            mask,
+                        )
+                    };
+
+                    let nf_pd = if use_tiled {
+                        _mm256_cvtps_pd(_mm_loadu_ps(nf_quad.add(gi * 4)))
+                    } else {
+                        _mm256_setr_pd(
+                            f64::from(*nf_quad.add(gi)),
+                            f64::from(*nf_quad.add(n_g + gi)),
+                            f64::from(*nf_quad.add(2 * n_g + gi)),
+                            f64::from(*nf_quad.add(3 * n_g + gi)),
+                        )
+                    };
+
+                    let q_base = gi * 128;
+                    let mut mp = 0usize;
+                    while mp + 2 <= M {
+                        let (acc_lo, acc_hi) = acc.split_at_mut(mp + 1);
+                        accum_4x2_group128_avx2_fma(
+                            &w_buf,
+                            q_ptrs[mp].add(q_base),
+                            a_ptrs[mp].add(q_base),
+                            q_ptrs[mp + 1].add(q_base),
+                            a_ptrs[mp + 1].add(q_base),
+                            *s_ptrs[mp].add(gi),
+                            *s_ptrs[mp + 1].add(gi),
+                            nf_pd,
+                            ones_16,
+                            &mut acc_lo[mp],
+                            &mut acc_hi[0],
+                        );
+                        mp += 2;
+                    }
+                    if mp < M {
+                        accum_4x1_group128_avx2_fma(
+                            &w_buf,
+                            q_ptrs[mp].add(q_base),
+                            a_ptrs[mp].add(q_base),
+                            *s_ptrs[mp].add(gi),
+                            nf_pd,
+                            ones_16,
+                            &mut acc[mp],
+                        );
+                    }
+                }
+
+                for m in 0..M {
+                    _mm_storeu_ps(
+                        out_ptrs[m].add(local_r),
+                        std::arch::x86_64::_mm256_cvtpd_ps(acc[m]),
+                    );
+                }
+                local_r += 4;
+            }
+
+            // Trailing 1..=3 rows.
+            while local_r < row_count {
+                let r = row_start + local_r;
+                qmat_mat_1row_g128_avx2_fma::<M, BITS>(
+                    idx_base.add(r * row_bytes),
+                    nf_base.add(r * n_g),
+                    n_g,
+                    q_ptrs,
+                    a_ptrs,
+                    s_ptrs,
+                    out_ptrs,
+                    local_r,
+                    lut256,
+                    mask,
+                    ones_16,
+                );
+                local_r += 1;
+            }
+        }
+    }
+
     /// Fast AVX2+FMA batched matmul for `group_size == 128` across `M` activations simultaneously
-    /// (`M` in `2..=5`), unpacking each CQ2/CQ4 weight group once per row.
+    /// (`M` in `2..=8`), using a 4-row × `M`-col tiled main loop with `nf_tiled4` reuse and
+    /// 4×2 register-blocked dot-product accumulation into SIMD `f64` (`__m256d`) registers.
     #[target_feature(enable = "avx2,fma")]
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
     unsafe fn qmat_mat_slice_avx2_fma_g128_m<const M: usize>(
@@ -4039,6 +4642,13 @@ pub(crate) mod simd_x86 {
             assert!(outs[m].len() >= row_count);
         }
 
+        let use_tiled = mat.nf_tiled4.len() >= (row_end / 4) * n_g * 4;
+        let lead = if use_tiled {
+            ((4 - (row_start % 4)) % 4).min(row_count)
+        } else {
+            0
+        };
+
         // SAFETY: AVX2+FMA enabled; all pointer bounds verified above.
         unsafe {
             let lut128 = _mm_loadu_si128(mat.table.as_ptr().cast::<__m128i>());
@@ -4047,6 +4657,7 @@ pub(crate) mod simd_x86 {
 
             let idx_base = indices.as_ptr();
             let nf_base = mat.nf.as_ptr();
+            let nf_tiled_base = mat.nf_tiled4.as_ptr();
 
             let mut s_ptrs = [std::ptr::null::<f32>(); M];
             let mut out_ptrs = [std::ptr::null_mut::<f32>(); M];
@@ -4063,116 +4674,24 @@ pub(crate) mod simd_x86 {
                         q_ptrs[m] = acts[m].q_cq2.as_ptr();
                         a_ptrs[m] = acts[m].abs_q_cq2.as_ptr();
                     }
-                    let mask_03 = _mm256_set1_epi8(0x03);
-
-                    for local_r in 0..row_count {
-                        let r = row_start + local_r;
-                        let p_row = idx_base.add(r * row_bytes);
-                        let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
-
-                        for gi in 0..n_g {
-                            let p = _mm256_loadu_si256(p_row.add(gi * 32).cast::<__m256i>());
-                            let q_base = gi * 128;
-
-                            let w0 = _mm256_shuffle_epi8(lut256, _mm256_and_si256(p, mask_03));
-                            let mut d = [_mm256_setzero_si256(); M];
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(q_ptrs[m].add(q_base).cast::<__m256i>());
-                                let a = _mm256_loadu_si256(a_ptrs[m].add(q_base).cast::<__m256i>());
-                                d[m] = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w0, q)),
-                                    ones_16,
-                                );
-                            }
-
-                            let w1 = _mm256_shuffle_epi8(
-                                lut256,
-                                _mm256_and_si256(_mm256_srli_epi16::<2>(p), mask_03),
-                            );
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(
-                                    q_ptrs[m].add(q_base + 32).cast::<__m256i>(),
-                                );
-                                let a = _mm256_loadu_si256(
-                                    a_ptrs[m].add(q_base + 32).cast::<__m256i>(),
-                                );
-                                let t = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w1, q)),
-                                    ones_16,
-                                );
-                                d[m] = _mm256_add_epi32(d[m], t);
-                            }
-
-                            let w2 = _mm256_shuffle_epi8(
-                                lut256,
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(p), mask_03),
-                            );
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(
-                                    q_ptrs[m].add(q_base + 64).cast::<__m256i>(),
-                                );
-                                let a = _mm256_loadu_si256(
-                                    a_ptrs[m].add(q_base + 64).cast::<__m256i>(),
-                                );
-                                let t = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w2, q)),
-                                    ones_16,
-                                );
-                                d[m] = _mm256_add_epi32(d[m], t);
-                            }
-
-                            let w3 = _mm256_shuffle_epi8(
-                                lut256,
-                                _mm256_and_si256(_mm256_srli_epi16::<6>(p), mask_03),
-                            );
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(
-                                    q_ptrs[m].add(q_base + 96).cast::<__m256i>(),
-                                );
-                                let a = _mm256_loadu_si256(
-                                    a_ptrs[m].add(q_base + 96).cast::<__m256i>(),
-                                );
-                                let t = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w3, q)),
-                                    ones_16,
-                                );
-                                d[m] = _mm256_add_epi32(d[m], t);
-                            }
-
-                            let nf = f64::from(*nf_row.add(gi));
-                            if M >= 4 {
-                                let dots_v = hsum4_epi32_avx2(d[0], d[1], d[2], d[3]);
-                                let mut dots4 = [0i32; 4];
-                                _mm_storeu_si128(dots4.as_mut_ptr().cast::<__m128i>(), dots_v);
-                                for m in 0..4 {
-                                    acc[m] +=
-                                        f64::from(dots4[m]) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                                for m in 4..M {
-                                    let sum128 = _mm_add_epi32(
-                                        _mm256_castsi256_si128(d[m]),
-                                        _mm256_extracti128_si256::<1>(d[m]),
-                                    );
-                                    let dot = hsum_epi32_sse(sum128);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                            } else {
-                                for m in 0..M {
-                                    let sum128 = _mm_add_epi32(
-                                        _mm256_castsi256_si128(d[m]),
-                                        _mm256_extracti128_si256::<1>(d[m]),
-                                    );
-                                    let dot = hsum_epi32_sse(sum128);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                            }
-                        }
-
-                        for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
-                        }
-                    }
+                    qmat_mat_loop_g128_avx2_fma::<M, 2>(
+                        idx_base,
+                        nf_base,
+                        nf_tiled_base,
+                        use_tiled,
+                        lead,
+                        row_start,
+                        row_count,
+                        row_bytes,
+                        n_g,
+                        &q_ptrs,
+                        &a_ptrs,
+                        &s_ptrs,
+                        &out_ptrs,
+                        lut256,
+                        _mm256_set1_epi8(0x03),
+                        ones_16,
+                    );
                 }
                 4 => {
                     let mut q_ptrs = [std::ptr::null::<i8>(); M];
@@ -4181,116 +4700,24 @@ pub(crate) mod simd_x86 {
                         q_ptrs[m] = acts[m].q_cq4.as_ptr();
                         a_ptrs[m] = acts[m].abs_q_cq4.as_ptr();
                     }
-                    let mask_0f = _mm256_set1_epi8(0x0F);
-
-                    for local_r in 0..row_count {
-                        let r = row_start + local_r;
-                        let p_row = idx_base.add(r * row_bytes);
-                        let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
-
-                        for gi in 0..n_g {
-                            let p_lo = _mm256_loadu_si256(p_row.add(gi * 64).cast::<__m256i>());
-                            let q_base = gi * 128;
-
-                            let w0 = _mm256_shuffle_epi8(lut256, _mm256_and_si256(p_lo, mask_0f));
-                            let mut d = [_mm256_setzero_si256(); M];
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(q_ptrs[m].add(q_base).cast::<__m256i>());
-                                let a = _mm256_loadu_si256(a_ptrs[m].add(q_base).cast::<__m256i>());
-                                d[m] = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w0, q)),
-                                    ones_16,
-                                );
-                            }
-
-                            let w1 = _mm256_shuffle_epi8(
-                                lut256,
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(p_lo), mask_0f),
-                            );
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(
-                                    q_ptrs[m].add(q_base + 64).cast::<__m256i>(),
-                                );
-                                let a = _mm256_loadu_si256(
-                                    a_ptrs[m].add(q_base + 64).cast::<__m256i>(),
-                                );
-                                let t = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w1, q)),
-                                    ones_16,
-                                );
-                                d[m] = _mm256_add_epi32(d[m], t);
-                            }
-
-                            let p_hi =
-                                _mm256_loadu_si256(p_row.add(gi * 64 + 32).cast::<__m256i>());
-
-                            let w2 = _mm256_shuffle_epi8(lut256, _mm256_and_si256(p_hi, mask_0f));
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(
-                                    q_ptrs[m].add(q_base + 32).cast::<__m256i>(),
-                                );
-                                let a = _mm256_loadu_si256(
-                                    a_ptrs[m].add(q_base + 32).cast::<__m256i>(),
-                                );
-                                let t = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w2, q)),
-                                    ones_16,
-                                );
-                                d[m] = _mm256_add_epi32(d[m], t);
-                            }
-
-                            let w3 = _mm256_shuffle_epi8(
-                                lut256,
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(p_hi), mask_0f),
-                            );
-                            for m in 0..M {
-                                let q = _mm256_loadu_si256(
-                                    q_ptrs[m].add(q_base + 96).cast::<__m256i>(),
-                                );
-                                let a = _mm256_loadu_si256(
-                                    a_ptrs[m].add(q_base + 96).cast::<__m256i>(),
-                                );
-                                let t = _mm256_madd_epi16(
-                                    _mm256_maddubs_epi16(a, _mm256_sign_epi8(w3, q)),
-                                    ones_16,
-                                );
-                                d[m] = _mm256_add_epi32(d[m], t);
-                            }
-
-                            let nf = f64::from(*nf_row.add(gi));
-                            if M >= 4 {
-                                let dots_v = hsum4_epi32_avx2(d[0], d[1], d[2], d[3]);
-                                let mut dots4 = [0i32; 4];
-                                _mm_storeu_si128(dots4.as_mut_ptr().cast::<__m128i>(), dots_v);
-                                for m in 0..4 {
-                                    acc[m] +=
-                                        f64::from(dots4[m]) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                                for m in 4..M {
-                                    let sum128 = _mm_add_epi32(
-                                        _mm256_castsi256_si128(d[m]),
-                                        _mm256_extracti128_si256::<1>(d[m]),
-                                    );
-                                    let dot = hsum_epi32_sse(sum128);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                            } else {
-                                for m in 0..M {
-                                    let sum128 = _mm_add_epi32(
-                                        _mm256_castsi256_si128(d[m]),
-                                        _mm256_extracti128_si256::<1>(d[m]),
-                                    );
-                                    let dot = hsum_epi32_sse(sum128);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                            }
-                        }
-
-                        for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
-                        }
-                    }
+                    qmat_mat_loop_g128_avx2_fma::<M, 4>(
+                        idx_base,
+                        nf_base,
+                        nf_tiled_base,
+                        use_tiled,
+                        lead,
+                        row_start,
+                        row_count,
+                        row_bytes,
+                        n_g,
+                        &q_ptrs,
+                        &a_ptrs,
+                        &s_ptrs,
+                        &out_ptrs,
+                        lut256,
+                        _mm256_set1_epi8(0x0F),
+                        ones_16,
+                    );
                 }
                 other => unreachable!("unsupported CQ bit width {other}"),
             }
@@ -4298,6 +4725,7 @@ pub(crate) mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_lines)]
     pub unsafe fn qmat_mat_slice_avx2_fma(
         mmap: &[u8],
         mat: &QMat,
@@ -4371,7 +4799,7 @@ pub(crate) mod simd_x86 {
                             );
                             offset += 4;
                         }
-                        _ => {
+                        5 => {
                             qmat_mat_slice_avx2_fma_g128_m::<5>(
                                 indices,
                                 mat,
@@ -4381,6 +4809,39 @@ pub(crate) mod simd_x86 {
                                 &mut outs[offset..offset + 5],
                             );
                             offset += 5;
+                        }
+                        6 => {
+                            qmat_mat_slice_avx2_fma_g128_m::<6>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 6],
+                                &mut outs[offset..offset + 6],
+                            );
+                            offset += 6;
+                        }
+                        7 => {
+                            qmat_mat_slice_avx2_fma_g128_m::<7>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 7],
+                                &mut outs[offset..offset + 7],
+                            );
+                            offset += 7;
+                        }
+                        _ => {
+                            qmat_mat_slice_avx2_fma_g128_m::<8>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 8],
+                                &mut outs[offset..offset + 8],
+                            );
+                            offset += 8;
                         }
                     }
                 }
@@ -5187,11 +5648,388 @@ pub(crate) mod simd_x86 {
         }
     }
 
-    /// Fast SSSE3+SSE4.1 batched matmul for `group_size == 128` across `M` activations simultaneously
-    /// (`M` in `2..=5`), unpacking each CQ2/CQ4 weight group once per row.
+    /// Unpacks 4 rows of a 128-element CQ2 group (32 packed bytes/row) into `[[__m128i; 4]; 8]`
+    /// indexed by `[step][row]` in contiguous `q_cq2` 16-byte order (`0, 16, 32, ..., 112`).
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn unpack_cq2_group4_sse41(
+        p0: *const u8,
+        p1: *const u8,
+        p2: *const u8,
+        p3: *const u8,
+        lut: __m128i,
+        mask_03: __m128i,
+    ) -> [[__m128i; 4]; 8] {
+        // SAFETY: SSSE3+SSE4.1 enabled; caller guarantees `p0..p3` readable for 32 bytes each.
+        unsafe {
+            let mut w = [[_mm_setzero_si128(); 4]; 8];
+            let ptrs = [p0, p1, p2, p3];
+            for r in 0..4usize {
+                let b0 = _mm_loadu_si128(ptrs[r].cast::<__m128i>());
+                let b1 = _mm_loadu_si128(ptrs[r].add(16).cast::<__m128i>());
+                w[0][r] = _mm_shuffle_epi8(lut, _mm_and_si128(b0, mask_03));
+                w[1][r] = _mm_shuffle_epi8(lut, _mm_and_si128(b1, mask_03));
+                w[2][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<2>(b0), mask_03));
+                w[3][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<2>(b1), mask_03));
+                w[4][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(b0), mask_03));
+                w[5][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(b1), mask_03));
+                w[6][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<6>(b0), mask_03));
+                w[7][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<6>(b1), mask_03));
+            }
+            w
+        }
+    }
+
+    /// Unpacks 4 rows of a 128-element CQ4 group (64 packed bytes/row) into `[[__m128i; 4]; 8]`
+    /// indexed by `[step][row]` in contiguous `q_cq4` 16-byte order (`0, 16, 32, ..., 112`).
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn unpack_cq4_group4_sse41(
+        p0: *const u8,
+        p1: *const u8,
+        p2: *const u8,
+        p3: *const u8,
+        lut: __m128i,
+        mask_0f: __m128i,
+    ) -> [[__m128i; 4]; 8] {
+        // SAFETY: SSSE3+SSE4.1 enabled; caller guarantees `p0..p3` readable for 64 bytes each.
+        unsafe {
+            let mut w = [[_mm_setzero_si128(); 4]; 8];
+            let ptrs = [p0, p1, p2, p3];
+            for r in 0..4usize {
+                let b0 = _mm_loadu_si128(ptrs[r].cast::<__m128i>());
+                let b1 = _mm_loadu_si128(ptrs[r].add(16).cast::<__m128i>());
+                let b2 = _mm_loadu_si128(ptrs[r].add(32).cast::<__m128i>());
+                let b3 = _mm_loadu_si128(ptrs[r].add(48).cast::<__m128i>());
+                w[0][r] = _mm_shuffle_epi8(lut, _mm_and_si128(b0, mask_0f));
+                w[1][r] = _mm_shuffle_epi8(lut, _mm_and_si128(b1, mask_0f));
+                w[2][r] = _mm_shuffle_epi8(lut, _mm_and_si128(b2, mask_0f));
+                w[3][r] = _mm_shuffle_epi8(lut, _mm_and_si128(b3, mask_0f));
+                w[4][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(b0), mask_0f));
+                w[5][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(b1), mask_0f));
+                w[6][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(b2), mask_0f));
+                w[7][r] = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(b3), mask_0f));
+            }
+            w
+        }
+    }
+
+    /// Dots an already-unpacked 4-row × 128-element weight block against 2 activation columns,
+    /// reusing each activation `(q, a)` load across all 4 rows and keeping all 8 `i32x4`
+    /// accumulators in XMM registers with zero spilling.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn dot_wbuf4_2cols_sse41(
+        w: &[[__m128i; 4]; 8],
+        q0_ptr: *const i8,
+        a0_ptr: *const u8,
+        q1_ptr: *const i8,
+        a1_ptr: *const u8,
+        ones_16: __m128i,
+    ) -> (__m128i, __m128i) {
+        // SAFETY: SSSE3+SSE4.1 enabled; caller guarantees `q0_ptr`, `a0_ptr`, `q1_ptr`, `a1_ptr`
+        // are readable for 128 bytes.
+        unsafe {
+            let mut c0 = [_mm_setzero_si128(); 4];
+            let mut c1 = [_mm_setzero_si128(); 4];
+
+            let q0 = _mm_loadu_si128(q0_ptr.cast::<__m128i>());
+            let a0 = _mm_loadu_si128(a0_ptr.cast::<__m128i>());
+            let q1 = _mm_loadu_si128(q1_ptr.cast::<__m128i>());
+            let a1 = _mm_loadu_si128(a1_ptr.cast::<__m128i>());
+            for r in 0..4usize {
+                let wr = w[0][r];
+                c0[r] = _mm_madd_epi16(_mm_maddubs_epi16(a0, _mm_sign_epi8(wr, q0)), ones_16);
+                c1[r] = _mm_madd_epi16(_mm_maddubs_epi16(a1, _mm_sign_epi8(wr, q1)), ones_16);
+            }
+
+            for (step, wr_step) in w.iter().enumerate().skip(1) {
+                let off = step * 16;
+                let q0 = _mm_loadu_si128(q0_ptr.add(off).cast::<__m128i>());
+                let a0 = _mm_loadu_si128(a0_ptr.add(off).cast::<__m128i>());
+                let q1 = _mm_loadu_si128(q1_ptr.add(off).cast::<__m128i>());
+                let a1 = _mm_loadu_si128(a1_ptr.add(off).cast::<__m128i>());
+                for r in 0..4usize {
+                    let wr = wr_step[r];
+                    let t0 = _mm_madd_epi16(_mm_maddubs_epi16(a0, _mm_sign_epi8(wr, q0)), ones_16);
+                    let t1 = _mm_madd_epi16(_mm_maddubs_epi16(a1, _mm_sign_epi8(wr, q1)), ones_16);
+                    c0[r] = _mm_add_epi32(c0[r], t0);
+                    c1[r] = _mm_add_epi32(c1[r], t1);
+                }
+            }
+
+            (
+                hsum4_epi32_sse(c0[0], c0[1], c0[2], c0[3]),
+                hsum4_epi32_sse(c1[0], c1[1], c1[2], c1[3]),
+            )
+        }
+    }
+
+    /// Dots an already-unpacked 4-row × 128-element weight block against 1 activation column
+    /// (odd-`M` tail), reusing each activation `(q, a)` load across all 4 rows.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    #[allow(clippy::many_single_char_names)]
+    unsafe fn dot_wbuf4_1col_sse41(
+        w: &[[__m128i; 4]; 8],
+        q_ptr: *const i8,
+        a_ptr: *const u8,
+        ones_16: __m128i,
+    ) -> __m128i {
+        // SAFETY: SSSE3+SSE4.1 enabled; caller guarantees `q_ptr` and `a_ptr` readable for 128 bytes.
+        unsafe {
+            let mut c = [_mm_setzero_si128(); 4];
+            let q0 = _mm_loadu_si128(q_ptr.cast::<__m128i>());
+            let a0 = _mm_loadu_si128(a_ptr.cast::<__m128i>());
+            for r in 0..4usize {
+                c[r] = _mm_madd_epi16(_mm_maddubs_epi16(a0, _mm_sign_epi8(w[0][r], q0)), ones_16);
+            }
+            for (step, wr_step) in w.iter().enumerate().skip(1) {
+                let off = step * 16;
+                let q = _mm_loadu_si128(q_ptr.add(off).cast::<__m128i>());
+                let a = _mm_loadu_si128(a_ptr.add(off).cast::<__m128i>());
+                for r in 0..4usize {
+                    let t =
+                        _mm_madd_epi16(_mm_maddubs_epi16(a, _mm_sign_epi8(wr_step[r], q)), ones_16);
+                    c[r] = _mm_add_epi32(c[r], t);
+                }
+            }
+            hsum4_epi32_sse(c[0], c[1], c[2], c[3])
+        }
+    }
+
+    /// Accumulates 4 rows of `i32` dot products for one column into `(acc_lo, acc_hi)` `__m128d`
+    /// registers using pre-loaded `(nf_lo, nf_hi)` from `nf_tiled4` and the column's scale.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn accum_col4_pd_sse41(
+        dots4: __m128i,
+        nf_lo: __m128d,
+        nf_hi: __m128d,
+        scale: f32,
+        acc_lo: &mut __m128d,
+        acc_hi: &mut __m128d,
+    ) {
+        let s_pd = _mm_set1_pd(f64::from(scale));
+        let d_lo = _mm_cvtepi32_pd(dots4);
+        let d_hi = _mm_cvtepi32_pd(_mm_srli_si128::<8>(dots4));
+        *acc_lo = _mm_add_pd(*acc_lo, _mm_mul_pd(_mm_mul_pd(d_lo, nf_lo), s_pd));
+        *acc_hi = _mm_add_pd(*acc_hi, _mm_mul_pd(_mm_mul_pd(d_hi, nf_hi), s_pd));
+    }
+
+    /// Computes one 128-element CQ2 group dot product for 1 row × `m_batch` (`2..=8`) columns
+    /// (lead/tail rows), unpacking each weight byte once.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    unsafe fn cq2_group_row_batch_sse41(
+        p_grp: *const u8,
+        q_ptrs: &[*const i8; 8],
+        a_ptrs: &[*const u8; 8],
+        m_batch: usize,
+        q_base: usize,
+        lut: __m128i,
+        mask_03: __m128i,
+        ones_16: __m128i,
+    ) -> [__m128i; 8] {
+        // SAFETY: SSSE3+SSE4.1 enabled; caller guarantees `p_grp` readable for 32 bytes and
+        // `q_ptrs[m] + q_base` / `a_ptrs[m] + q_base` readable for 128 bytes for `m in 0..m_batch`.
+        unsafe {
+            let mut d = [_mm_setzero_si128(); 8];
+            for half in 0..2usize {
+                let p = _mm_loadu_si128(p_grp.add(half * 16).cast::<__m128i>());
+                let h_off = q_base + half * 16;
+
+                let ws = [
+                    (_mm_shuffle_epi8(lut, _mm_and_si128(p, mask_03)), h_off),
+                    (
+                        _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<2>(p), mask_03)),
+                        h_off + 32,
+                    ),
+                    (
+                        _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(p), mask_03)),
+                        h_off + 64,
+                    ),
+                    (
+                        _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<6>(p), mask_03)),
+                        h_off + 96,
+                    ),
+                ];
+                for &(w, off) in &ws {
+                    for m in 0..m_batch {
+                        let q = _mm_loadu_si128(q_ptrs[m].add(off).cast::<__m128i>());
+                        let a = _mm_loadu_si128(a_ptrs[m].add(off).cast::<__m128i>());
+                        let t = _mm_madd_epi16(_mm_maddubs_epi16(a, _mm_sign_epi8(w, q)), ones_16);
+                        d[m] = _mm_add_epi32(d[m], t);
+                    }
+                }
+            }
+            d
+        }
+    }
+
+    /// Computes one 128-element CQ4 group dot product for 1 row × `m_batch` (`2..=8`) columns
+    /// (lead/tail rows), unpacking each weight byte once.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    unsafe fn cq4_group_row_batch_sse41(
+        p_grp: *const u8,
+        q_ptrs: &[*const i8; 8],
+        a_ptrs: &[*const u8; 8],
+        m_batch: usize,
+        q_base: usize,
+        lut: __m128i,
+        mask_0f: __m128i,
+        ones_16: __m128i,
+    ) -> [__m128i; 8] {
+        // SAFETY: SSSE3+SSE4.1 enabled; caller guarantees `p_grp` readable for 64 bytes and
+        // `q_ptrs[m] + q_base` / `a_ptrs[m] + q_base` readable for 128 bytes for `m in 0..m_batch`.
+        unsafe {
+            let mut d = [_mm_setzero_si128(); 8];
+            for chunk in 0..4usize {
+                let p = _mm_loadu_si128(p_grp.add(chunk * 16).cast::<__m128i>());
+                let c_off = q_base + chunk * 16;
+
+                let w_ev = _mm_shuffle_epi8(lut, _mm_and_si128(p, mask_0f));
+                for m in 0..m_batch {
+                    let q = _mm_loadu_si128(q_ptrs[m].add(c_off).cast::<__m128i>());
+                    let a = _mm_loadu_si128(a_ptrs[m].add(c_off).cast::<__m128i>());
+                    let t = _mm_madd_epi16(_mm_maddubs_epi16(a, _mm_sign_epi8(w_ev, q)), ones_16);
+                    d[m] = _mm_add_epi32(d[m], t);
+                }
+
+                let w_od = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(p), mask_0f));
+                for m in 0..m_batch {
+                    let q = _mm_loadu_si128(q_ptrs[m].add(c_off + 64).cast::<__m128i>());
+                    let a = _mm_loadu_si128(a_ptrs[m].add(c_off + 64).cast::<__m128i>());
+                    let t = _mm_madd_epi16(_mm_maddubs_epi16(a, _mm_sign_epi8(w_od, q)), ones_16);
+                    d[m] = _mm_add_epi32(d[m], t);
+                }
+            }
+            d
+        }
+    }
+
+    /// Accumulates 1 row × `m_batch` (`2..=8`) `i32x4` dot products into SIMD `__m128d` `acc[0..4]`
+    /// (bit-exact with scalar `f64`).
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn accum_row_batch_sse41(
+        d: &[__m128i; 8],
+        m_batch: usize,
+        nf: f32,
+        s_ptrs: &[*const f32; 8],
+        gi: usize,
+        acc: &mut [__m128d; 4],
+    ) {
+        // SAFETY: SSE2+SSSE3+SSE4.1 enabled; caller guarantees `s_ptrs[m] + gi` readable for `m < m_batch`.
+        unsafe {
+            let nf_pd = _mm_set1_pd(f64::from(nf));
+            let mut m = 0usize;
+            while m + 4 <= m_batch {
+                let d03 = hsum4_epi32_sse(d[m], d[m + 1], d[m + 2], d[m + 3]);
+                let p0 = _mm_cvtepi32_pd(d03);
+                let p1 = _mm_cvtepi32_pd(_mm_srli_si128::<8>(d03));
+                let s0 = _mm_setr_pd(
+                    f64::from(*s_ptrs[m].add(gi)),
+                    f64::from(*s_ptrs[m + 1].add(gi)),
+                );
+                let s1 = _mm_setr_pd(
+                    f64::from(*s_ptrs[m + 2].add(gi)),
+                    f64::from(*s_ptrs[m + 3].add(gi)),
+                );
+                acc[m / 2] = _mm_add_pd(acc[m / 2], _mm_mul_pd(_mm_mul_pd(p0, nf_pd), s0));
+                acc[m / 2 + 1] = _mm_add_pd(acc[m / 2 + 1], _mm_mul_pd(_mm_mul_pd(p1, nf_pd), s1));
+                m += 4;
+            }
+            if m + 2 <= m_batch {
+                let d01 = hsum4_epi32_sse(d[m], d[m + 1], d[m], d[m + 1]);
+                let p0 = _mm_cvtepi32_pd(d01);
+                let s0 = _mm_setr_pd(
+                    f64::from(*s_ptrs[m].add(gi)),
+                    f64::from(*s_ptrs[m + 1].add(gi)),
+                );
+                acc[m / 2] = _mm_add_pd(acc[m / 2], _mm_mul_pd(_mm_mul_pd(p0, nf_pd), s0));
+                m += 2;
+            }
+            if m < m_batch {
+                let dm = hsum_epi32_sse(d[m]);
+                let p0 = _mm_cvtepi32_pd(_mm_set1_epi32(dm));
+                let s0 = _mm_setr_pd(f64::from(*s_ptrs[m].add(gi)), 0.0);
+                acc[m / 2] = _mm_add_pd(acc[m / 2], _mm_mul_pd(_mm_mul_pd(p0, nf_pd), s0));
+            }
+        }
+    }
+
+    /// Stores `m_batch` (`2..=8`) accumulated `f64` sums from `acc` as `f32` into `out_ptrs[m][row_offset]`.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn store_acc_row_batch_sse41(
+        acc: &[__m128d; 4],
+        out_ptrs: &[*mut f32; 8],
+        m_batch: usize,
+        row_offset: usize,
+    ) {
+        // SAFETY: SSE2+SSSE3+SSE4.1 enabled; caller guarantees `out_ptrs[m] + row_offset` is writable.
+        unsafe {
+            let pairs = m_batch.div_ceil(2);
+            for (p, &acc_p) in acc.iter().enumerate().take(pairs) {
+                let m0 = p * 2;
+                *out_ptrs[m0].add(row_offset) = _mm_cvtsd_f64(acc_p) as f32;
+                if m0 + 1 < m_batch {
+                    *out_ptrs[m0 + 1].add(row_offset) =
+                        _mm_cvtsd_f64(_mm_unpackhi_pd(acc_p, acc_p)) as f32;
+                }
+            }
+        }
+    }
+
+    /// Loads 4 row norm factors for group `gi` from `nf_tiled4` (when `use_tiled`) or strided `nf`,
+    /// returning `(nf_r0_r1, nf_r2_r3)` as `__m128d` pairs.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1")]
+    unsafe fn load_nf4_pd_sse41(
+        nf_quad: *const f32,
+        gi: usize,
+        n_g: usize,
+        use_tiled: bool,
+    ) -> (__m128d, __m128d) {
+        // SAFETY: SSE2+SSSE3+SSE4.1 enabled; caller guarantees `nf_quad` bounds for tiled/strided layout.
+        unsafe {
+            if use_tiled {
+                let nf_f32 = _mm_loadu_ps(nf_quad.add(gi * 4));
+                (
+                    _mm_cvtps_pd(nf_f32),
+                    _mm_cvtps_pd(_mm_movehl_ps(nf_f32, nf_f32)),
+                )
+            } else {
+                (
+                    _mm_setr_pd(
+                        f64::from(*nf_quad.add(gi)),
+                        f64::from(*nf_quad.add(n_g + gi)),
+                    ),
+                    _mm_setr_pd(
+                        f64::from(*nf_quad.add(2 * n_g + gi)),
+                        f64::from(*nf_quad.add(3 * n_g + gi)),
+                    ),
+                )
+            }
+        }
+    }
+
+    /// Fast SSSE3+SSE4.1 batched matmul core for `group_size == 128` across `2..=8` activations
+    /// simultaneously: unpacks 4 rows of weights once per group into an L1-hot buffer, tiles
+    /// columns in register-clean 4×2 passes (plus 4×1 odd tail when `FIXED_M == 0`) reusing each
+    /// activation load across 4 rows, and accumulates scaled results directly in SIMD `__m128d`
+    /// registers using `mat.nf_tiled4`.
+    ///
+    /// Instantiated only twice (`FIXED_M = 8` for the primary 8-column hot path and `FIXED_M = 0`
+    /// for runtime `2..=7` tails) to combine peak `M = 8` throughput with compact code size.
+    #[inline(never)]
     #[target_feature(enable = "ssse3,sse4.1")]
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    unsafe fn qmat_mat_slice_sse41_g128_m<const M: usize>(
+    unsafe fn qmat_mat_slice_sse41_g128_batch<const FIXED_M: usize>(
         indices: &[u8],
         mat: &QMat,
         row_start: usize,
@@ -5199,8 +6037,14 @@ pub(crate) mod simd_x86 {
         acts: &[&QuantizedActivation],
         outs: &mut [&mut [f32]],
     ) {
-        assert_eq!(acts.len(), M);
-        assert_eq!(outs.len(), M);
+        let m_batch = if FIXED_M != 0 {
+            assert_eq!(acts.len(), FIXED_M);
+            FIXED_M
+        } else {
+            acts.len()
+        };
+        assert!((2..=8).contains(&m_batch));
+        assert_eq!(outs.len(), m_batch);
 
         let n_g = mat.n_groups;
         let in_pad = n_g * 128;
@@ -5212,11 +6056,18 @@ pub(crate) mod simd_x86 {
         assert!(row_bytes >= n_g * ((128 * usize::from(mat.bits)) / 8));
         assert!(indices.len() >= row_end * row_bytes);
         assert!(mat.nf.len() >= row_end * n_g);
-        for m in 0..M {
+        for m in 0..m_batch {
             assert!(acts[m].has_deinterleaved_g128(in_pad));
             assert!(acts[m].scales.len() >= n_g);
             assert!(outs[m].len() >= row_count);
         }
+
+        let use_tiled = mat.nf_tiled4.len() >= (row_end / 4) * n_g * 4;
+        let lead = if use_tiled {
+            ((4 - (row_start % 4)) % 4).min(row_count)
+        } else {
+            0
+        };
 
         // SAFETY: SSSE3+SSE4.1 enabled; all pointer bounds verified above.
         unsafe {
@@ -5225,211 +6076,333 @@ pub(crate) mod simd_x86 {
 
             let idx_base = indices.as_ptr();
             let nf_base = mat.nf.as_ptr();
+            let nf_tiled_base = mat.nf_tiled4.as_ptr();
 
-            let mut s_ptrs = [std::ptr::null::<f32>(); M];
-            let mut out_ptrs = [std::ptr::null_mut::<f32>(); M];
-            for m in 0..M {
+            let mut s_ptrs = [std::ptr::null::<f32>(); 8];
+            let mut out_ptrs = [std::ptr::null_mut::<f32>(); 8];
+            for m in 0..m_batch {
                 s_ptrs[m] = acts[m].scales.as_ptr();
                 out_ptrs[m] = outs[m].as_mut_ptr();
             }
 
             match mat.bits {
                 2 => {
-                    let mut q_ptrs = [std::ptr::null::<i8>(); M];
-                    let mut a_ptrs = [std::ptr::null::<u8>(); M];
-                    for m in 0..M {
+                    let mut q_ptrs = [std::ptr::null::<i8>(); 8];
+                    let mut a_ptrs = [std::ptr::null::<u8>(); 8];
+                    for m in 0..m_batch {
                         q_ptrs[m] = acts[m].q_cq2.as_ptr();
                         a_ptrs[m] = acts[m].abs_q_cq2.as_ptr();
                     }
                     let mask_03 = _mm_set1_epi8(0x03);
+                    let mut local_r = 0usize;
 
-                    for local_r in 0..row_count {
+                    // Lead rows (0..3) to align `row_start + local_r` to a 4-row `nf_tiled4` boundary.
+                    while local_r < lead {
                         let r = row_start + local_r;
                         let p_row = idx_base.add(r * row_bytes);
                         let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
+                        let mut acc = [_mm_setzero_pd(); 4];
 
                         for gi in 0..n_g {
+                            let d = cq2_group_row_batch_sse41(
+                                p_row.add(gi * 32),
+                                &q_ptrs,
+                                &a_ptrs,
+                                m_batch,
+                                gi * 128,
+                                lut,
+                                mask_03,
+                                ones_16,
+                            );
+                            accum_row_batch_sse41(
+                                &d,
+                                m_batch,
+                                *nf_row.add(gi),
+                                &s_ptrs,
+                                gi,
+                                &mut acc,
+                            );
+                        }
+                        store_acc_row_batch_sse41(&acc, &out_ptrs, m_batch, local_r);
+                        local_r += 1;
+                    }
+
+                    // Primary 4-row × M-col tiled loop: unpacks 4 rows once per group and runs
+                    // register-clean 4×2 passes (plus 4×1 odd tail) reusing `nf_tiled4`.
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [_mm_setzero_pd(); 8];
+                        let mut acc_hi = [_mm_setzero_pd(); 8];
+
+                        for gi in 0..n_g {
+                            let off = gi * 32;
                             let q_base = gi * 128;
-                            let mut d = [_mm_setzero_si128(); M];
+                            let w = unpack_cq2_group4_sse41(
+                                p0.add(off),
+                                p1.add(off),
+                                p2.add(off),
+                                p3.add(off),
+                                lut,
+                                mask_03,
+                            );
+                            let (nf_lo, nf_hi) = load_nf4_pd_sse41(nf_quad, gi, n_g, use_tiled);
 
-                            for half in 0..2usize {
-                                let p = _mm_loadu_si128(
-                                    p_row.add(gi * 32 + half * 16).cast::<__m128i>(),
+                            let mut m = 0usize;
+                            while m + 2 <= m_batch {
+                                let (d0, d1) = dot_wbuf4_2cols_sse41(
+                                    &w,
+                                    q_ptrs[m].add(q_base),
+                                    a_ptrs[m].add(q_base),
+                                    q_ptrs[m + 1].add(q_base),
+                                    a_ptrs[m + 1].add(q_base),
+                                    ones_16,
                                 );
-                                let h_off = q_base + half * 16;
-
-                                let w0 = _mm_shuffle_epi8(lut, _mm_and_si128(p, mask_03));
-                                for m in 0..M {
-                                    let q = _mm_loadu_si128(q_ptrs[m].add(h_off).cast::<__m128i>());
-                                    let a = _mm_loadu_si128(a_ptrs[m].add(h_off).cast::<__m128i>());
-                                    let t = _mm_madd_epi16(
-                                        _mm_maddubs_epi16(a, _mm_sign_epi8(w0, q)),
-                                        ones_16,
-                                    );
-                                    d[m] = _mm_add_epi32(d[m], t);
-                                }
-
-                                let w1 = _mm_shuffle_epi8(
-                                    lut,
-                                    _mm_and_si128(_mm_srli_epi16::<2>(p), mask_03),
+                                accum_col4_pd_sse41(
+                                    d0,
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
                                 );
-                                for m in 0..M {
-                                    let q = _mm_loadu_si128(
-                                        q_ptrs[m].add(h_off + 32).cast::<__m128i>(),
-                                    );
-                                    let a = _mm_loadu_si128(
-                                        a_ptrs[m].add(h_off + 32).cast::<__m128i>(),
-                                    );
-                                    let t = _mm_madd_epi16(
-                                        _mm_maddubs_epi16(a, _mm_sign_epi8(w1, q)),
-                                        ones_16,
-                                    );
-                                    d[m] = _mm_add_epi32(d[m], t);
-                                }
-
-                                let w2 = _mm_shuffle_epi8(
-                                    lut,
-                                    _mm_and_si128(_mm_srli_epi16::<4>(p), mask_03),
+                                accum_col4_pd_sse41(
+                                    d1,
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m + 1].add(gi),
+                                    &mut acc_lo[m + 1],
+                                    &mut acc_hi[m + 1],
                                 );
-                                for m in 0..M {
-                                    let q = _mm_loadu_si128(
-                                        q_ptrs[m].add(h_off + 64).cast::<__m128i>(),
-                                    );
-                                    let a = _mm_loadu_si128(
-                                        a_ptrs[m].add(h_off + 64).cast::<__m128i>(),
-                                    );
-                                    let t = _mm_madd_epi16(
-                                        _mm_maddubs_epi16(a, _mm_sign_epi8(w2, q)),
-                                        ones_16,
-                                    );
-                                    d[m] = _mm_add_epi32(d[m], t);
-                                }
-
-                                let w3 = _mm_shuffle_epi8(
-                                    lut,
-                                    _mm_and_si128(_mm_srli_epi16::<6>(p), mask_03),
-                                );
-                                for m in 0..M {
-                                    let q = _mm_loadu_si128(
-                                        q_ptrs[m].add(h_off + 96).cast::<__m128i>(),
-                                    );
-                                    let a = _mm_loadu_si128(
-                                        a_ptrs[m].add(h_off + 96).cast::<__m128i>(),
-                                    );
-                                    let t = _mm_madd_epi16(
-                                        _mm_maddubs_epi16(a, _mm_sign_epi8(w3, q)),
-                                        ones_16,
-                                    );
-                                    d[m] = _mm_add_epi32(d[m], t);
-                                }
+                                m += 2;
                             }
-
-                            let nf = f64::from(*nf_row.add(gi));
-                            if M >= 4 {
-                                let dots_v = hsum4_epi32_sse(d[0], d[1], d[2], d[3]);
-                                let mut dots4 = [0i32; 4];
-                                _mm_storeu_si128(dots4.as_mut_ptr().cast::<__m128i>(), dots_v);
-                                for m in 0..4 {
-                                    acc[m] +=
-                                        f64::from(dots4[m]) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                                for m in 4..M {
-                                    let dot = hsum_epi32_sse(d[m]);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                            } else {
-                                for m in 0..M {
-                                    let dot = hsum_epi32_sse(d[m]);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
+                            if m < m_batch {
+                                let d0 = dot_wbuf4_1col_sse41(
+                                    &w,
+                                    q_ptrs[m].add(q_base),
+                                    a_ptrs[m].add(q_base),
+                                    ones_16,
+                                );
+                                accum_col4_pd_sse41(
+                                    d0,
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
+                                );
                             }
                         }
 
-                        for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
+                        for m in 0..m_batch {
+                            let dst = out_ptrs[m].add(local_r);
+                            *dst = _mm_cvtsd_f64(acc_lo[m]) as f32;
+                            *dst.add(1) =
+                                _mm_cvtsd_f64(_mm_unpackhi_pd(acc_lo[m], acc_lo[m])) as f32;
+                            *dst.add(2) = _mm_cvtsd_f64(acc_hi[m]) as f32;
+                            *dst.add(3) =
+                                _mm_cvtsd_f64(_mm_unpackhi_pd(acc_hi[m], acc_hi[m])) as f32;
                         }
+                        local_r += 4;
+                    }
+
+                    // Tail rows (0..3).
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        let p_row = idx_base.add(r * row_bytes);
+                        let nf_row = nf_base.add(r * n_g);
+                        let mut acc = [_mm_setzero_pd(); 4];
+
+                        for gi in 0..n_g {
+                            let d = cq2_group_row_batch_sse41(
+                                p_row.add(gi * 32),
+                                &q_ptrs,
+                                &a_ptrs,
+                                m_batch,
+                                gi * 128,
+                                lut,
+                                mask_03,
+                                ones_16,
+                            );
+                            accum_row_batch_sse41(
+                                &d,
+                                m_batch,
+                                *nf_row.add(gi),
+                                &s_ptrs,
+                                gi,
+                                &mut acc,
+                            );
+                        }
+                        store_acc_row_batch_sse41(&acc, &out_ptrs, m_batch, local_r);
+                        local_r += 1;
                     }
                 }
                 4 => {
-                    let mut q_ptrs = [std::ptr::null::<i8>(); M];
-                    let mut a_ptrs = [std::ptr::null::<u8>(); M];
-                    for m in 0..M {
+                    let mut q_ptrs = [std::ptr::null::<i8>(); 8];
+                    let mut a_ptrs = [std::ptr::null::<u8>(); 8];
+                    for m in 0..m_batch {
                         q_ptrs[m] = acts[m].q_cq4.as_ptr();
                         a_ptrs[m] = acts[m].abs_q_cq4.as_ptr();
                     }
                     let mask_0f = _mm_set1_epi8(0x0F);
+                    let mut local_r = 0usize;
 
-                    for local_r in 0..row_count {
+                    // Lead rows (0..3) to align `row_start + local_r` to a 4-row `nf_tiled4` boundary.
+                    while local_r < lead {
                         let r = row_start + local_r;
                         let p_row = idx_base.add(r * row_bytes);
                         let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
+                        let mut acc = [_mm_setzero_pd(); 4];
 
                         for gi in 0..n_g {
+                            let d = cq4_group_row_batch_sse41(
+                                p_row.add(gi * 64),
+                                &q_ptrs,
+                                &a_ptrs,
+                                m_batch,
+                                gi * 128,
+                                lut,
+                                mask_0f,
+                                ones_16,
+                            );
+                            accum_row_batch_sse41(
+                                &d,
+                                m_batch,
+                                *nf_row.add(gi),
+                                &s_ptrs,
+                                gi,
+                                &mut acc,
+                            );
+                        }
+                        store_acc_row_batch_sse41(&acc, &out_ptrs, m_batch, local_r);
+                        local_r += 1;
+                    }
+
+                    // Primary 4-row × M-col tiled loop.
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [_mm_setzero_pd(); 8];
+                        let mut acc_hi = [_mm_setzero_pd(); 8];
+
+                        for gi in 0..n_g {
+                            let off = gi * 64;
                             let q_base = gi * 128;
-                            let mut d = [_mm_setzero_si128(); M];
+                            let w = unpack_cq4_group4_sse41(
+                                p0.add(off),
+                                p1.add(off),
+                                p2.add(off),
+                                p3.add(off),
+                                lut,
+                                mask_0f,
+                            );
+                            let (nf_lo, nf_hi) = load_nf4_pd_sse41(nf_quad, gi, n_g, use_tiled);
 
-                            for chunk in 0..4usize {
-                                let p = _mm_loadu_si128(
-                                    p_row.add(gi * 64 + chunk * 16).cast::<__m128i>(),
+                            let mut m = 0usize;
+                            while m + 2 <= m_batch {
+                                let (d0, d1) = dot_wbuf4_2cols_sse41(
+                                    &w,
+                                    q_ptrs[m].add(q_base),
+                                    a_ptrs[m].add(q_base),
+                                    q_ptrs[m + 1].add(q_base),
+                                    a_ptrs[m + 1].add(q_base),
+                                    ones_16,
                                 );
-                                let c_off = q_base + chunk * 16;
-
-                                let w_ev = _mm_shuffle_epi8(lut, _mm_and_si128(p, mask_0f));
-                                for m in 0..M {
-                                    let q = _mm_loadu_si128(q_ptrs[m].add(c_off).cast::<__m128i>());
-                                    let a = _mm_loadu_si128(a_ptrs[m].add(c_off).cast::<__m128i>());
-                                    let t = _mm_madd_epi16(
-                                        _mm_maddubs_epi16(a, _mm_sign_epi8(w_ev, q)),
-                                        ones_16,
-                                    );
-                                    d[m] = _mm_add_epi32(d[m], t);
-                                }
-
-                                let w_od = _mm_shuffle_epi8(
-                                    lut,
-                                    _mm_and_si128(_mm_srli_epi16::<4>(p), mask_0f),
+                                accum_col4_pd_sse41(
+                                    d0,
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
                                 );
-                                for m in 0..M {
-                                    let q = _mm_loadu_si128(
-                                        q_ptrs[m].add(c_off + 64).cast::<__m128i>(),
-                                    );
-                                    let a = _mm_loadu_si128(
-                                        a_ptrs[m].add(c_off + 64).cast::<__m128i>(),
-                                    );
-                                    let t = _mm_madd_epi16(
-                                        _mm_maddubs_epi16(a, _mm_sign_epi8(w_od, q)),
-                                        ones_16,
-                                    );
-                                    d[m] = _mm_add_epi32(d[m], t);
-                                }
+                                accum_col4_pd_sse41(
+                                    d1,
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m + 1].add(gi),
+                                    &mut acc_lo[m + 1],
+                                    &mut acc_hi[m + 1],
+                                );
+                                m += 2;
                             }
-
-                            let nf = f64::from(*nf_row.add(gi));
-                            if M >= 4 {
-                                let dots_v = hsum4_epi32_sse(d[0], d[1], d[2], d[3]);
-                                let mut dots4 = [0i32; 4];
-                                _mm_storeu_si128(dots4.as_mut_ptr().cast::<__m128i>(), dots_v);
-                                for m in 0..4 {
-                                    acc[m] +=
-                                        f64::from(dots4[m]) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                                for m in 4..M {
-                                    let dot = hsum_epi32_sse(d[m]);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
-                            } else {
-                                for m in 0..M {
-                                    let dot = hsum_epi32_sse(d[m]);
-                                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
-                                }
+                            if m < m_batch {
+                                let d0 = dot_wbuf4_1col_sse41(
+                                    &w,
+                                    q_ptrs[m].add(q_base),
+                                    a_ptrs[m].add(q_base),
+                                    ones_16,
+                                );
+                                accum_col4_pd_sse41(
+                                    d0,
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
+                                );
                             }
                         }
 
-                        for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
+                        for m in 0..m_batch {
+                            let dst = out_ptrs[m].add(local_r);
+                            *dst = _mm_cvtsd_f64(acc_lo[m]) as f32;
+                            *dst.add(1) =
+                                _mm_cvtsd_f64(_mm_unpackhi_pd(acc_lo[m], acc_lo[m])) as f32;
+                            *dst.add(2) = _mm_cvtsd_f64(acc_hi[m]) as f32;
+                            *dst.add(3) =
+                                _mm_cvtsd_f64(_mm_unpackhi_pd(acc_hi[m], acc_hi[m])) as f32;
                         }
+                        local_r += 4;
+                    }
+
+                    // Tail rows (0..3).
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        let p_row = idx_base.add(r * row_bytes);
+                        let nf_row = nf_base.add(r * n_g);
+                        let mut acc = [_mm_setzero_pd(); 4];
+
+                        for gi in 0..n_g {
+                            let d = cq4_group_row_batch_sse41(
+                                p_row.add(gi * 64),
+                                &q_ptrs,
+                                &a_ptrs,
+                                m_batch,
+                                gi * 128,
+                                lut,
+                                mask_0f,
+                                ones_16,
+                            );
+                            accum_row_batch_sse41(
+                                &d,
+                                m_batch,
+                                *nf_row.add(gi),
+                                &s_ptrs,
+                                gi,
+                                &mut acc,
+                            );
+                        }
+                        store_acc_row_batch_sse41(&acc, &out_ptrs, m_batch, local_r);
+                        local_r += 1;
                     }
                 }
                 other => unreachable!("unsupported CQ bit width {other}"),
@@ -5466,62 +6439,37 @@ pub(crate) mod simd_x86 {
                 let indices = mat.indices(mmap);
                 let mut offset = 0usize;
                 while offset < m_total {
-                    match m_total - offset {
-                        1 => {
-                            qmat_vec_slice_sse41_g128_fast(
-                                indices,
-                                mat,
-                                row_start,
-                                row_count,
-                                acts[offset],
-                                outs[offset],
-                            );
-                            offset += 1;
-                        }
-                        2 => {
-                            qmat_mat_slice_sse41_g128_m::<2>(
-                                indices,
-                                mat,
-                                row_start,
-                                row_count,
-                                &acts[offset..offset + 2],
-                                &mut outs[offset..offset + 2],
-                            );
-                            offset += 2;
-                        }
-                        3 => {
-                            qmat_mat_slice_sse41_g128_m::<3>(
-                                indices,
-                                mat,
-                                row_start,
-                                row_count,
-                                &acts[offset..offset + 3],
-                                &mut outs[offset..offset + 3],
-                            );
-                            offset += 3;
-                        }
-                        4 => {
-                            qmat_mat_slice_sse41_g128_m::<4>(
-                                indices,
-                                mat,
-                                row_start,
-                                row_count,
-                                &acts[offset..offset + 4],
-                                &mut outs[offset..offset + 4],
-                            );
-                            offset += 4;
-                        }
-                        _ => {
-                            qmat_mat_slice_sse41_g128_m::<5>(
-                                indices,
-                                mat,
-                                row_start,
-                                row_count,
-                                &acts[offset..offset + 5],
-                                &mut outs[offset..offset + 5],
-                            );
-                            offset += 5;
-                        }
+                    let rem = m_total - offset;
+                    if rem == 1 {
+                        qmat_vec_slice_sse41_g128_fast(
+                            indices,
+                            mat,
+                            row_start,
+                            row_count,
+                            acts[offset],
+                            outs[offset],
+                        );
+                        offset += 1;
+                    } else if rem >= 8 {
+                        qmat_mat_slice_sse41_g128_batch::<8>(
+                            indices,
+                            mat,
+                            row_start,
+                            row_count,
+                            &acts[offset..offset + 8],
+                            &mut outs[offset..offset + 8],
+                        );
+                        offset += 8;
+                    } else {
+                        qmat_mat_slice_sse41_g128_batch::<0>(
+                            indices,
+                            mat,
+                            row_start,
+                            row_count,
+                            &acts[offset..offset + rem],
+                            &mut outs[offset..offset + rem],
+                        );
+                        offset += rem;
                     }
                 }
                 return;
@@ -8000,17 +8948,17 @@ pub(crate) mod simd_aarch64 {
     use std::arch::aarch64::{
         float32x4_t, float64x2_t, int8x16_t, int32x4_t, uint8x16_t, vabsq_f32, vadd_f32, vaddq_f32,
         vaddq_f64, vaddq_s32, vaddvq_f32, vaddvq_f64, vaddvq_s32, vandq_u8, vandq_u32, vcltzq_f32,
-        vcombine_f32, vcvt_f64_f32, vcvt_high_f64_f32, vcvtq_f32_s32, vcvtq_f64_s64, vcvtq_s32_f32,
-        vdivq_f32, vdotq_s32, vdupq_n_f32, vdupq_n_f64, vdupq_n_s32, vdupq_n_u8, vdupq_n_u32,
-        vfmaq_f32, vfmaq_f64, vget_high_f32, vget_low_f32, vget_low_s8, vget_low_s16, vget_low_s32,
-        vld1q_f32, vld1q_s8, vld1q_u8, vld2q_s8, vld4q_s8, vmaxq_f32, vmaxvq_f32, vminq_f32,
-        vmovl_high_s8, vmovl_high_s16, vmovl_high_s32, vmovl_s8, vmovl_s16, vmovl_s32,
-        vmull_high_s8, vmull_s8, vmulq_f32, vmulq_f64, vnegq_f32, vorrq_u32, vpadalq_s16,
-        vpaddq_s32, vqmovn_high_s16, vqmovn_high_s32, vqmovn_s16, vqmovn_s32, vqtbl1q_s8,
-        vreinterpretq_f32_s32, vreinterpretq_f32_u32, vreinterpretq_s8_s16, vreinterpretq_s16_s8,
-        vreinterpretq_u32_f32, vrndmq_f32, vrndnq_f32, vshlq_n_s32, vshrq_n_u8, vst1q_f32,
-        vst1q_f64, vst1q_s8, vsub_f32, vsubq_f32, vtrn1q_f32, vtrn2q_f32, vzip1q_s8, vzip1q_s16,
-        vzip2q_s8, vzip2q_s16,
+        vcombine_f32, vcvt_f32_f64, vcvt_f64_f32, vcvt_high_f32_f64, vcvt_high_f64_f32,
+        vcvtq_f32_s32, vcvtq_f64_s64, vcvtq_s32_f32, vdivq_f32, vdotq_s32, vdupq_n_f32,
+        vdupq_n_f64, vdupq_n_s32, vdupq_n_u8, vdupq_n_u32, vfmaq_f32, vfmaq_f64, vget_high_f32,
+        vget_low_f32, vget_low_s8, vget_low_s16, vget_low_s32, vld1q_f32, vld1q_s8, vld1q_u8,
+        vld2q_s8, vld4q_s8, vmaxq_f32, vmaxvq_f32, vminq_f32, vmovl_high_s8, vmovl_high_s16,
+        vmovl_high_s32, vmovl_s8, vmovl_s16, vmovl_s32, vmull_high_s8, vmull_s8, vmulq_f32,
+        vmulq_f64, vnegq_f32, vorrq_u32, vpadalq_s16, vpaddq_s32, vqmovn_high_s16, vqmovn_high_s32,
+        vqmovn_s16, vqmovn_s32, vqtbl1q_s8, vreinterpretq_f32_s32, vreinterpretq_f32_u32,
+        vreinterpretq_s8_s16, vreinterpretq_s16_s8, vreinterpretq_u32_f32, vrndmq_f32, vrndnq_f32,
+        vshlq_n_s32, vshrq_n_u8, vst1q_f32, vst1q_f64, vst1q_s8, vsub_f32, vsubq_f32, vtrn1q_f32,
+        vtrn2q_f32, vzip1q_s8, vzip1q_s16, vzip2q_s8, vzip2q_s16,
     };
 
     use super::{
@@ -9356,11 +10304,496 @@ pub(crate) mod simd_aarch64 {
         }
     }
 
-    /// Fast NEON+dotprod batched matmul for `group_size == 128` across `M` activations simultaneously
-    /// (`M` in `2..=5`), unpacking each CQ2/CQ4 weight group once per row.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn load_nf4_f64_neon(
+        nf_quad: *const f32,
+        gi: usize,
+        n_g: usize,
+        use_tiled: bool,
+    ) -> (float64x2_t, float64x2_t) {
+        // SAFETY: NEON enabled; caller verified `nf_quad` bounds.
+        unsafe {
+            let nf_f32 = if use_tiled {
+                vld1q_f32(nf_quad.add(gi * 4))
+            } else {
+                let nf_arr = [
+                    *nf_quad.add(gi),
+                    *nf_quad.add(n_g + gi),
+                    *nf_quad.add(2 * n_g + gi),
+                    *nf_quad.add(3 * n_g + gi),
+                ];
+                vld1q_f32(nf_arr.as_ptr())
+            };
+            (
+                vcvt_f64_f32(vget_low_f32(nf_f32)),
+                vcvt_high_f64_f32(nf_f32),
+            )
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn accum4_f64_preloaded_neon(
+        v0: int32x4_t,
+        v1: int32x4_t,
+        v2: int32x4_t,
+        v3: int32x4_t,
+        nf_lo: float64x2_t,
+        nf_hi: float64x2_t,
+        scale: f32,
+        acc_lo: &mut float64x2_t,
+        acc_hi: &mut float64x2_t,
+    ) {
+        let dots = vpaddq_s32(vpaddq_s32(v0, v1), vpaddq_s32(v2, v3));
+        let dots_lo = vcvtq_f64_s64(vmovl_s32(vget_low_s32(dots)));
+        let dots_hi = vcvtq_f64_s64(vmovl_high_s32(dots));
+        let scale_pd = vdupq_n_f64(f64::from(scale));
+        *acc_lo = vfmaq_f64(*acc_lo, vmulq_f64(dots_lo, nf_lo), scale_pd);
+        *acc_hi = vfmaq_f64(*acc_hi, vmulq_f64(dots_hi, nf_hi), scale_pd);
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn accum2_f64_neon(
+        v0: int32x4_t,
+        v1: int32x4_t,
+        nf_pair: float64x2_t,
+        scale: f32,
+        acc: float64x2_t,
+    ) -> float64x2_t {
+        let p01 = vpaddq_s32(v0, v1);
+        let sums = vpaddq_s32(p01, p01);
+        let dots = vcvtq_f64_s64(vmovl_s32(vget_low_s32(sums)));
+        let scale_pd = vdupq_n_f64(f64::from(scale));
+        vfmaq_f64(acc, vmulq_f64(dots, nf_pair), scale_pd)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn store4_f64_as_f32_neon(dst: *mut f32, acc_lo: float64x2_t, acc_hi: float64x2_t) {
+        // SAFETY: NEON enabled; caller verified `dst` writable for 4 `f32` elements.
+        unsafe {
+            let f32_4 = vcvt_high_f32_f64(vcvt_f32_f64(acc_lo), acc_hi);
+            vst1q_f32(dst, f32_4);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,dotprod")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq2_row1_m_dotprod<const M: usize>(
+        p_row: *const u8,
+        nf_row: *const f32,
+        q_ptrs: &[*const i8; M],
+        s_ptrs: &[*const f32; M],
+        n_g: usize,
+        lut: int8x16_t,
+        mask_03: uint8x16_t,
+        out_ptrs: &[*mut f32; M],
+        local_r: usize,
+    ) {
+        // SAFETY: NEON+dotprod enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut acc = [0.0f64; M];
+            for gi in 0..n_g {
+                let q_base = gi * 128;
+                let mut d = [vdupq_n_s32(0); M];
+
+                for half in 0..2usize {
+                    let p = vld1q_u8(p_row.add(gi * 32 + half * 16));
+                    let h_off = q_base + half * 16;
+
+                    let w0 = vqtbl1q_s8(lut, vandq_u8(p, mask_03));
+                    for m in 0..M {
+                        d[m] = vdotq_s32(d[m], w0, vld1q_s8(q_ptrs[m].add(h_off)));
+                    }
+
+                    let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(p), mask_03));
+                    for m in 0..M {
+                        d[m] = vdotq_s32(d[m], w1, vld1q_s8(q_ptrs[m].add(h_off + 32)));
+                    }
+
+                    let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(p), mask_03));
+                    for m in 0..M {
+                        d[m] = vdotq_s32(d[m], w2, vld1q_s8(q_ptrs[m].add(h_off + 64)));
+                    }
+
+                    let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(p));
+                    for m in 0..M {
+                        d[m] = vdotq_s32(d[m], w3, vld1q_s8(q_ptrs[m].add(h_off + 96)));
+                    }
+                }
+
+                let nf = f64::from(*nf_row.add(gi));
+                for m in 0..M {
+                    let dot = vaddvq_s32(d[m]);
+                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                }
+            }
+            for m in 0..M {
+                *out_ptrs[m].add(local_r) = acc[m] as f32;
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,dotprod")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq4_row1_m_dotprod<const M: usize>(
+        p_row: *const u8,
+        nf_row: *const f32,
+        q_ptrs: &[*const i8; M],
+        s_ptrs: &[*const f32; M],
+        n_g: usize,
+        lut: int8x16_t,
+        mask_0f: uint8x16_t,
+        out_ptrs: &[*mut f32; M],
+        local_r: usize,
+    ) {
+        // SAFETY: NEON+dotprod enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut acc = [0.0f64; M];
+            for gi in 0..n_g {
+                let q_base = gi * 128;
+                let mut d = [vdupq_n_s32(0); M];
+
+                for chunk in 0..4usize {
+                    let p = vld1q_u8(p_row.add(gi * 64 + chunk * 16));
+                    let c_off = q_base + chunk * 16;
+
+                    let w_ev = vqtbl1q_s8(lut, vandq_u8(p, mask_0f));
+                    for m in 0..M {
+                        d[m] = vdotq_s32(d[m], w_ev, vld1q_s8(q_ptrs[m].add(c_off)));
+                    }
+
+                    let w_od = vqtbl1q_s8(lut, vshrq_n_u8::<4>(p));
+                    for m in 0..M {
+                        d[m] = vdotq_s32(d[m], w_od, vld1q_s8(q_ptrs[m].add(c_off + 64)));
+                    }
+                }
+
+                let nf = f64::from(*nf_row.add(gi));
+                for m in 0..M {
+                    let dot = vaddvq_s32(d[m]);
+                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                }
+            }
+            for m in 0..M {
+                *out_ptrs[m].add(local_r) = acc[m] as f32;
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq2_row1_m_neon<const M: usize>(
+        p_row: *const u8,
+        nf_row: *const f32,
+        q_ptrs: &[*const i8; M],
+        s_ptrs: &[*const f32; M],
+        n_g: usize,
+        lut: int8x16_t,
+        mask_03: uint8x16_t,
+        out_ptrs: &[*mut f32; M],
+        local_r: usize,
+    ) {
+        // SAFETY: NEON enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut acc = [0.0f64; M];
+            for gi in 0..n_g {
+                let q_base = gi * 128;
+                let mut d = [vdupq_n_s32(0); M];
+
+                for half in 0..2usize {
+                    let p = vld1q_u8(p_row.add(gi * 32 + half * 16));
+                    let h_off = q_base + half * 16;
+
+                    let w0 = vqtbl1q_s8(lut, vandq_u8(p, mask_03));
+                    for m in 0..M {
+                        d[m] = dot_i8x16_neon(d[m], w0, vld1q_s8(q_ptrs[m].add(h_off)));
+                    }
+
+                    let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(p), mask_03));
+                    for m in 0..M {
+                        d[m] = dot_i8x16_neon(d[m], w1, vld1q_s8(q_ptrs[m].add(h_off + 32)));
+                    }
+
+                    let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(p), mask_03));
+                    for m in 0..M {
+                        d[m] = dot_i8x16_neon(d[m], w2, vld1q_s8(q_ptrs[m].add(h_off + 64)));
+                    }
+
+                    let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(p));
+                    for m in 0..M {
+                        d[m] = dot_i8x16_neon(d[m], w3, vld1q_s8(q_ptrs[m].add(h_off + 96)));
+                    }
+                }
+
+                let nf = f64::from(*nf_row.add(gi));
+                for m in 0..M {
+                    let dot = vaddvq_s32(d[m]);
+                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                }
+            }
+            for m in 0..M {
+                *out_ptrs[m].add(local_r) = acc[m] as f32;
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq4_row1_m_neon<const M: usize>(
+        p_row: *const u8,
+        nf_row: *const f32,
+        q_ptrs: &[*const i8; M],
+        s_ptrs: &[*const f32; M],
+        n_g: usize,
+        lut: int8x16_t,
+        mask_0f: uint8x16_t,
+        out_ptrs: &[*mut f32; M],
+        local_r: usize,
+    ) {
+        // SAFETY: NEON enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut acc = [0.0f64; M];
+            for gi in 0..n_g {
+                let q_base = gi * 128;
+                let mut d = [vdupq_n_s32(0); M];
+
+                for chunk in 0..4usize {
+                    let p = vld1q_u8(p_row.add(gi * 64 + chunk * 16));
+                    let c_off = q_base + chunk * 16;
+
+                    let w_ev = vqtbl1q_s8(lut, vandq_u8(p, mask_0f));
+                    for m in 0..M {
+                        d[m] = dot_i8x16_neon(d[m], w_ev, vld1q_s8(q_ptrs[m].add(c_off)));
+                    }
+
+                    let w_od = vqtbl1q_s8(lut, vshrq_n_u8::<4>(p));
+                    for m in 0..M {
+                        d[m] = dot_i8x16_neon(d[m], w_od, vld1q_s8(q_ptrs[m].add(c_off + 64)));
+                    }
+                }
+
+                let nf = f64::from(*nf_row.add(gi));
+                for m in 0..M {
+                    let dot = vaddvq_s32(d[m]);
+                    acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                }
+            }
+            for m in 0..M {
+                *out_ptrs[m].add(local_r) = acc[m] as f32;
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,dotprod")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq2_halfquad_m_dotprod<const M: usize>(
+        p0: *const u8,
+        p1: *const u8,
+        q_ptrs: &[*const i8; M],
+        q_base: usize,
+        lut: int8x16_t,
+        mask_03: uint8x16_t,
+    ) -> ([int32x4_t; M], [int32x4_t; M]) {
+        // SAFETY: NEON+dotprod enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut d0 = [vdupq_n_s32(0); M];
+            let mut d1 = [vdupq_n_s32(0); M];
+
+            for half in 0..2usize {
+                let b0 = vld1q_u8(p0.add(half * 16));
+                let b1 = vld1q_u8(p1.add(half * 16));
+                let h_off = q_base + half * 16;
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_03));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_03));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off));
+                    d0[m] = vdotq_s32(d0[m], w0, q);
+                    d1[m] = vdotq_s32(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b0), mask_03));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b1), mask_03));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off + 32));
+                    d0[m] = vdotq_s32(d0[m], w0, q);
+                    d1[m] = vdotq_s32(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b0), mask_03));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b1), mask_03));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off + 64));
+                    d0[m] = vdotq_s32(d0[m], w0, q);
+                    d1[m] = vdotq_s32(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b0));
+                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b1));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off + 96));
+                    d0[m] = vdotq_s32(d0[m], w0, q);
+                    d1[m] = vdotq_s32(d1[m], w1, q);
+                }
+            }
+            (d0, d1)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon,dotprod")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq4_halfquad_m_dotprod<const M: usize>(
+        p0: *const u8,
+        p1: *const u8,
+        q_ptrs: &[*const i8; M],
+        q_base: usize,
+        lut: int8x16_t,
+        mask_0f: uint8x16_t,
+    ) -> ([int32x4_t; M], [int32x4_t; M]) {
+        // SAFETY: NEON+dotprod enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut d0 = [vdupq_n_s32(0); M];
+            let mut d1 = [vdupq_n_s32(0); M];
+
+            for chunk in 0..4usize {
+                let b0 = vld1q_u8(p0.add(chunk * 16));
+                let b1 = vld1q_u8(p1.add(chunk * 16));
+                let c_off = q_base + chunk * 16;
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_0f));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_0f));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(c_off));
+                    d0[m] = vdotq_s32(d0[m], w0, q);
+                    d1[m] = vdotq_s32(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b0));
+                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b1));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(c_off + 64));
+                    d0[m] = vdotq_s32(d0[m], w0, q);
+                    d1[m] = vdotq_s32(d1[m], w1, q);
+                }
+            }
+            (d0, d1)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq2_halfquad_m_neon<const M: usize>(
+        p0: *const u8,
+        p1: *const u8,
+        q_ptrs: &[*const i8; M],
+        q_base: usize,
+        lut: int8x16_t,
+        mask_03: uint8x16_t,
+    ) -> ([int32x4_t; M], [int32x4_t; M]) {
+        // SAFETY: NEON enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut d0 = [vdupq_n_s32(0); M];
+            let mut d1 = [vdupq_n_s32(0); M];
+
+            for half in 0..2usize {
+                let b0 = vld1q_u8(p0.add(half * 16));
+                let b1 = vld1q_u8(p1.add(half * 16));
+                let h_off = q_base + half * 16;
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_03));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_03));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off));
+                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b0), mask_03));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b1), mask_03));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off + 32));
+                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b0), mask_03));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b1), mask_03));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off + 64));
+                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b0));
+                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b1));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(h_off + 96));
+                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                }
+            }
+            (d0, d1)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn cq4_halfquad_m_neon<const M: usize>(
+        p0: *const u8,
+        p1: *const u8,
+        q_ptrs: &[*const i8; M],
+        q_base: usize,
+        lut: int8x16_t,
+        mask_0f: uint8x16_t,
+    ) -> ([int32x4_t; M], [int32x4_t; M]) {
+        // SAFETY: NEON enabled; caller verified all pointer bounds.
+        unsafe {
+            let mut d0 = [vdupq_n_s32(0); M];
+            let mut d1 = [vdupq_n_s32(0); M];
+
+            for chunk in 0..4usize {
+                let b0 = vld1q_u8(p0.add(chunk * 16));
+                let b1 = vld1q_u8(p1.add(chunk * 16));
+                let c_off = q_base + chunk * 16;
+
+                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_0f));
+                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_0f));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(c_off));
+                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                }
+
+                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b0));
+                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b1));
+                for m in 0..M {
+                    let q = vld1q_s8(q_ptrs[m].add(c_off + 64));
+                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                }
+            }
+            (d0, d1)
+        }
+    }
+
+    /// 4-row × `M`-col NEON+dotprod batched matmul for `group_size == 128` (`M` in `2..=4`),
+    /// reusing each activation load across 4 output rows, unpacking weights once across `M`
+    /// columns, sharing `nf_tiled4` across all `M` columns, and accumulating in SIMD `float64x2_t`.
     #[target_feature(enable = "neon,dotprod")]
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    unsafe fn qmat_mat_slice_dotprod_g128_m<const M: usize>(
+    unsafe fn qmat_mat_slice_dotprod_g128_4xm<const M: usize>(
         indices: &[u8],
         mat: &QMat,
         row_start: usize,
@@ -9386,12 +10819,20 @@ pub(crate) mod simd_aarch64 {
             assert!(acts[m].scales.len() >= n_g);
             assert!(outs[m].len() >= row_count);
         }
+
+        let use_tiled = mat.nf_tiled4.len() >= (row_end / 4) * n_g * 4;
+        let lead = if use_tiled {
+            ((4 - (row_start % 4)) % 4).min(row_count)
+        } else {
+            0
+        };
 
         // SAFETY: NEON+dotprod enabled; all pointer bounds verified above.
         unsafe {
             let lut = vld1q_s8(mat.table.as_ptr());
             let idx_base = indices.as_ptr();
             let nf_base = mat.nf.as_ptr();
+            let nf_tiled_base = mat.nf_tiled4.as_ptr();
 
             let mut s_ptrs = [std::ptr::null::<f32>(); M];
             let mut out_ptrs = [std::ptr::null_mut::<f32>(); M];
@@ -9407,52 +10848,140 @@ pub(crate) mod simd_aarch64 {
                         q_ptrs[m] = acts[m].q_cq2.as_ptr();
                     }
                     let mask_03 = vdupq_n_u8(0x03);
+                    let mut local_r = 0usize;
 
-                    for local_r in 0..row_count {
+                    while local_r < lead {
                         let r = row_start + local_r;
-                        let p_row = idx_base.add(r * row_bytes);
-                        let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
+                        cq2_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
 
                         for gi in 0..n_g {
                             let q_base = gi * 128;
-                            let mut d = [vdupq_n_s32(0); M];
+                            let p_off = gi * 32;
+                            let mut d0 = [vdupq_n_s32(0); M];
+                            let mut d1 = [vdupq_n_s32(0); M];
+                            let mut d2 = [vdupq_n_s32(0); M];
+                            let mut d3 = [vdupq_n_s32(0); M];
 
                             for half in 0..2usize {
-                                let p = vld1q_u8(p_row.add(gi * 32 + half * 16));
+                                let off = p_off + half * 16;
+                                let b0 = vld1q_u8(p0.add(off));
+                                let b1 = vld1q_u8(p1.add(off));
+                                let b2 = vld1q_u8(p2.add(off));
+                                let b3 = vld1q_u8(p3.add(off));
                                 let h_off = q_base + half * 16;
 
-                                let w0 = vqtbl1q_s8(lut, vandq_u8(p, mask_03));
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_03));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_03));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(b2, mask_03));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(b3, mask_03));
                                 for m in 0..M {
-                                    d[m] = vdotq_s32(d[m], w0, vld1q_s8(q_ptrs[m].add(h_off)));
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off));
+                                    d0[m] = vdotq_s32(d0[m], w0, q);
+                                    d1[m] = vdotq_s32(d1[m], w1, q);
+                                    d2[m] = vdotq_s32(d2[m], w2, q);
+                                    d3[m] = vdotq_s32(d3[m], w3, q);
                                 }
 
-                                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(p), mask_03));
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b0), mask_03));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b1), mask_03));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b2), mask_03));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b3), mask_03));
                                 for m in 0..M {
-                                    d[m] = vdotq_s32(d[m], w1, vld1q_s8(q_ptrs[m].add(h_off + 32)));
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off + 32));
+                                    d0[m] = vdotq_s32(d0[m], w0, q);
+                                    d1[m] = vdotq_s32(d1[m], w1, q);
+                                    d2[m] = vdotq_s32(d2[m], w2, q);
+                                    d3[m] = vdotq_s32(d3[m], w3, q);
                                 }
 
-                                let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(p), mask_03));
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b0), mask_03));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b1), mask_03));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b2), mask_03));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b3), mask_03));
                                 for m in 0..M {
-                                    d[m] = vdotq_s32(d[m], w2, vld1q_s8(q_ptrs[m].add(h_off + 64)));
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off + 64));
+                                    d0[m] = vdotq_s32(d0[m], w0, q);
+                                    d1[m] = vdotq_s32(d1[m], w1, q);
+                                    d2[m] = vdotq_s32(d2[m], w2, q);
+                                    d3[m] = vdotq_s32(d3[m], w3, q);
                                 }
 
-                                let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(p));
+                                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b0));
+                                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b1));
+                                let w2 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b2));
+                                let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b3));
                                 for m in 0..M {
-                                    d[m] = vdotq_s32(d[m], w3, vld1q_s8(q_ptrs[m].add(h_off + 96)));
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off + 96));
+                                    d0[m] = vdotq_s32(d0[m], w0, q);
+                                    d1[m] = vdotq_s32(d1[m], w1, q);
+                                    d2[m] = vdotq_s32(d2[m], w2, q);
+                                    d3[m] = vdotq_s32(d3[m], w3, q);
                                 }
                             }
 
-                            let nf = f64::from(*nf_row.add(gi));
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
                             for m in 0..M {
-                                let dot = vaddvq_s32(d[m]);
-                                acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                                accum4_f64_preloaded_neon(
+                                    d0[m],
+                                    d1[m],
+                                    d2[m],
+                                    d3[m],
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
+                                );
                             }
                         }
 
                         for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
                         }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq2_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
                     }
                 }
                 4 => {
@@ -9461,43 +10990,116 @@ pub(crate) mod simd_aarch64 {
                         q_ptrs[m] = acts[m].q_cq4.as_ptr();
                     }
                     let mask_0f = vdupq_n_u8(0x0F);
+                    let mut local_r = 0usize;
 
-                    for local_r in 0..row_count {
+                    while local_r < lead {
                         let r = row_start + local_r;
-                        let p_row = idx_base.add(r * row_bytes);
-                        let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
+                        cq4_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
 
                         for gi in 0..n_g {
                             let q_base = gi * 128;
-                            let mut d = [vdupq_n_s32(0); M];
+                            let p_off = gi * 64;
+                            let mut d0 = [vdupq_n_s32(0); M];
+                            let mut d1 = [vdupq_n_s32(0); M];
+                            let mut d2 = [vdupq_n_s32(0); M];
+                            let mut d3 = [vdupq_n_s32(0); M];
 
                             for chunk in 0..4usize {
-                                let p = vld1q_u8(p_row.add(gi * 64 + chunk * 16));
+                                let off = p_off + chunk * 16;
+                                let b0 = vld1q_u8(p0.add(off));
+                                let b1 = vld1q_u8(p1.add(off));
+                                let b2 = vld1q_u8(p2.add(off));
+                                let b3 = vld1q_u8(p3.add(off));
                                 let c_off = q_base + chunk * 16;
 
-                                let w_ev = vqtbl1q_s8(lut, vandq_u8(p, mask_0f));
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_0f));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_0f));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(b2, mask_0f));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(b3, mask_0f));
                                 for m in 0..M {
-                                    d[m] = vdotq_s32(d[m], w_ev, vld1q_s8(q_ptrs[m].add(c_off)));
+                                    let q = vld1q_s8(q_ptrs[m].add(c_off));
+                                    d0[m] = vdotq_s32(d0[m], w0, q);
+                                    d1[m] = vdotq_s32(d1[m], w1, q);
+                                    d2[m] = vdotq_s32(d2[m], w2, q);
+                                    d3[m] = vdotq_s32(d3[m], w3, q);
                                 }
 
-                                let w_od = vqtbl1q_s8(lut, vshrq_n_u8::<4>(p));
+                                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b0));
+                                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b1));
+                                let w2 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b2));
+                                let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b3));
                                 for m in 0..M {
-                                    d[m] =
-                                        vdotq_s32(d[m], w_od, vld1q_s8(q_ptrs[m].add(c_off + 64)));
+                                    let q = vld1q_s8(q_ptrs[m].add(c_off + 64));
+                                    d0[m] = vdotq_s32(d0[m], w0, q);
+                                    d1[m] = vdotq_s32(d1[m], w1, q);
+                                    d2[m] = vdotq_s32(d2[m], w2, q);
+                                    d3[m] = vdotq_s32(d3[m], w3, q);
                                 }
                             }
 
-                            let nf = f64::from(*nf_row.add(gi));
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
                             for m in 0..M {
-                                let dot = vaddvq_s32(d[m]);
-                                acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                                accum4_f64_preloaded_neon(
+                                    d0[m],
+                                    d1[m],
+                                    d2[m],
+                                    d3[m],
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
+                                );
                             }
                         }
 
                         for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
                         }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq4_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
                     }
                 }
                 other => unreachable!("unsupported CQ bit width {other}"),
@@ -9505,11 +11107,13 @@ pub(crate) mod simd_aarch64 {
         }
     }
 
-    /// Fast baseline NEON batched matmul for `group_size == 128` across `M` activations
-    /// simultaneously (`M` in `2..=5`), unpacking each CQ2/CQ4 weight group once per row.
-    #[target_feature(enable = "neon")]
+    /// 4-row (paired 2×`M` half-quads) NEON+dotprod batched matmul for `group_size == 128`
+    /// (`M` in `5..=8`): keeps all `2 * M <= 16` integer dot accumulators live in `v0..v31`
+    /// without spilling, unpacks every weight row once across all `M` columns, shares `nf_tiled4`
+    /// across all 4 rows × `M` columns, and accumulates directly in SIMD `float64x2_t`.
+    #[target_feature(enable = "neon,dotprod")]
     #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
-    unsafe fn qmat_mat_slice_neon_g128_m<const M: usize>(
+    unsafe fn qmat_mat_slice_dotprod_g128_2xm<const M: usize>(
         indices: &[u8],
         mat: &QMat,
         row_start: usize,
@@ -9536,11 +11140,19 @@ pub(crate) mod simd_aarch64 {
             assert!(outs[m].len() >= row_count);
         }
 
-        // SAFETY: NEON enabled; all pointer bounds verified above.
+        let use_tiled = mat.nf_tiled4.len() >= (row_end / 4) * n_g * 4;
+        let lead = if use_tiled {
+            ((4 - (row_start % 4)) % 4).min(row_count)
+        } else {
+            0
+        };
+
+        // SAFETY: NEON+dotprod enabled; all pointer bounds verified above.
         unsafe {
             let lut = vld1q_s8(mat.table.as_ptr());
             let idx_base = indices.as_ptr();
             let nf_base = mat.nf.as_ptr();
+            let nf_tiled_base = mat.nf_tiled4.as_ptr();
 
             let mut s_ptrs = [std::ptr::null::<f32>(); M];
             let mut out_ptrs = [std::ptr::null_mut::<f32>(); M];
@@ -9556,64 +11168,101 @@ pub(crate) mod simd_aarch64 {
                         q_ptrs[m] = acts[m].q_cq2.as_ptr();
                     }
                     let mask_03 = vdupq_n_u8(0x03);
+                    let mut local_r = 0usize;
 
-                    for local_r in 0..row_count {
+                    while local_r < lead {
                         let r = row_start + local_r;
-                        let p_row = idx_base.add(r * row_bytes);
-                        let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
+                        cq2_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
 
                         for gi in 0..n_g {
                             let q_base = gi * 128;
-                            let mut d = [vdupq_n_s32(0); M];
+                            let p_off = gi * 32;
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
 
-                            for half in 0..2usize {
-                                let p = vld1q_u8(p_row.add(gi * 32 + half * 16));
-                                let h_off = q_base + half * 16;
-
-                                let w0 = vqtbl1q_s8(lut, vandq_u8(p, mask_03));
-                                for m in 0..M {
-                                    d[m] = dot_i8x16_neon(d[m], w0, vld1q_s8(q_ptrs[m].add(h_off)));
-                                }
-
-                                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(p), mask_03));
-                                for m in 0..M {
-                                    d[m] = dot_i8x16_neon(
-                                        d[m],
-                                        w1,
-                                        vld1q_s8(q_ptrs[m].add(h_off + 32)),
-                                    );
-                                }
-
-                                let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(p), mask_03));
-                                for m in 0..M {
-                                    d[m] = dot_i8x16_neon(
-                                        d[m],
-                                        w2,
-                                        vld1q_s8(q_ptrs[m].add(h_off + 64)),
-                                    );
-                                }
-
-                                let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(p));
-                                for m in 0..M {
-                                    d[m] = dot_i8x16_neon(
-                                        d[m],
-                                        w3,
-                                        vld1q_s8(q_ptrs[m].add(h_off + 96)),
-                                    );
-                                }
+                            let (d0, d1) = cq2_halfquad_m_dotprod(
+                                p0.add(p_off),
+                                p1.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_03,
+                            );
+                            for m in 0..M {
+                                acc_lo[m] = accum2_f64_neon(
+                                    d0[m],
+                                    d1[m],
+                                    nf_lo,
+                                    *s_ptrs[m].add(gi),
+                                    acc_lo[m],
+                                );
                             }
 
-                            let nf = f64::from(*nf_row.add(gi));
+                            let (d2, d3) = cq2_halfquad_m_dotprod(
+                                p2.add(p_off),
+                                p3.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_03,
+                            );
                             for m in 0..M {
-                                let dot = vaddvq_s32(d[m]);
-                                acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                                acc_hi[m] = accum2_f64_neon(
+                                    d2[m],
+                                    d3[m],
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    acc_hi[m],
+                                );
                             }
                         }
 
                         for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
                         }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq2_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
                     }
                 }
                 4 => {
@@ -9622,47 +11271,686 @@ pub(crate) mod simd_aarch64 {
                         q_ptrs[m] = acts[m].q_cq4.as_ptr();
                     }
                     let mask_0f = vdupq_n_u8(0x0F);
+                    let mut local_r = 0usize;
 
-                    for local_r in 0..row_count {
+                    while local_r < lead {
                         let r = row_start + local_r;
-                        let p_row = idx_base.add(r * row_bytes);
-                        let nf_row = nf_base.add(r * n_g);
-                        let mut acc = [0.0f64; M];
+                        cq4_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
 
                         for gi in 0..n_g {
                             let q_base = gi * 128;
-                            let mut d = [vdupq_n_s32(0); M];
+                            let p_off = gi * 64;
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
 
-                            for chunk in 0..4usize {
-                                let p = vld1q_u8(p_row.add(gi * 64 + chunk * 16));
-                                let c_off = q_base + chunk * 16;
-
-                                let w_ev = vqtbl1q_s8(lut, vandq_u8(p, mask_0f));
-                                for m in 0..M {
-                                    d[m] =
-                                        dot_i8x16_neon(d[m], w_ev, vld1q_s8(q_ptrs[m].add(c_off)));
-                                }
-
-                                let w_od = vqtbl1q_s8(lut, vshrq_n_u8::<4>(p));
-                                for m in 0..M {
-                                    d[m] = dot_i8x16_neon(
-                                        d[m],
-                                        w_od,
-                                        vld1q_s8(q_ptrs[m].add(c_off + 64)),
-                                    );
-                                }
+                            let (d0, d1) = cq4_halfquad_m_dotprod(
+                                p0.add(p_off),
+                                p1.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_0f,
+                            );
+                            for m in 0..M {
+                                acc_lo[m] = accum2_f64_neon(
+                                    d0[m],
+                                    d1[m],
+                                    nf_lo,
+                                    *s_ptrs[m].add(gi),
+                                    acc_lo[m],
+                                );
                             }
 
-                            let nf = f64::from(*nf_row.add(gi));
+                            let (d2, d3) = cq4_halfquad_m_dotprod(
+                                p2.add(p_off),
+                                p3.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_0f,
+                            );
                             for m in 0..M {
-                                let dot = vaddvq_s32(d[m]);
-                                acc[m] += f64::from(dot) * nf * f64::from(*s_ptrs[m].add(gi));
+                                acc_hi[m] = accum2_f64_neon(
+                                    d2[m],
+                                    d3[m],
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    acc_hi[m],
+                                );
                             }
                         }
 
                         for m in 0..M {
-                            *out_ptrs[m].add(local_r) = acc[m] as f32;
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
                         }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq4_row1_m_dotprod(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+                }
+                other => unreachable!("unsupported CQ bit width {other}"),
+            }
+        }
+    }
+
+    /// 4-row × `M`-col baseline NEON batched matmul for `group_size == 128` (`M` in `2..=4`),
+    /// reusing each activation load across 4 output rows, unpacking weights once across `M`
+    /// columns, sharing `nf_tiled4` across all `M` columns, and accumulating in SIMD `float64x2_t`.
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+    unsafe fn qmat_mat_slice_neon_g128_4xm<const M: usize>(
+        indices: &[u8],
+        mat: &QMat,
+        row_start: usize,
+        row_count: usize,
+        acts: &[&QuantizedActivation],
+        outs: &mut [&mut [f32]],
+    ) {
+        assert_eq!(acts.len(), M);
+        assert_eq!(outs.len(), M);
+
+        let n_g = mat.n_groups;
+        let in_pad = n_g * 128;
+        let row_bytes = mat.row_bytes;
+        let row_end = row_start
+            .checked_add(row_count)
+            .expect("qmat_mat_slice row range overflow");
+        assert!(row_end <= mat.rows);
+        assert!(row_bytes >= n_g * ((128 * usize::from(mat.bits)) / 8));
+        assert!(indices.len() >= row_end * row_bytes);
+        assert!(mat.nf.len() >= row_end * n_g);
+        for m in 0..M {
+            assert!(acts[m].has_deinterleaved_g128(in_pad));
+            assert!(acts[m].scales.len() >= n_g);
+            assert!(outs[m].len() >= row_count);
+        }
+
+        let use_tiled = mat.nf_tiled4.len() >= (row_end / 4) * n_g * 4;
+        let lead = if use_tiled {
+            ((4 - (row_start % 4)) % 4).min(row_count)
+        } else {
+            0
+        };
+
+        // SAFETY: NEON enabled; all pointer bounds verified above.
+        unsafe {
+            let lut = vld1q_s8(mat.table.as_ptr());
+            let idx_base = indices.as_ptr();
+            let nf_base = mat.nf.as_ptr();
+            let nf_tiled_base = mat.nf_tiled4.as_ptr();
+
+            let mut s_ptrs = [std::ptr::null::<f32>(); M];
+            let mut out_ptrs = [std::ptr::null_mut::<f32>(); M];
+            for m in 0..M {
+                s_ptrs[m] = acts[m].scales.as_ptr();
+                out_ptrs[m] = outs[m].as_mut_ptr();
+            }
+
+            match mat.bits {
+                2 => {
+                    let mut q_ptrs = [std::ptr::null::<i8>(); M];
+                    for m in 0..M {
+                        q_ptrs[m] = acts[m].q_cq2.as_ptr();
+                    }
+                    let mask_03 = vdupq_n_u8(0x03);
+                    let mut local_r = 0usize;
+
+                    while local_r < lead {
+                        let r = row_start + local_r;
+                        cq2_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
+
+                        for gi in 0..n_g {
+                            let q_base = gi * 128;
+                            let p_off = gi * 32;
+                            let mut d0 = [vdupq_n_s32(0); M];
+                            let mut d1 = [vdupq_n_s32(0); M];
+                            let mut d2 = [vdupq_n_s32(0); M];
+                            let mut d3 = [vdupq_n_s32(0); M];
+
+                            for half in 0..2usize {
+                                let off = p_off + half * 16;
+                                let b0 = vld1q_u8(p0.add(off));
+                                let b1 = vld1q_u8(p1.add(off));
+                                let b2 = vld1q_u8(p2.add(off));
+                                let b3 = vld1q_u8(p3.add(off));
+                                let h_off = q_base + half * 16;
+
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_03));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_03));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(b2, mask_03));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(b3, mask_03));
+                                for m in 0..M {
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off));
+                                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                                    d2[m] = dot_i8x16_neon(d2[m], w2, q);
+                                    d3[m] = dot_i8x16_neon(d3[m], w3, q);
+                                }
+
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b0), mask_03));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b1), mask_03));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b2), mask_03));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<2>(b3), mask_03));
+                                for m in 0..M {
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off + 32));
+                                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                                    d2[m] = dot_i8x16_neon(d2[m], w2, q);
+                                    d3[m] = dot_i8x16_neon(d3[m], w3, q);
+                                }
+
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b0), mask_03));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b1), mask_03));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b2), mask_03));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(vshrq_n_u8::<4>(b3), mask_03));
+                                for m in 0..M {
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off + 64));
+                                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                                    d2[m] = dot_i8x16_neon(d2[m], w2, q);
+                                    d3[m] = dot_i8x16_neon(d3[m], w3, q);
+                                }
+
+                                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b0));
+                                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b1));
+                                let w2 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b2));
+                                let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<6>(b3));
+                                for m in 0..M {
+                                    let q = vld1q_s8(q_ptrs[m].add(h_off + 96));
+                                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                                    d2[m] = dot_i8x16_neon(d2[m], w2, q);
+                                    d3[m] = dot_i8x16_neon(d3[m], w3, q);
+                                }
+                            }
+
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
+                            for m in 0..M {
+                                accum4_f64_preloaded_neon(
+                                    d0[m],
+                                    d1[m],
+                                    d2[m],
+                                    d3[m],
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
+                                );
+                            }
+                        }
+
+                        for m in 0..M {
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
+                        }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq2_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+                }
+                4 => {
+                    let mut q_ptrs = [std::ptr::null::<i8>(); M];
+                    for m in 0..M {
+                        q_ptrs[m] = acts[m].q_cq4.as_ptr();
+                    }
+                    let mask_0f = vdupq_n_u8(0x0F);
+                    let mut local_r = 0usize;
+
+                    while local_r < lead {
+                        let r = row_start + local_r;
+                        cq4_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
+
+                        for gi in 0..n_g {
+                            let q_base = gi * 128;
+                            let p_off = gi * 64;
+                            let mut d0 = [vdupq_n_s32(0); M];
+                            let mut d1 = [vdupq_n_s32(0); M];
+                            let mut d2 = [vdupq_n_s32(0); M];
+                            let mut d3 = [vdupq_n_s32(0); M];
+
+                            for chunk in 0..4usize {
+                                let off = p_off + chunk * 16;
+                                let b0 = vld1q_u8(p0.add(off));
+                                let b1 = vld1q_u8(p1.add(off));
+                                let b2 = vld1q_u8(p2.add(off));
+                                let b3 = vld1q_u8(p3.add(off));
+                                let c_off = q_base + chunk * 16;
+
+                                let w0 = vqtbl1q_s8(lut, vandq_u8(b0, mask_0f));
+                                let w1 = vqtbl1q_s8(lut, vandq_u8(b1, mask_0f));
+                                let w2 = vqtbl1q_s8(lut, vandq_u8(b2, mask_0f));
+                                let w3 = vqtbl1q_s8(lut, vandq_u8(b3, mask_0f));
+                                for m in 0..M {
+                                    let q = vld1q_s8(q_ptrs[m].add(c_off));
+                                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                                    d2[m] = dot_i8x16_neon(d2[m], w2, q);
+                                    d3[m] = dot_i8x16_neon(d3[m], w3, q);
+                                }
+
+                                let w0 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b0));
+                                let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b1));
+                                let w2 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b2));
+                                let w3 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(b3));
+                                for m in 0..M {
+                                    let q = vld1q_s8(q_ptrs[m].add(c_off + 64));
+                                    d0[m] = dot_i8x16_neon(d0[m], w0, q);
+                                    d1[m] = dot_i8x16_neon(d1[m], w1, q);
+                                    d2[m] = dot_i8x16_neon(d2[m], w2, q);
+                                    d3[m] = dot_i8x16_neon(d3[m], w3, q);
+                                }
+                            }
+
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
+                            for m in 0..M {
+                                accum4_f64_preloaded_neon(
+                                    d0[m],
+                                    d1[m],
+                                    d2[m],
+                                    d3[m],
+                                    nf_lo,
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    &mut acc_lo[m],
+                                    &mut acc_hi[m],
+                                );
+                            }
+                        }
+
+                        for m in 0..M {
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
+                        }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq4_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+                }
+                other => unreachable!("unsupported CQ bit width {other}"),
+            }
+        }
+    }
+
+    /// 4-row (paired 2×`M` half-quads) baseline NEON batched matmul for `group_size == 128`
+    /// (`M` in `5..=8`): keeps all `2 * M <= 16` integer dot accumulators live in `v0..v31`
+    /// without spilling, unpacks every weight row once across all `M` columns, shares `nf_tiled4`
+    /// across all 4 rows × `M` columns, and accumulates directly in SIMD `float64x2_t`.
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+    unsafe fn qmat_mat_slice_neon_g128_2xm<const M: usize>(
+        indices: &[u8],
+        mat: &QMat,
+        row_start: usize,
+        row_count: usize,
+        acts: &[&QuantizedActivation],
+        outs: &mut [&mut [f32]],
+    ) {
+        assert_eq!(acts.len(), M);
+        assert_eq!(outs.len(), M);
+
+        let n_g = mat.n_groups;
+        let in_pad = n_g * 128;
+        let row_bytes = mat.row_bytes;
+        let row_end = row_start
+            .checked_add(row_count)
+            .expect("qmat_mat_slice row range overflow");
+        assert!(row_end <= mat.rows);
+        assert!(row_bytes >= n_g * ((128 * usize::from(mat.bits)) / 8));
+        assert!(indices.len() >= row_end * row_bytes);
+        assert!(mat.nf.len() >= row_end * n_g);
+        for m in 0..M {
+            assert!(acts[m].has_deinterleaved_g128(in_pad));
+            assert!(acts[m].scales.len() >= n_g);
+            assert!(outs[m].len() >= row_count);
+        }
+
+        let use_tiled = mat.nf_tiled4.len() >= (row_end / 4) * n_g * 4;
+        let lead = if use_tiled {
+            ((4 - (row_start % 4)) % 4).min(row_count)
+        } else {
+            0
+        };
+
+        // SAFETY: NEON enabled; all pointer bounds verified above.
+        unsafe {
+            let lut = vld1q_s8(mat.table.as_ptr());
+            let idx_base = indices.as_ptr();
+            let nf_base = mat.nf.as_ptr();
+            let nf_tiled_base = mat.nf_tiled4.as_ptr();
+
+            let mut s_ptrs = [std::ptr::null::<f32>(); M];
+            let mut out_ptrs = [std::ptr::null_mut::<f32>(); M];
+            for m in 0..M {
+                s_ptrs[m] = acts[m].scales.as_ptr();
+                out_ptrs[m] = outs[m].as_mut_ptr();
+            }
+
+            match mat.bits {
+                2 => {
+                    let mut q_ptrs = [std::ptr::null::<i8>(); M];
+                    for m in 0..M {
+                        q_ptrs[m] = acts[m].q_cq2.as_ptr();
+                    }
+                    let mask_03 = vdupq_n_u8(0x03);
+                    let mut local_r = 0usize;
+
+                    while local_r < lead {
+                        let r = row_start + local_r;
+                        cq2_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
+
+                        for gi in 0..n_g {
+                            let q_base = gi * 128;
+                            let p_off = gi * 32;
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
+
+                            let (d0, d1) = cq2_halfquad_m_neon(
+                                p0.add(p_off),
+                                p1.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_03,
+                            );
+                            for m in 0..M {
+                                acc_lo[m] = accum2_f64_neon(
+                                    d0[m],
+                                    d1[m],
+                                    nf_lo,
+                                    *s_ptrs[m].add(gi),
+                                    acc_lo[m],
+                                );
+                            }
+
+                            let (d2, d3) = cq2_halfquad_m_neon(
+                                p2.add(p_off),
+                                p3.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_03,
+                            );
+                            for m in 0..M {
+                                acc_hi[m] = accum2_f64_neon(
+                                    d2[m],
+                                    d3[m],
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    acc_hi[m],
+                                );
+                            }
+                        }
+
+                        for m in 0..M {
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
+                        }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq2_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_03,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+                }
+                4 => {
+                    let mut q_ptrs = [std::ptr::null::<i8>(); M];
+                    for m in 0..M {
+                        q_ptrs[m] = acts[m].q_cq4.as_ptr();
+                    }
+                    let mask_0f = vdupq_n_u8(0x0F);
+                    let mut local_r = 0usize;
+
+                    while local_r < lead {
+                        let r = row_start + local_r;
+                        cq4_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
+                    }
+
+                    while local_r + 4 <= row_count {
+                        let r0 = row_start + local_r;
+                        let p0 = idx_base.add(r0 * row_bytes);
+                        let p1 = p0.add(row_bytes);
+                        let p2 = p1.add(row_bytes);
+                        let p3 = p2.add(row_bytes);
+                        let nf_quad = if use_tiled {
+                            nf_tiled_base.add((r0 / 4) * n_g * 4)
+                        } else {
+                            nf_base.add(r0 * n_g)
+                        };
+
+                        let mut acc_lo = [vdupq_n_f64(0.0); M];
+                        let mut acc_hi = [vdupq_n_f64(0.0); M];
+
+                        for gi in 0..n_g {
+                            let q_base = gi * 128;
+                            let p_off = gi * 64;
+                            let (nf_lo, nf_hi) = load_nf4_f64_neon(nf_quad, gi, n_g, use_tiled);
+
+                            let (d0, d1) = cq4_halfquad_m_neon(
+                                p0.add(p_off),
+                                p1.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_0f,
+                            );
+                            for m in 0..M {
+                                acc_lo[m] = accum2_f64_neon(
+                                    d0[m],
+                                    d1[m],
+                                    nf_lo,
+                                    *s_ptrs[m].add(gi),
+                                    acc_lo[m],
+                                );
+                            }
+
+                            let (d2, d3) = cq4_halfquad_m_neon(
+                                p2.add(p_off),
+                                p3.add(p_off),
+                                &q_ptrs,
+                                q_base,
+                                lut,
+                                mask_0f,
+                            );
+                            for m in 0..M {
+                                acc_hi[m] = accum2_f64_neon(
+                                    d2[m],
+                                    d3[m],
+                                    nf_hi,
+                                    *s_ptrs[m].add(gi),
+                                    acc_hi[m],
+                                );
+                            }
+                        }
+
+                        for m in 0..M {
+                            store4_f64_as_f32_neon(out_ptrs[m].add(local_r), acc_lo[m], acc_hi[m]);
+                        }
+                        local_r += 4;
+                    }
+
+                    while local_r < row_count {
+                        let r = row_start + local_r;
+                        cq4_row1_m_neon(
+                            idx_base.add(r * row_bytes),
+                            nf_base.add(r * n_g),
+                            &q_ptrs,
+                            &s_ptrs,
+                            n_g,
+                            lut,
+                            mask_0f,
+                            &out_ptrs,
+                            local_r,
+                        );
+                        local_r += 1;
                     }
                 }
                 other => unreachable!("unsupported CQ bit width {other}"),
@@ -9671,6 +11959,7 @@ pub(crate) mod simd_aarch64 {
     }
 
     #[target_feature(enable = "neon,dotprod")]
+    #[allow(clippy::too_many_lines)]
     pub unsafe fn qmat_mat_slice_dotprod(
         mmap: &[u8],
         mat: &QMat,
@@ -9709,7 +11998,7 @@ pub(crate) mod simd_aarch64 {
                             offset += 1;
                         }
                         2 => {
-                            qmat_mat_slice_dotprod_g128_m::<2>(
+                            qmat_mat_slice_dotprod_g128_4xm::<2>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9720,7 +12009,7 @@ pub(crate) mod simd_aarch64 {
                             offset += 2;
                         }
                         3 => {
-                            qmat_mat_slice_dotprod_g128_m::<3>(
+                            qmat_mat_slice_dotprod_g128_4xm::<3>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9731,7 +12020,7 @@ pub(crate) mod simd_aarch64 {
                             offset += 3;
                         }
                         4 => {
-                            qmat_mat_slice_dotprod_g128_m::<4>(
+                            qmat_mat_slice_dotprod_g128_4xm::<4>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9741,8 +12030,8 @@ pub(crate) mod simd_aarch64 {
                             );
                             offset += 4;
                         }
-                        _ => {
-                            qmat_mat_slice_dotprod_g128_m::<5>(
+                        5 => {
+                            qmat_mat_slice_dotprod_g128_2xm::<5>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9751,6 +12040,39 @@ pub(crate) mod simd_aarch64 {
                                 &mut outs[offset..offset + 5],
                             );
                             offset += 5;
+                        }
+                        6 => {
+                            qmat_mat_slice_dotprod_g128_2xm::<6>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 6],
+                                &mut outs[offset..offset + 6],
+                            );
+                            offset += 6;
+                        }
+                        7 => {
+                            qmat_mat_slice_dotprod_g128_2xm::<7>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 7],
+                                &mut outs[offset..offset + 7],
+                            );
+                            offset += 7;
+                        }
+                        _ => {
+                            qmat_mat_slice_dotprod_g128_2xm::<8>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 8],
+                                &mut outs[offset..offset + 8],
+                            );
+                            offset += 8;
                         }
                     }
                 }
@@ -9764,6 +12086,7 @@ pub(crate) mod simd_aarch64 {
     }
 
     #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_lines)]
     pub unsafe fn qmat_mat_slice_neon(
         mmap: &[u8],
         mat: &QMat,
@@ -9802,7 +12125,7 @@ pub(crate) mod simd_aarch64 {
                             offset += 1;
                         }
                         2 => {
-                            qmat_mat_slice_neon_g128_m::<2>(
+                            qmat_mat_slice_neon_g128_4xm::<2>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9813,7 +12136,7 @@ pub(crate) mod simd_aarch64 {
                             offset += 2;
                         }
                         3 => {
-                            qmat_mat_slice_neon_g128_m::<3>(
+                            qmat_mat_slice_neon_g128_4xm::<3>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9824,7 +12147,7 @@ pub(crate) mod simd_aarch64 {
                             offset += 3;
                         }
                         4 => {
-                            qmat_mat_slice_neon_g128_m::<4>(
+                            qmat_mat_slice_neon_g128_4xm::<4>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9834,8 +12157,8 @@ pub(crate) mod simd_aarch64 {
                             );
                             offset += 4;
                         }
-                        _ => {
-                            qmat_mat_slice_neon_g128_m::<5>(
+                        5 => {
+                            qmat_mat_slice_neon_g128_2xm::<5>(
                                 indices,
                                 mat,
                                 row_start,
@@ -9844,6 +12167,39 @@ pub(crate) mod simd_aarch64 {
                                 &mut outs[offset..offset + 5],
                             );
                             offset += 5;
+                        }
+                        6 => {
+                            qmat_mat_slice_neon_g128_2xm::<6>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 6],
+                                &mut outs[offset..offset + 6],
+                            );
+                            offset += 6;
+                        }
+                        7 => {
+                            qmat_mat_slice_neon_g128_2xm::<7>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 7],
+                                &mut outs[offset..offset + 7],
+                            );
+                            offset += 7;
+                        }
+                        _ => {
+                            qmat_mat_slice_neon_g128_2xm::<8>(
+                                indices,
+                                mat,
+                                row_start,
+                                row_count,
+                                &acts[offset..offset + 8],
+                                &mut outs[offset..offset + 8],
+                            );
+                            offset += 8;
                         }
                     }
                 }
@@ -13552,6 +15908,188 @@ mod tests {
         }
     }
 
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qmat_mat_exhaustive_rows_1_to_17_m_1_to_17_parity() {
+        let mut rng = XorShift64::new(0x1550_4800_C024);
+        let group_size = 128usize;
+        let max_m = 17usize;
+        let cols = 512usize; // 4 groups -> multi-group K accumulation
+
+        let mut acts_owned = Vec::with_capacity(max_m);
+        for _ in 0..max_m {
+            let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+            let mut act = QuantizedActivation::default();
+            act.set(&x, group_size);
+            acts_owned.push(act);
+        }
+
+        for bits in [2u8, 4u8] {
+            let mut table = [0i8; 16];
+            for slot in &mut table {
+                let mut v = rng.next_i8();
+                if v == i8::MIN {
+                    v = -127;
+                }
+                *slot = v;
+            }
+
+            for rows in 1..=17usize {
+                let mut mmap = Vec::new();
+                let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
+
+                // Compute scalar reference for all 17 activations once per (bits, rows).
+                let all_refs: Vec<&QuantizedActivation> = acts_owned.iter().collect();
+                let mut expected = vec![vec![0.0f32; rows]; max_m];
+                {
+                    let mut exp_slices: Vec<&mut [f32]> =
+                        expected.iter_mut().map(Vec::as_mut_slice).collect();
+                    qmat_mat_slice_scalar(&mmap, &mat, 0, rows, &all_refs, &mut exp_slices);
+                }
+
+                for m in 1..=max_m {
+                    let act_refs = &all_refs[..m];
+
+                    let check_slices = |label: &str, got: &[Vec<f32>]| {
+                        for mi in 0..m {
+                            for r in 0..rows {
+                                assert_eq!(
+                                    got[mi][r].to_bits(),
+                                    expected[mi][r].to_bits(),
+                                    "{label} mismatch bits={bits} rows={rows} m={m} mi={mi} row={r}: got={}, expected={}",
+                                    got[mi][r],
+                                    expected[mi][r]
+                                );
+                            }
+                        }
+                    };
+
+                    // 1. Public parallel `qmat_mat` (covers M=1..=17 including parallel threshold at M>=16)
+                    let mut got_par = vec![0.0f32; m * rows];
+                    qmat_mat(&mmap, &mat, &acts_owned[..m], &mut got_par);
+                    for mi in 0..m {
+                        for r in 0..rows {
+                            assert_eq!(
+                                got_par[mi * rows + r].to_bits(),
+                                expected[mi][r].to_bits(),
+                                "qmat_mat mismatch bits={bits} rows={rows} m={m} mi={mi} row={r}: got={}, expected={}",
+                                got_par[mi * rows + r],
+                                expected[mi][r]
+                            );
+                        }
+                    }
+
+                    // 2. Public serial `qmat_mat_serial` (chunks by 8 + 1..=7 tails)
+                    let mut got_serial = vec![0.0f32; m * rows];
+                    qmat_mat_serial(&mmap, &mat, &acts_owned[..m], &mut got_serial);
+                    for mi in 0..m {
+                        for r in 0..rows {
+                            assert_eq!(
+                                got_serial[mi * rows + r].to_bits(),
+                                expected[mi][r].to_bits(),
+                                "qmat_mat_serial mismatch bits={bits} rows={rows} m={m} mi={mi} row={r}: got={}, expected={}",
+                                got_serial[mi * rows + r],
+                                expected[mi][r]
+                            );
+                        }
+                    }
+
+                    // 3. Direct `qmat_mat_slice_serial` passing all M tokens at once
+                    let mut got_slice = vec![vec![0.0f32; rows]; m];
+                    let mut slices: Vec<&mut [f32]> =
+                        got_slice.iter_mut().map(Vec::as_mut_slice).collect();
+                    qmat_mat_slice_serial(&mmap, &mat, 0, rows, act_refs, &mut slices);
+                    check_slices("qmat_mat_slice_serial", &got_slice);
+
+                    // 4. Every available explicit SIMD backend on the host CPU
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if std::arch::is_x86_feature_detected!("sse4.1")
+                            && std::arch::is_x86_feature_detected!("ssse3")
+                        {
+                            let mut got_sse = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_sse.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed SSSE3+SSE4.1.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_x86::qmat_mat_slice_sse41(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("SSE4.1", &got_sse);
+                        }
+                        if std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("fma")
+                        {
+                            let mut got_avx = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_avx.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed AVX2+FMA.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_x86::qmat_mat_slice_avx2_fma(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("AVX2+FMA", &got_avx);
+                        }
+                    }
+
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        if std::arch::is_aarch64_feature_detected!("neon") {
+                            let mut got_neon = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_neon.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed NEON.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_aarch64::qmat_mat_slice_neon(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("NEON", &got_neon);
+                        }
+                        if std::arch::is_aarch64_feature_detected!("dotprod") {
+                            let mut got_dp = vec![vec![0.0f32; rows]; m];
+                            let mut slices: Vec<&mut [f32]> =
+                                got_dp.iter_mut().map(Vec::as_mut_slice).collect();
+                            // SAFETY: Runtime check confirmed dotprod.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                simd_aarch64::qmat_mat_slice_dotprod(
+                                    &mmap,
+                                    &mat,
+                                    0,
+                                    rows,
+                                    act_refs,
+                                    &mut slices,
+                                );
+                            }
+                            check_slices("dotprod", &got_dp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn make_test_qmat(
         rng: &mut XorShift64,
         mmap: &mut Vec<u8>,
@@ -14094,6 +16632,148 @@ mod tests {
                             "NEON qmat_row_float mismatch (bits={bits}, cols={cols}, g={group_size}, row={row})"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qmat_mat_sse41_exhaustive_rows_1_to_17_m_1_to_17_bit_exact() {
+        if !(std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3"))
+        {
+            return;
+        }
+        let mut rng = XorShift64::new(0x55E4_1155_C0DE);
+        let cols = 512usize; // 4 groups of 128
+        let group_size = 128usize;
+        let n_groups = cols / group_size;
+        let max_m = 17usize;
+
+        let mut acts_owned = Vec::with_capacity(max_m);
+        for _ in 0..max_m {
+            let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+            let mut act = QuantizedActivation::default();
+            act.set(&x, group_size);
+            acts_owned.push(act);
+        }
+
+        for bits in [2u8, 4u8] {
+            let row_bytes = (n_groups * group_size * usize::from(bits)) / 8;
+            let mut table = [0i8; 16];
+            for slot in &mut table {
+                let mut v = rng.next_i8();
+                if v == i8::MIN {
+                    v = -127;
+                }
+                *slot = v;
+            }
+
+            for rows in 1..=17usize {
+                let mmap: Vec<u8> = (0..rows * row_bytes).map(|_| rng.next_u8()).collect();
+                let nf: Vec<f32> = (0..rows * n_groups)
+                    .map(|_| rng.next_f32() * 0.25)
+                    .collect();
+                let nf_tiled4 = QMat::tile_nf4(&nf, rows, n_groups);
+                let mat = QMat {
+                    rows,
+                    cols,
+                    bits,
+                    group_size,
+                    n_groups,
+                    row_bytes,
+                    data_offset: 0,
+                    nf,
+                    nf_tiled4,
+                    table,
+                    owned_indices: None,
+                };
+
+                // Exercise both row_start == 0 and non-4-aligned row_start (when rows > 1).
+                let row_start = usize::from(rows > 1) * (rows % 4);
+                let row_count = rows - row_start;
+
+                let mut expected = vec![vec![0.0f32; row_count]; max_m];
+                for mi in 0..max_m {
+                    qmat_vec_slice_scalar(
+                        &mmap,
+                        &mat,
+                        row_start,
+                        row_count,
+                        &acts_owned[mi],
+                        &mut expected[mi],
+                    );
+                }
+
+                for m in 1..=max_m {
+                    let act_refs: Vec<&QuantizedActivation> = acts_owned[..m].iter().collect();
+                    let mut got = vec![vec![0.0f32; row_count]; m];
+                    let mut slices: Vec<&mut [f32]> =
+                        got.iter_mut().map(Vec::as_mut_slice).collect();
+                    // SAFETY: Runtime check above confirmed SSSE3+SSE4.1.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        simd_x86::qmat_mat_slice_sse41(
+                            &mmap,
+                            &mat,
+                            row_start,
+                            row_count,
+                            &act_refs,
+                            &mut slices,
+                        );
+                    }
+                    for mi in 0..m {
+                        for r in 0..row_count {
+                            assert_eq!(
+                                got[mi][r].to_bits(),
+                                expected[mi][r].to_bits(),
+                                "SSE4.1 qmat_mat mismatch bits={bits} rows={rows} start={row_start} count={row_count} m={m} mi={mi} r={r}: got={}, expected={}",
+                                got[mi][r],
+                                expected[mi][r]
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Also verify fallback when `nf_tiled4` is empty.
+            let rows = 9usize;
+            let mmap: Vec<u8> = (0..rows * row_bytes).map(|_| rng.next_u8()).collect();
+            let nf: Vec<f32> = (0..rows * n_groups)
+                .map(|_| rng.next_f32() * 0.25)
+                .collect();
+            let mat = QMat {
+                rows,
+                cols,
+                bits,
+                group_size,
+                n_groups,
+                row_bytes,
+                data_offset: 0,
+                nf,
+                nf_tiled4: Vec::new(),
+                table,
+                owned_indices: None,
+            };
+            let act_refs: Vec<&QuantizedActivation> = acts_owned[..8].iter().collect();
+            let mut got = vec![vec![0.0f32; rows]; 8];
+            let mut slices: Vec<&mut [f32]> = got.iter_mut().map(Vec::as_mut_slice).collect();
+            // SAFETY: Runtime check above confirmed SSSE3+SSE4.1.
+            #[allow(unsafe_code)]
+            unsafe {
+                simd_x86::qmat_mat_slice_sse41(&mmap, &mat, 0, rows, &act_refs, &mut slices);
+            }
+            for mi in 0..8 {
+                let mut expected = vec![0.0f32; rows];
+                qmat_vec_slice_scalar(&mmap, &mat, 0, rows, &acts_owned[mi], &mut expected);
+                for r in 0..rows {
+                    assert_eq!(
+                        got[mi][r].to_bits(),
+                        expected[r].to_bits(),
+                        "SSE4.1 untiled fallback mismatch bits={bits} mi={mi} r={r}"
+                    );
                 }
             }
         }
