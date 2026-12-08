@@ -295,7 +295,7 @@ async fn wyoming_tcp_describe_and_sequential_transcriptions() {
     let info = read_event(&mut reader).await.unwrap().unwrap();
     assert_eq!(info.event_type, "info");
     let asr = info.data["asr"].as_array().unwrap();
-    assert_eq!(asr[0]["name"], "whistle");
+    assert_eq!(asr[0]["name"], "quickwah-stt");
     assert_eq!(asr[0]["installed"], true);
     assert_eq!(asr[0]["supports_transcript_streaming"], false);
     let langs: Vec<&str> = asr[0]["models"][0]["languages"]

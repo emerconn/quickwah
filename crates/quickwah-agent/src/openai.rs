@@ -40,7 +40,7 @@ pub struct ChatCompletionRequest {
 }
 
 fn default_model_name() -> String {
-    "needle3".to_owned()
+    "quickwah-agent".to_owned()
 }
 
 impl ChatCompletionRequest {

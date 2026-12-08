@@ -531,7 +531,7 @@ async fn shortlists_large_tool_catalogs_and_supports_sse_and_models_endpoint() {
     .await;
     assert_eq!(status_models, 200);
     let models: ModelsResponse = serde_json::from_str(&body_models).unwrap();
-    assert_eq!(models.data[0].id, "needle3");
+    assert_eq!(models.data[0].id, "quickwah-agent");
 
     // GET /healthz
     let (status_health, _, body_health) = send_raw_http(

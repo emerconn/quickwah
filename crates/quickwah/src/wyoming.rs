@@ -46,7 +46,7 @@ pub fn build_info_event(supports_transcript_streaming: bool) -> WyomingEvent {
 
     let info = Info {
         asr: vec![AsrProgram {
-            name: "whistle".to_owned(),
+            name: "quickwah-stt".to_owned(),
             description: "Cactus Whistle pure-Rust speech-to-text".to_owned(),
             attribution: attribution.clone(),
             installed: true,
