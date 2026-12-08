@@ -20,6 +20,7 @@ const PARALLEL_ROW_CHUNK: usize = 1024;
 /// Keeps sub-30 us projections (`512x512`, `768x768`, `1024x512`, `1536x768`,
 /// `1568x768`) single-threaded on many-core CPUs so Rayon wakeup never exceeds
 /// microkernel execution, while sharding `8192x{512,768}` LM heads 5–8 way.
+#[cfg(target_arch = "x86_64")]
 const VEC_MIN_SHARD_WORK_WIDE_SIMD: usize = 768 * 1024;
 
 /// Minimum padded MACs (`row_count * n_groups * group_size`) per Rayon shard for
