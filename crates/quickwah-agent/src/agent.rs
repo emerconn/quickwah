@@ -192,15 +192,15 @@ impl ConversationAgent {
         let utterance = extract_latest_user_utterance(&req.messages).ok_or_else(|| {
             AgentError::InvalidRequest("no user message found in messages".to_owned())
         })?;
-        let live_entities = self
-            .ha_registry
-            .as_ref()
-            .map(|reg| EntitySummary::from_ha_registry(&reg.load()));
-        let active_entities = live_entities.as_deref().unwrap_or(&self.entities);
+        let live_registry = self.ha_registry.as_ref().map(|reg| reg.load());
+        let has_entities = live_registry.as_ref().map_or_else(
+            || !self.entities.is_empty(),
+            |reg| !reg.entity_summaries_slice().is_empty(),
+        );
         let raw_system = extract_system_prompt(&req.messages);
         let normalized_system = raw_system
             .as_deref()
-            .map(|s| normalize_system_prompt(s, !active_entities.is_empty()));
+            .map(|s| normalize_system_prompt(s, has_entities));
         let system = normalized_system
             .as_ref()
             .and_then(|ns| ns.static_system.clone());
@@ -209,8 +209,10 @@ impl ConversationAgent {
             .and_then(|ns| ns.dynamic_context.as_deref());
         let entity_context = if system.as_deref().is_some_and(system_has_entity_context) {
             None
+        } else if let Some(ref reg) = live_registry {
+            format_ha_registry_entity_context(reg, &utterance, &self.config)
         } else {
-            format_entity_context(active_entities, &utterance, &self.config)
+            format_entity_context(&self.entities, &utterance, &self.config)
         };
 
         // 4. Shortlist tools when count exceeds cap (<= 20–24) using lexical + optional probe embeddings.
@@ -251,7 +253,9 @@ impl ConversationAgent {
             turn_suffix,
             depth: self.config.depth,
             max_new_tokens,
+            max_think_tokens: self.config.max_think_tokens,
             use_grammar: self.config.use_grammar,
+            compute_confidence: self.config.confidence.is_enabled(),
         };
 
         let infer_start = Instant::now();
@@ -312,10 +316,9 @@ impl ConversationAgent {
         //    redundant calls to the same `(tool, target)`.
         let mut restored_calls = result.parsed.tool_calls;
         normalized.aliases.restore_calls(&mut restored_calls);
-        if let Some(reg_swap) = &self.ha_registry {
-            let reg = reg_swap.load();
+        if let Some(ref reg) = live_registry {
             if !reg.entities.is_empty() || !reg.areas.is_empty() {
-                sanitize_calls_against_registry(&mut restored_calls, &reg);
+                sanitize_calls_against_registry(&mut restored_calls, reg);
             }
         }
         dedupe_tool_calls(&mut restored_calls);
@@ -409,15 +412,14 @@ impl ConversationAgent {
         model_name: String,
     ) -> Result<ChatCompletionResponse, AgentError> {
         let turn_start = Instant::now();
-        let live_entities = self
-            .ha_registry
-            .as_ref()
-            .map(|reg| EntitySummary::from_ha_registry(&reg.load()));
-        let active_entities = live_entities.as_deref().unwrap_or(&self.entities);
+        let has_entities = self.ha_registry.as_ref().map_or_else(
+            || !self.entities.is_empty(),
+            |reg| !reg.load().entity_summaries_slice().is_empty(),
+        );
         let raw_system = extract_system_prompt(&req.messages);
         let normalized_system = raw_system
             .as_deref()
-            .map(|s| normalize_system_prompt(s, !active_entities.is_empty()));
+            .map(|s| normalize_system_prompt(s, has_entities));
         let system = normalized_system
             .as_ref()
             .and_then(|ns| ns.static_system.clone());
@@ -459,7 +461,9 @@ impl ConversationAgent {
                 .requested_max_tokens()
                 .unwrap_or(self.config.max_new_tokens)
                 .min(512),
+            max_think_tokens: self.config.max_think_tokens,
             use_grammar: false,
+            compute_confidence: false,
         };
 
         let result = self.backend.infer(&infer_req)?;
@@ -758,6 +762,39 @@ fn system_has_entity_context(system: &str) -> bool {
         || system.contains("<context>")
 }
 
+fn format_ha_registry_entity_context(
+    registry: &HaRegistry,
+    utterance: &str,
+    config: &AgentConfig,
+) -> Option<String> {
+    if registry.entity_summaries_slice().is_empty() {
+        return None;
+    }
+    let shortlist_cfg = ha_client::ShortlistConfig {
+        max_items: config.effective_max_entities(),
+        ..ha_client::ShortlistConfig::default()
+    };
+    let selected =
+        ha_client::shortlist_entity_summaries(registry, utterance, None, None, &shortlist_cfg);
+    if selected.is_empty() {
+        return None;
+    }
+    let mut out = String::from("<context>");
+    for (idx, ent) in selected.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(&ent.name);
+        if let Some(area) = &ent.area {
+            out.push_str(" (");
+            out.push_str(area);
+            out.push(')');
+        }
+    }
+    out.push_str("</context>");
+    Some(out)
+}
+
 fn format_entity_context(
     entities: &[EntitySummary],
     utterance: &str,
@@ -1046,16 +1083,16 @@ Always answer concisely.";
 
     #[test]
     fn sanitize_calls_drops_hallucinated_area_and_floor_and_dedupes() {
-        let registry = HaRegistry {
-            entities: Vec::new(),
-            areas: vec![ha_client::HaArea {
+        let registry = HaRegistry::new(
+            Vec::new(),
+            vec![ha_client::HaArea {
                 area_id: "living_room".to_owned(),
                 name: "Living Room".to_owned(),
                 floor_id: None,
                 aliases: Vec::new(),
             }],
-            floors: Vec::new(),
-        };
+            Vec::new(),
+        );
         let mut calls = vec![
             needle_engine::ToolCall {
                 name: "climate__HassClimateSetTemperature".to_owned(),

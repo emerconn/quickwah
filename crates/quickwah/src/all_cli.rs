@@ -201,6 +201,10 @@ pub struct AllArgs {
     )]
     pub agent_prefix_cache_capacity: usize,
 
+    /// Optional cap on Agent `<think>` reasoning tokens (`None` = unlimited, `0` = immediate `</think>`).
+    #[arg(long, env = "QUICKWAH_MAX_THINK_TOKENS")]
+    pub agent_max_think_tokens: Option<usize>,
+
     /// Optional bearer API key required on incoming Agent `/v1/*` requests (never logged).
     #[arg(long, env = "QUICKWAH_AGENT_API_KEY", hide_env_values = true)]
     pub agent_api_key: Option<String>,
@@ -349,6 +353,7 @@ pub async fn run() -> Result<()> {
         ConfidenceThresholds::new(args.agent_act_threshold, args.agent_confirm_threshold);
     agent_config.max_tools = usize::from(args.agent_max_tools);
     agent_config.prefix_cache_capacity = args.agent_prefix_cache_capacity;
+    agent_config.max_think_tokens = args.agent_max_think_tokens;
     agent_config.ha_url = args.ha_url;
 
     info!(
@@ -360,6 +365,7 @@ pub async fn run() -> Result<()> {
         agent_bind = %args.agent_bind,
         agent_model_path = %args.agent_model_path.display(),
         agent_depth = agent_config.depth,
+        agent_max_think_tokens = ?agent_config.max_think_tokens,
         tts_uri = %args.tts_uri,
         tts_model_dir = %args.tts_model_dir.display(),
         ha_sync_enabled = ha_config.is_some(),
@@ -559,6 +565,22 @@ mod tests {
             PathBuf::from("/models/needle3.cact")
         );
         assert_eq!(defaults.agent_depth, 20);
+        assert_eq!(defaults.agent_max_think_tokens, None);
+        assert_eq!(
+            AllArgs::try_parse_from(["quickwah", "--agent-max-think-tokens", "0"])
+                .unwrap()
+                .agent_max_think_tokens,
+            Some(0)
+        );
+        assert_eq!(
+            AllArgs::try_parse_from(["quickwah", "--agent-max-think-tokens", "8"])
+                .unwrap()
+                .agent_max_think_tokens,
+            Some(8)
+        );
+        assert!(
+            AllArgs::try_parse_from(["quickwah", "--agent-max-think-tokens", "invalid"]).is_err()
+        );
         assert_eq!(defaults.tts_uri, "tcp://0.0.0.0:10200");
         assert_eq!(defaults.tts_model_dir, PathBuf::from("/models/kitten-tts"));
         assert!((defaults.tts_speed - 1.0).abs() < f32::EPSILON);
@@ -597,6 +619,7 @@ mod tests {
                 "agent_prefix_cache_capacity",
                 "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
             ),
+            ("agent_max_think_tokens", "QUICKWAH_MAX_THINK_TOKENS"),
             ("agent_api_key", "QUICKWAH_AGENT_API_KEY"),
             ("tts_uri", "QUICKWAH_TTS_URI"),
             ("tts_model_dir", "QUICKWAH_TTS_MODEL_DIR"),

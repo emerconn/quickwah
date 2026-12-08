@@ -86,6 +86,10 @@ pub struct AgentArgs {
     )]
     pub prefix_cache_capacity: usize,
 
+    /// Optional cap on `<think>` reasoning tokens (`None` = unlimited, `0` = immediate `</think>`).
+    #[arg(long, env = "QUICKWAH_MAX_THINK_TOKENS")]
+    pub max_think_tokens: Option<usize>,
+
     /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
     #[arg(long, env = "QUICKWAH_HA_URL")]
     pub ha_url: Option<String>,
@@ -117,6 +121,7 @@ pub async fn run() -> Result<()> {
     config.confidence = ConfidenceThresholds::new(args.act_threshold, args.confirm_threshold);
     config.max_tools = usize::from(args.max_tools);
     config.prefix_cache_capacity = args.prefix_cache_capacity;
+    config.max_think_tokens = args.max_think_tokens;
     config.ha_url = args.ha_url;
 
     info!(
@@ -129,6 +134,7 @@ pub async fn run() -> Result<()> {
         confirm_threshold = config.confidence.confirm,
         max_tools = config.effective_max_tools(),
         prefix_cache_capacity = config.prefix_cache_capacity,
+        max_think_tokens = ?config.max_think_tokens,
         ha_configured = config.ha_url.is_some() && config.has_ha_token(),
         ha_refresh_secs = args.ha_refresh_secs,
         "starting quickwah-agent"
@@ -211,9 +217,25 @@ mod tests {
         assert_eq!(defaults.model_path, PathBuf::from("/models/needle3.cact"));
         assert_eq!(defaults.depth, 20);
         assert_eq!(defaults.max_tools, DEFAULT_MAX_TOOLS as u8);
+        assert_eq!(defaults.max_think_tokens, None);
         assert_eq!(defaults.ha_refresh_secs, 3600);
         assert!(AgentArgs::try_parse_from(["quickwah-agent", "--depth", "1"]).is_err());
         assert!(AgentArgs::try_parse_from(["quickwah-agent", "--max-tools", "25"]).is_err());
+        assert_eq!(
+            AgentArgs::try_parse_from(["quickwah-agent", "--max-think-tokens", "0"])
+                .unwrap()
+                .max_think_tokens,
+            Some(0)
+        );
+        assert_eq!(
+            AgentArgs::try_parse_from(["quickwah-agent", "--max-think-tokens", "8"])
+                .unwrap()
+                .max_think_tokens,
+            Some(8)
+        );
+        assert!(
+            AgentArgs::try_parse_from(["quickwah-agent", "--max-think-tokens", "invalid"]).is_err()
+        );
 
         let cmd = <AgentArgs as clap::CommandFactory>::command();
         let expected_envs = [
@@ -229,6 +251,7 @@ mod tests {
                 "prefix_cache_capacity",
                 "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
             ),
+            ("max_think_tokens", "QUICKWAH_MAX_THINK_TOKENS"),
             ("ha_url", "QUICKWAH_HA_URL"),
             ("ha_token", "QUICKWAH_HA_TOKEN"),
             ("ha_refresh_secs", "QUICKWAH_HA_REFRESH_SECS"),
