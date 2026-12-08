@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.2](https://github.com/emerconn/quickwah/compare/v0.7.1...v0.7.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **agent:** compact HA prompts/schemas, recalibrate confidence defaults, and log voice text at INFO ([#144](https://github.com/emerconn/quickwah/issues/144)) ([32393fe](https://github.com/emerconn/quickwah/commit/32393fec025913c435219c953f271e0aa0d82098))
+
+
+### Documentation
+
+* restore default Agent port 8080 in quickstart and docs ([#143](https://github.com/emerconn/quickwah/issues/143)) ([4f3287e](https://github.com/emerconn/quickwah/commit/4f3287e0ba218d432db8a7da806d4c81b77479c4))
+* restore standard Wyoming TTS port 10200 in quickstart and docs ([#142](https://github.com/emerconn/quickwah/issues/142)) ([059a959](https://github.com/emerconn/quickwah/commit/059a95903f9694cd72ab49efffb360eec41aa69d))
+* use host ports 10300/10301/10302 in quickstart and docs ([#140](https://github.com/emerconn/quickwah/issues/140)) ([bafcf47](https://github.com/emerconn/quickwah/commit/bafcf472a8f06c43d92cebdee4a85445ffe38444))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#134](https://github.com/emerconn/quickwah/issues/134)) ([bd82a2a](https://github.com/emerconn/quickwah/commit/bd82a2a6fc5086441cfeb4e0f76af1fe2e45741e))
+
 ## [0.7.1](https://github.com/emerconn/quickwah/compare/v0.7.0...v0.7.1) (2026-12-08)
 
 
