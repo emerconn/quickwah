@@ -771,6 +771,11 @@ fn format_entity_context(
             out.push_str("; ");
         }
         out.push_str(&ent.name);
+        if !ent.domain.is_empty() {
+            out.push_str(" [");
+            out.push_str(&ent.domain);
+            out.push(']');
+        }
         if let Some(area) = &ent.area {
             out.push_str(" (");
             out.push_str(area);
