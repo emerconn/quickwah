@@ -12,8 +12,8 @@
 
 ### Conversation Agent (`quickwah-agent` or `quickwah`)
 
-1. Start `quickwah-agent` or `quickwah` (container port `8080`, mapped to host port `10301` in the quick start).
-2. In Home Assistant, add an OpenAI-compatible conversation integration pointed at `http://<host>:10301/v1` (with `QUICKWAH_AGENT_API_KEY` if configured).
+1. Start `quickwah-agent` or `quickwah` (default HTTP port `8080`).
+2. In Home Assistant, add an OpenAI-compatible conversation integration pointed at `http://<host>:8080/v1` (with `QUICKWAH_AGENT_API_KEY` if configured).
 3. Go to **Settings → Voice Assistants**, open your Assist pipeline, select the agent, and enable **Prefer handling commands locally** so Home Assistant's `hassil` handles standard commands in ~10 ms and falls back to Needle 3 for natural phrasing.
 
 ### Text-to-Speech (`quickwah-tts` or `quickwah`)
