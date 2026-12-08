@@ -8,15 +8,36 @@ use rayon::prelude::*;
 
 use crate::cact::{HadaMlpWeights, MhcWeights, QMat};
 
-/// Minimum number of output rows to parallelize `qmat_vec_slice` with rayon.
-/// Matrices with `rows <= 1024` (e.g. `512x512` and `1024x512` projections) run in
-/// tens of microseconds under SIMD, where rayon fork-join overhead dominates;
-/// large projections such as the `8192x512` LM head benefit strongly from rayon.
+/// Minimum number of output rows to parallelize `qmat_mat_slice` with rayon.
 const PARALLEL_ROW_THRESHOLD: usize = 2048;
-/// Number of output rows per rayon work chunk.
+/// Number of output rows per rayon work chunk in `qmat_mat_slice`.
 /// Sized so the `8192x512` LM head splits into at most 8 chunks, preventing
 /// cross-CCX/CCD oversubscription on high-core-count CPUs.
 const PARALLEL_ROW_CHUNK: usize = 1024;
+
+/// Minimum padded MACs (`row_count * n_groups * group_size`) per Rayon shard for
+/// `qmat_vec_slice` on high-throughput wide-SIMD backends (`AVX2+FMA`).
+/// Keeps sub-30 us projections (`512x512`, `768x768`, `1024x512`, `1536x768`,
+/// `1568x768`) single-threaded on many-core CPUs so Rayon wakeup never exceeds
+/// microkernel execution, while sharding `8192x{512,768}` LM heads 5–8 way.
+const VEC_MIN_SHARD_WORK_WIDE_SIMD: usize = 768 * 1024;
+
+/// Minimum padded MACs (`row_count * n_groups * group_size`) per Rayon shard for
+/// `qmat_vec_slice` on narrower/edge backends (`SSSE3/SSE4.1`, `ARM64 NEON/dotprod`,
+/// and `scalar`). Shards `768x576` (`o_proj`, `in_pad = 640`), `768x768`, `1536x768`,
+/// and `1568x768` across all 4 cores on 4-core CPUs while keeping tiny projections
+/// (`24x3072`, `96x768`, `128x512`) serial.
+const VEC_MIN_SHARD_WORK_EDGE: usize = 112 * 1024;
+
+/// Minimum output rows required before `qmat_vec_slice` considers row sharding.
+const VEC_MIN_SHARD_ROWS: usize = 64;
+
+/// Minimum output rows per shard when sharding `qmat_vec_slice`.
+const VEC_MIN_ROWS_PER_SHARD: usize = 32;
+
+/// Maximum number of Rayon shards for a single `qmat_vec_slice` call, preventing
+/// cross-CCX/CCD oversubscription on high-core-count CPUs.
+const VEC_MAX_SHARDS: usize = 8;
 
 /// Converts an IEEE 754 binary16 (`fp16`) bit pattern to `f32`.
 #[inline]
@@ -580,6 +601,37 @@ impl QMatBackend {
         Self::Scalar
     }
 
+    /// Minimum padded MAC work (`row_count * n_groups * group_size`) per shard for
+    /// `qmat_vec_slice` under this backend.
+    #[inline]
+    const fn vec_min_shard_work(self) -> usize {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Fma => VEC_MIN_SHARD_WORK_WIDE_SIMD,
+            #[cfg(target_arch = "x86_64")]
+            Self::Sse41 => VEC_MIN_SHARD_WORK_EDGE,
+            #[cfg(target_arch = "aarch64")]
+            Self::Dotprod | Self::Neon => VEC_MIN_SHARD_WORK_EDGE,
+            Self::Scalar => VEC_MIN_SHARD_WORK_EDGE,
+        }
+    }
+
+    /// Computes the target number of row shards for `qmat_vec_slice`.
+    #[inline]
+    fn vec_target_shards(self, row_count: usize, in_pad: usize, threads: usize) -> usize {
+        if threads <= 1 || row_count < VEC_MIN_SHARD_ROWS {
+            return 1;
+        }
+        let work = row_count.saturating_mul(in_pad);
+        let by_work = work / self.vec_min_shard_work();
+        if by_work <= 1 {
+            return 1;
+        }
+        let max_shards = threads.min(VEC_MAX_SHARDS);
+        let by_rows = row_count / VEC_MIN_ROWS_PER_SHARD;
+        by_work.min(max_shards).min(by_rows).max(1)
+    }
+
     #[inline]
     fn run_slice(
         self,
@@ -1041,6 +1093,60 @@ pub(crate) fn qmat_vec_slice_serial(
     QMatBackend::detect().run_slice(mmap, mat, row_start, row_count, act, out);
 }
 
+/// Recursively shards `qmat_vec_slice` across `shards` balanced, 4-row-aligned slices
+/// using zero-allocation `rayon::join`.
+#[allow(clippy::too_many_arguments)]
+fn run_vec_slice_parallel(
+    backend: QMatBackend,
+    mmap: &[u8],
+    mat: &QMat,
+    row_start: usize,
+    row_count: usize,
+    act: &QuantizedActivation,
+    out: &mut [f32],
+    shards: usize,
+) {
+    if shards <= 1 || row_count < 8 {
+        backend.run_slice(mmap, mat, row_start, row_count, act, out);
+        return;
+    }
+
+    let left_shards = shards / 2;
+    let right_shards = shards - left_shards;
+    let approx_mid = row_start + (row_count * left_shards) / shards;
+    let aligned_mid = ((approx_mid + 2) & !3).clamp(row_start + 4, row_start + row_count - 4);
+    let left_rows = aligned_mid - row_start;
+    let right_rows = row_count - left_rows;
+    let (out_left, out_right) = out[..row_count].split_at_mut(left_rows);
+
+    rayon::join(
+        || {
+            run_vec_slice_parallel(
+                backend,
+                mmap,
+                mat,
+                row_start,
+                left_rows,
+                act,
+                out_left,
+                left_shards,
+            );
+        },
+        || {
+            run_vec_slice_parallel(
+                backend,
+                mmap,
+                mat,
+                aligned_mid,
+                right_rows,
+                act,
+                out_right,
+                right_shards,
+            );
+        },
+    );
+}
+
 /// Quantized matrix-vector multiply on a contiguous slice of rows `[row_start .. row_start + row_count)`.
 pub fn qmat_vec_slice(
     mmap: &[u8],
@@ -1055,16 +1161,18 @@ pub fn qmat_vec_slice(
     debug_assert!(out.len() >= row_count);
 
     let backend = QMatBackend::detect();
-    if row_count >= PARALLEL_ROW_THRESHOLD {
-        out[..row_count]
-            .par_chunks_mut(PARALLEL_ROW_CHUNK)
-            .enumerate()
-            .for_each(|(chunk_idx, out_chunk)| {
-                let r_start = row_start + chunk_idx * PARALLEL_ROW_CHUNK;
-                backend.run_slice(mmap, mat, r_start, out_chunk.len(), act, out_chunk);
-            });
-    } else {
+    let in_pad = mat.n_groups.saturating_mul(mat.group_size);
+    if row_count < VEC_MIN_SHARD_ROWS
+        || row_count.saturating_mul(in_pad) < backend.vec_min_shard_work() * 2
+    {
         backend.run_slice(mmap, mat, row_start, row_count, act, out);
+        return;
+    }
+    let shards = backend.vec_target_shards(row_count, in_pad, rayon::current_num_threads());
+    if shards <= 1 {
+        backend.run_slice(mmap, mat, row_start, row_count, act, out);
+    } else {
+        run_vec_slice_parallel(backend, mmap, mat, row_start, row_count, act, out, shards);
     }
 }
 
@@ -10209,6 +10317,7 @@ mod tests {
                 nf,
                 nf_tiled4,
                 table,
+                owned_indices: None,
             };
 
             let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
@@ -10464,6 +10573,7 @@ mod tests {
                 nf,
                 nf_tiled4,
                 table,
+                owned_indices: None,
             };
 
             let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
@@ -10636,6 +10746,7 @@ mod tests {
                 nf,
                 nf_tiled4,
                 table,
+                owned_indices: None,
             };
 
             let mut expected = vec![0.0f32; rows];
@@ -11798,6 +11909,7 @@ mod tests {
                 nf,
                 nf_tiled4,
                 table,
+                owned_indices: None,
             };
 
             let max_m = 9usize;
@@ -12000,6 +12112,7 @@ mod tests {
                 nf,
                 nf_tiled4,
                 table,
+                owned_indices: None,
             };
 
             let max_m = 9usize;
@@ -12072,6 +12185,7 @@ mod tests {
                 nf,
                 nf_tiled4,
                 table,
+                owned_indices: None,
             };
 
             let mut acts_owned = Vec::with_capacity(5);
@@ -12196,6 +12310,7 @@ mod tests {
                 rows,
                 STREAM_DIM / 128,
             ),
+            owned_indices: None,
         };
 
         let mmap = vec![0u8; LAYERS * LANES * LANES * (STREAM_DIM / 2)];
@@ -12288,6 +12403,7 @@ mod tests {
             nf,
             nf_tiled4,
             table,
+            owned_indices: None,
         };
 
         for m in [1usize, 7, 16, 33, 64] {
@@ -12312,6 +12428,374 @@ mod tests {
                 serial_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "qmat_mat mismatch for m={m}"
             );
+        }
+    }
+
+    fn make_test_qmat(
+        rng: &mut XorShift64,
+        mmap: &mut Vec<u8>,
+        rows: usize,
+        cols: usize,
+        group_size: usize,
+        bits: u8,
+        table: [i8; 16],
+    ) -> QMat {
+        let n_groups = cols.div_ceil(group_size);
+        let row_bytes = (n_groups * group_size * usize::from(bits)) / 8;
+        let data_offset = mmap.len();
+        for _ in 0..rows * row_bytes {
+            mmap.push(rng.next_u8());
+        }
+        let nf: Vec<f32> = (0..rows * n_groups)
+            .map(|_| rng.next_f32() * 0.25)
+            .collect();
+        let nf_tiled4 = QMat::tile_nf4(&nf, rows, n_groups);
+        QMat {
+            rows,
+            cols,
+            group_size,
+            bits,
+            n_groups,
+            row_bytes,
+            data_offset,
+            table,
+            nf,
+            nf_tiled4,
+            owned_indices: None,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn qmat_concat_rows_and_slices_bit_exact() {
+        let mut rng = XorShift64::new(0xC0CA_7158_FACE);
+        let group_size = 128usize;
+        let cols = 768usize;
+
+        for bits in [2u8, 4u8] {
+            let mut table = [0i8; 16];
+            for slot in &mut table {
+                let mut v = rng.next_i8();
+                if v == i8::MIN {
+                    v = -127;
+                }
+                *slot = v;
+            }
+
+            // 1. Non-contiguous matrices with non-multiple-of-4 row counts (5 + 3 + 7 = 15)
+            //    and Needle-like fused projection sizes (768 + 96 + 96 + 608 = 1568).
+            for row_specs in [&[5usize, 3, 7][..], &[768usize, 96, 96, 608][..]] {
+                let mut mmap = Vec::new();
+                let mut mats = Vec::new();
+                for &r in row_specs {
+                    // Insert gap bytes so matrices are non-contiguous in mmap.
+                    mmap.extend_from_slice(&[0xAA, 0x55, 0xFF]);
+                    mats.push(make_test_qmat(
+                        &mut rng, &mut mmap, r, cols, group_size, bits, table,
+                    ));
+                }
+                let mat_refs: Vec<&QMat> = mats.iter().collect();
+                let fused = QMat::concat_rows(&mmap, &mat_refs).expect("concat_rows succeeds");
+                assert!(fused.owned_indices.is_some());
+                let total_rows: usize = row_specs.iter().sum();
+                assert_eq!(fused.rows, total_rows);
+                assert_eq!(fused.cols, cols);
+
+                // Verify qmat_vec bit-exact equivalence.
+                let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+                let mut act = QuantizedActivation::default();
+                act.set(&x, group_size);
+
+                let mut fused_out = vec![0.0f32; total_rows];
+                qmat_vec(&mmap, &fused, &act, &mut fused_out);
+
+                let mut expected_out = Vec::with_capacity(total_rows);
+                for m in &mats {
+                    let mut part = vec![0.0f32; m.rows];
+                    qmat_vec(&mmap, m, &act, &mut part);
+                    expected_out.extend_from_slice(&part);
+                }
+                assert_eq!(
+                    fused_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "qmat_vec concat_rows mismatch bits={bits} rows={total_rows}"
+                );
+
+                // Verify qmat_mat bit-exact equivalence across 5 frames.
+                let frames = 5usize;
+                let acts: Vec<QuantizedActivation> = (0..frames)
+                    .map(|_| {
+                        let xf: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+                        let mut qa = QuantizedActivation::default();
+                        qa.set(&xf, group_size);
+                        qa
+                    })
+                    .collect();
+                let mut fused_mat_out = vec![0.0f32; frames * total_rows];
+                qmat_mat(&mmap, &fused, &acts, &mut fused_mat_out);
+
+                let mut part_outs: Vec<Vec<f32>> = mats
+                    .iter()
+                    .map(|m| {
+                        let mut buf = vec![0.0f32; frames * m.rows];
+                        qmat_mat(&mmap, m, &acts, &mut buf);
+                        buf
+                    })
+                    .collect();
+                for f in 0..frames {
+                    let mut offset = 0usize;
+                    for (mi, m) in mats.iter().enumerate() {
+                        let got = &fused_mat_out[f * total_rows + offset..][..m.rows];
+                        let exp = &part_outs[mi][f * m.rows..][..m.rows];
+                        assert_eq!(
+                            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            exp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "qmat_mat concat_rows mismatch bits={bits} frame={f} part={mi}"
+                        );
+                        offset += m.rows;
+                    }
+                }
+                part_outs.clear();
+            }
+
+            // 2. Contiguous mmap fast-path stays zero-copy (owned_indices == None).
+            let mut contig_mmap = Vec::new();
+            let a = make_test_qmat(&mut rng, &mut contig_mmap, 8, cols, group_size, bits, table);
+            let b = make_test_qmat(
+                &mut rng,
+                &mut contig_mmap,
+                12,
+                cols,
+                group_size,
+                bits,
+                table,
+            );
+            let contig_fused =
+                QMat::concat_rows(&contig_mmap, &[&a, &b]).expect("contiguous concat_rows");
+            assert!(contig_fused.owned_indices.is_none());
+            assert_eq!(contig_fused.data_offset, a.data_offset);
+
+            // 3. slice_rows and concat_row_slices (mHC-style stacked layer slices).
+            let mut mhc_mmap = Vec::new();
+            let phi_pre =
+                make_test_qmat(&mut rng, &mut mhc_mmap, 16, cols, group_size, bits, table);
+            mhc_mmap.push(0x99); // gap
+            let phi_post =
+                make_test_qmat(&mut rng, &mut mhc_mmap, 16, cols, group_size, bits, table);
+            mhc_mmap.push(0x77); // gap
+            let phi_res =
+                make_test_qmat(&mut rng, &mut mhc_mmap, 64, cols, group_size, bits, table);
+
+            let layer = 2usize;
+            let sliced_fused = QMat::concat_row_slices(
+                &mhc_mmap,
+                &[
+                    (&phi_pre, layer * 4, 4),
+                    (&phi_post, layer * 4, 4),
+                    (&phi_res, layer * 16, 16),
+                ],
+            )
+            .expect("concat_row_slices succeeds");
+            assert_eq!(sliced_fused.rows, 24);
+
+            let s_pre = phi_pre.slice_rows(layer * 4, 4).expect("slice phi_pre");
+            let s_post = phi_post.slice_rows(layer * 4, 4).expect("slice phi_post");
+            let s_res = phi_res.slice_rows(layer * 16, 16).expect("slice phi_res");
+            let via_slices =
+                QMat::concat_rows(&mhc_mmap, &[&s_pre, &s_post, &s_res]).expect("concat slices");
+
+            let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+            let mut act = QuantizedActivation::default();
+            act.set(&x, group_size);
+
+            let mut out_a = [0.0f32; 24];
+            let mut out_b = [0.0f32; 24];
+            let mut out_ref = [0.0f32; 24];
+            qmat_vec(&mhc_mmap, &sliced_fused, &act, &mut out_a);
+            qmat_vec(&mhc_mmap, &via_slices, &act, &mut out_b);
+            qmat_vec_slice(&mhc_mmap, &phi_pre, layer * 4, 4, &act, &mut out_ref[0..4]);
+            qmat_vec_slice(&mhc_mmap, &phi_post, layer * 4, 4, &act, &mut out_ref[4..8]);
+            qmat_vec_slice(
+                &mhc_mmap,
+                &phi_res,
+                layer * 16,
+                16,
+                &act,
+                &mut out_ref[8..24],
+            );
+
+            assert_eq!(
+                out_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                out_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn qmat_concat_rows_error_cases() {
+        let mut rng = XorShift64::new(0xE440_1580);
+        let mut mmap = Vec::new();
+        let table_a = [1i8; 16];
+        let table_b = [2i8; 16];
+
+        let m_base = make_test_qmat(&mut rng, &mut mmap, 8, 256, 128, 4, table_a);
+        let m_diff_cols = make_test_qmat(&mut rng, &mut mmap, 8, 512, 128, 4, table_a);
+        let m_diff_bits = make_test_qmat(&mut rng, &mut mmap, 8, 256, 128, 2, table_a);
+        let m_diff_group = make_test_qmat(&mut rng, &mut mmap, 8, 256, 64, 4, table_a);
+        let m_diff_table = make_test_qmat(&mut rng, &mut mmap, 8, 256, 128, 4, table_b);
+
+        // Empty inputs
+        assert!(QMat::concat_rows(&mmap, &[]).is_err());
+        assert!(QMat::concat_row_slices(&mmap, &[]).is_err());
+
+        // Metadata mismatches
+        assert!(QMat::concat_rows(&mmap, &[&m_base, &m_diff_cols]).is_err());
+        assert!(QMat::concat_rows(&mmap, &[&m_base, &m_diff_bits]).is_err());
+        assert!(QMat::concat_rows(&mmap, &[&m_base, &m_diff_group]).is_err());
+        assert!(QMat::concat_rows(&mmap, &[&m_base, &m_diff_table]).is_err());
+
+        // Out-of-bounds row slice
+        assert!(m_base.slice_rows(6, 4).is_err());
+        assert!(QMat::concat_row_slices(&mmap, &[(&m_base, 6, 4)]).is_err());
+
+        // Truncated mmap
+        assert!(QMat::concat_rows(&mmap[..4], &[&m_base]).is_err());
+    }
+
+    #[test]
+    fn qmat_vec_sharding_plan_per_backend() {
+        // Edge/narrower backends shard 768x768, 1536x768, 1568x768 across all 4 cores
+        // on 4-core CPUs, while keeping tiny projections serial.
+        let mut edge_backends = vec![QMatBackend::Scalar];
+        #[cfg(target_arch = "x86_64")]
+        edge_backends.push(QMatBackend::Sse41);
+        #[cfg(target_arch = "aarch64")]
+        {
+            edge_backends.push(QMatBackend::Neon);
+            edge_backends.push(QMatBackend::Dotprod);
+        }
+
+        for b in edge_backends {
+            assert_eq!(b.vec_target_shards(24, 3072, 4), 1);
+            assert_eq!(b.vec_target_shards(96, 768, 4), 1);
+            assert_eq!(b.vec_target_shards(128, 512, 4), 1);
+            assert_eq!(b.vec_target_shards(768, 640, 4), 4);
+            assert_eq!(b.vec_target_shards(768, 768, 4), 4);
+            assert_eq!(b.vec_target_shards(1536, 768, 4), 4);
+            assert_eq!(b.vec_target_shards(1568, 768, 4), 4);
+            assert_eq!(b.vec_target_shards(768, 640, 2), 2);
+            assert_eq!(b.vec_target_shards(768, 768, 2), 2);
+            assert_eq!(b.vec_target_shards(1568, 768, 2), 2);
+            assert_eq!(b.vec_target_shards(768, 768, 1), 1);
+            assert_eq!(b.vec_target_shards(8192, 768, 16), VEC_MAX_SHARDS);
+        }
+
+        // Wide-SIMD AVX2+FMA keeps sub-30 us projections (including fused 1536x768
+        // and 1568x768) serial on many-core CPUs so Rayon wakeup never exceeds
+        // microkernel execution, while sharding LM heads 5–8 way.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx = QMatBackend::Avx2Fma;
+            assert_eq!(avx.vec_target_shards(24, 3072, 16), 1);
+            assert_eq!(avx.vec_target_shards(512, 512, 16), 1);
+            assert_eq!(avx.vec_target_shards(768, 640, 16), 1);
+            assert_eq!(avx.vec_target_shards(768, 768, 16), 1);
+            assert_eq!(avx.vec_target_shards(1024, 512, 16), 1);
+            assert_eq!(avx.vec_target_shards(1536, 768, 16), 1);
+            assert_eq!(avx.vec_target_shards(1568, 768, 16), 1);
+            assert_eq!(avx.vec_target_shards(8192, 512, 16), 5);
+            assert_eq!(avx.vec_target_shards(8192, 768, 16), 8);
+        }
+    }
+
+    #[test]
+    fn qmat_vec_sharded_bit_exact_across_row_counts() {
+        let mut rng = XorShift64::new(0x54A4_D158_BEEF);
+        let group_size = 128usize;
+        let cols = 768usize;
+        let backend = QMatBackend::detect();
+
+        let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+        let mut act = QuantizedActivation::default();
+        act.set(&x, group_size);
+
+        for bits in [2u8, 4u8] {
+            let mut table = [0i8; 16];
+            for slot in &mut table {
+                let mut v = rng.next_i8();
+                if v == i8::MIN {
+                    v = -127;
+                }
+                *slot = v;
+            }
+
+            for rows in [24usize, 96, 128, 576, 768, 1536, 1568, 8192] {
+                let mut mmap = Vec::new();
+                let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
+
+                let mut serial_out = vec![0.0f32; rows];
+                qmat_vec_serial(&mmap, &mat, &act, &mut serial_out);
+
+                let mut par_out = vec![0.0f32; rows];
+                qmat_vec(&mmap, &mat, &act, &mut par_out);
+                assert_eq!(
+                    par_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    serial_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "qmat_vec mismatch bits={bits} rows={rows}"
+                );
+
+                // Exercise recursive rayon::join sharding explicitly across 2, 3, 4, 8 shards
+                // regardless of host backend threshold, including unaligned row_start.
+                for shards in [2usize, 3, 4, 8] {
+                    let mut sharded_out = vec![0.0f32; rows];
+                    run_vec_slice_parallel(
+                        backend,
+                        &mmap,
+                        &mat,
+                        0,
+                        rows,
+                        &act,
+                        &mut sharded_out,
+                        shards,
+                    );
+                    assert_eq!(
+                        sharded_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        serial_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "run_vec_slice_parallel mismatch bits={bits} rows={rows} shards={shards}"
+                    );
+
+                    if rows > 13 {
+                        let r_start = 5usize;
+                        let r_count = rows - 8;
+                        let mut slice_sharded = vec![0.0f32; r_count];
+                        run_vec_slice_parallel(
+                            backend,
+                            &mmap,
+                            &mat,
+                            r_start,
+                            r_count,
+                            &act,
+                            &mut slice_sharded,
+                            shards,
+                        );
+                        assert_eq!(
+                            slice_sharded
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            serial_out[r_start..r_start + r_count]
+                                .iter()
+                                .map(|v| v.to_bits())
+                                .collect::<Vec<_>>(),
+                            "unaligned run_vec_slice_parallel mismatch bits={bits} rows={rows} shards={shards}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

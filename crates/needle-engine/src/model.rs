@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use cact_core::cact::{CactArchive, CactHeader, ModelPayload, Tokenizer};
+use cact_core::cact::{CactArchive, CactHeader, ModelPayload, QMat, Tokenizer};
 use cact_core::heads::ProbeHeads;
 
 use crate::tokenizer::NeedleTokenizer;
@@ -113,6 +113,12 @@ pub struct NeedleModel {
     global_mask: u64,
     /// Lookup from layer index `0..num_layers` to index in `archive.engrams` (if any).
     engram_by_layer: Vec<Option<usize>>,
+    /// Per-layer fused `[q_proj, k_proj, v_proj, gate_proj]` (`[1568, 768]` for Needle 3).
+    fused_qkvg_projs: Vec<QMat>,
+    /// Per-engram-site fused `[key_proj, value_proj]` (`[1536, 768]` for Needle 3).
+    fused_engram_kv_projs: Vec<QMat>,
+    /// Per-layer fused `[phi_pre[l], phi_post[l], phi_res[l]]` (`[24, 3072]` for Needle 3).
+    fused_mhc_projs: Vec<QMat>,
 }
 
 impl NeedleModel {
@@ -139,12 +145,46 @@ impl NeedleModel {
             engram_by_layer[site.layer] = Some(site_idx);
         }
 
+        let mmap = archive.raw_bytes();
+        let mut fused_qkvg_projs = Vec::with_capacity(h.num_layers);
+        for blk in &archive.decoder_blocks {
+            fused_qkvg_projs.push(QMat::concat_rows(
+                mmap,
+                &[&blk.q_proj, &blk.k_proj, &blk.v_proj, &blk.gate_proj],
+            )?);
+        }
+
+        let mut fused_engram_kv_projs = Vec::with_capacity(archive.engrams.len());
+        for site in &archive.engrams {
+            fused_engram_kv_projs.push(QMat::concat_rows(
+                mmap,
+                &[&site.key_proj, &site.value_proj],
+            )?);
+        }
+
+        let lanes = h.mhc_lanes;
+        let mhc = &archive.decoder_mhc;
+        let mut fused_mhc_projs = Vec::with_capacity(h.num_layers);
+        for l in 0..h.num_layers {
+            fused_mhc_projs.push(QMat::concat_row_slices(
+                mmap,
+                &[
+                    (&mhc.phi_pre, l * lanes, lanes),
+                    (&mhc.phi_post, l * lanes, lanes),
+                    (&mhc.phi_res, l * lanes * lanes, lanes * lanes),
+                ],
+            )?);
+        }
+
         Ok(Self {
             archive,
             tokenizer,
             out_vocab,
             global_mask,
             engram_by_layer,
+            fused_qkvg_projs,
+            fused_engram_kv_projs,
+            fused_mhc_projs,
         })
     }
 
@@ -212,6 +252,27 @@ impl NeedleModel {
     #[must_use]
     pub fn engram_site_for_layer(&self, layer: usize) -> Option<usize> {
         self.engram_by_layer.get(layer).copied().flatten()
+    }
+
+    /// Returns the fused `[q_proj, k_proj, v_proj, gate_proj]` weight matrix for `layer`.
+    #[inline]
+    #[must_use]
+    pub fn fused_qkvg_proj(&self, layer: usize) -> &QMat {
+        &self.fused_qkvg_projs[layer]
+    }
+
+    /// Returns the fused `[key_proj, value_proj]` weight matrix for engram site `site_idx`.
+    #[inline]
+    #[must_use]
+    pub fn fused_engram_kv_proj(&self, site_idx: usize) -> &QMat {
+        &self.fused_engram_kv_projs[site_idx]
+    }
+
+    /// Returns the fused `[phi_pre, phi_post, phi_res]` (`[24, 3072]`) weight matrix for `layer`.
+    #[inline]
+    #[must_use]
+    pub fn fused_mhc_proj(&self, layer: usize) -> &QMat {
+        &self.fused_mhc_projs[layer]
     }
 
     /// Returns the sorted active layer indices for the requested ladder `depth` (`2..=num_layers`).

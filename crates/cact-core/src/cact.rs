@@ -222,6 +222,11 @@ pub struct QMat {
     /// 4-row-tiled per-group norms `[row_quad, gi, 4]` (length `(rows / 4) * n_groups * 4`)
     /// for single-instruction vector scale loads in 4-row-unrolled SIMD kernels.
     pub nf_tiled4: Vec<f32>,
+    /// Optional owned packed index buffer for matrices constructed at load time
+    /// (e.g., via [`QMat::concat_rows`] / [`QMat::concat_row_slices`]) whose rows
+    /// are not contiguous in the backing `.cact` mmap. When `None`, packed indices
+    /// are read zero-copy from `mmap[data_offset .. data_offset + rows * row_bytes]`.
+    pub owned_indices: Option<Vec<u8>>,
 }
 
 impl QMat {
@@ -242,19 +247,270 @@ impl QMat {
         }
         tiled
     }
-    /// Returns the zero-copy packed index slice for this matrix from the backing mmap.
+
+    /// Returns the packed index slice for this matrix (zero-copy from `mmap`, or from
+    /// `owned_indices` for fused matrices).
     #[inline]
     #[must_use]
-    pub fn indices<'a>(&self, mmap: &'a [u8]) -> &'a [u8] {
-        &mmap[self.data_offset..self.data_offset + self.rows * self.row_bytes]
+    pub fn indices<'a>(&'a self, mmap: &'a [u8]) -> &'a [u8] {
+        if let Some(owned) = &self.owned_indices {
+            owned.as_slice()
+        } else {
+            &mmap[self.data_offset..self.data_offset + self.rows * self.row_bytes]
+        }
     }
 
-    /// Returns the zero-copy packed index slice for a single row.
+    /// Returns the packed index slice for a single row.
     #[inline]
     #[must_use]
-    pub fn row_indices<'a>(&self, mmap: &'a [u8], row: usize) -> &'a [u8] {
-        let start = self.data_offset + row * self.row_bytes;
-        &mmap[start..start + self.row_bytes]
+    pub fn row_indices<'a>(&'a self, mmap: &'a [u8], row: usize) -> &'a [u8] {
+        if let Some(owned) = &self.owned_indices {
+            let start = row * self.row_bytes;
+            &owned[start..start + self.row_bytes]
+        } else {
+            let start = self.data_offset + row * self.row_bytes;
+            &mmap[start..start + self.row_bytes]
+        }
+    }
+
+    /// Extracts a contiguous row range `[row_start .. row_start + row_count)` as a `QMat`.
+    ///
+    /// Zero-copy for mmap-backed matrices (`owned_indices == None`); copies only the
+    /// requested row range for owned-buffer matrices. Recomputes `nf_tiled4` for the
+    /// sliced row alignment.
+    pub fn slice_rows(&self, row_start: usize, row_count: usize) -> Result<Self> {
+        let row_end = row_start.checked_add(row_count).ok_or_else(|| {
+            CactError::InvalidModelFormat("QMat::slice_rows row range overflow".into())
+        })?;
+        if row_end > self.rows {
+            return Err(CactError::InvalidModelFormat(format!(
+                "QMat::slice_rows range {row_start}..{row_end} exceeds matrix rows {}",
+                self.rows
+            )));
+        }
+        let nf_start = row_start * self.n_groups;
+        let nf_end = row_end * self.n_groups;
+        if nf_end > self.nf.len() {
+            return Err(CactError::InvalidModelFormat(format!(
+                "QMat::slice_rows norm slice {nf_start}..{nf_end} exceeds nf len {}",
+                self.nf.len()
+            )));
+        }
+        let nf = self.nf[nf_start..nf_end].to_vec();
+        let nf_tiled4 = Self::tile_nf4(&nf, row_count, self.n_groups);
+
+        let (data_offset, owned_indices) = if let Some(owned) = &self.owned_indices {
+            let byte_start = row_start * self.row_bytes;
+            let byte_end = row_end * self.row_bytes;
+            if byte_end > owned.len() {
+                return Err(CactError::InvalidModelFormat(format!(
+                    "QMat::slice_rows owned bytes {byte_start}..{byte_end} exceed len {}",
+                    owned.len()
+                )));
+            }
+            (0, Some(owned[byte_start..byte_end].to_vec()))
+        } else {
+            let byte_off = row_start.checked_mul(self.row_bytes).ok_or_else(|| {
+                CactError::InvalidModelFormat("QMat::slice_rows byte offset overflow".into())
+            })?;
+            let data_offset = self.data_offset.checked_add(byte_off).ok_or_else(|| {
+                CactError::InvalidModelFormat("QMat::slice_rows data_offset overflow".into())
+            })?;
+            (data_offset, None)
+        };
+
+        Ok(Self {
+            rows: row_count,
+            cols: self.cols,
+            group_size: self.group_size,
+            bits: self.bits,
+            n_groups: self.n_groups,
+            row_bytes: self.row_bytes,
+            data_offset,
+            table: self.table,
+            nf,
+            nf_tiled4,
+            owned_indices,
+        })
+    }
+
+    /// Validates a single slice entry for [`QMat::concat_row_slices`] and returns its
+    /// mmap byte range `(abs_start, abs_end)` if it is mmap-backed and non-empty.
+    fn validate_concat_slice(
+        &self,
+        first: &Self,
+        idx: usize,
+        row_start: usize,
+        row_count: usize,
+        mmap_len: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        if self.cols != first.cols
+            || self.group_size != first.group_size
+            || self.bits != first.bits
+            || self.n_groups != first.n_groups
+            || self.row_bytes != first.row_bytes
+            || self.table != first.table
+        {
+            return Err(CactError::InvalidModelFormat(format!(
+                "QMat::concat_row_slices metadata mismatch at index {idx}: \
+                 expected (cols={}, group_size={}, bits={}, n_groups={}, row_bytes={}), \
+                 got (cols={}, group_size={}, bits={}, n_groups={}, row_bytes={})",
+                first.cols,
+                first.group_size,
+                first.bits,
+                first.n_groups,
+                first.row_bytes,
+                self.cols,
+                self.group_size,
+                self.bits,
+                self.n_groups,
+                self.row_bytes,
+            )));
+        }
+
+        let row_end = row_start.checked_add(row_count).ok_or_else(|| {
+            CactError::InvalidModelFormat(format!(
+                "QMat::concat_row_slices row range overflow at index {idx}"
+            ))
+        })?;
+        if row_end > self.rows {
+            return Err(CactError::InvalidModelFormat(format!(
+                "QMat::concat_row_slices range {row_start}..{row_end} exceeds rows {} at index {idx}",
+                self.rows
+            )));
+        }
+        if row_end * self.n_groups > self.nf.len() {
+            return Err(CactError::InvalidModelFormat(format!(
+                "QMat::concat_row_slices norm slice exceeds nf len at index {idx}"
+            )));
+        }
+
+        let byte_start = row_start.checked_mul(self.row_bytes).ok_or_else(|| {
+            CactError::InvalidModelFormat(format!(
+                "QMat::concat_row_slices byte offset overflow at index {idx}"
+            ))
+        })?;
+        let byte_end = row_end.checked_mul(self.row_bytes).ok_or_else(|| {
+            CactError::InvalidModelFormat(format!(
+                "QMat::concat_row_slices byte length overflow at index {idx}"
+            ))
+        })?;
+
+        if let Some(owned) = &self.owned_indices {
+            if byte_end > owned.len() {
+                return Err(CactError::InvalidModelFormat(format!(
+                    "QMat::concat_row_slices owned bytes exceed len at index {idx}"
+                )));
+            }
+            Ok(None)
+        } else {
+            let abs_start = self.data_offset.checked_add(byte_start).ok_or_else(|| {
+                CactError::InvalidModelFormat(format!(
+                    "QMat::concat_row_slices mmap start overflow at index {idx}"
+                ))
+            })?;
+            let abs_end = self.data_offset.checked_add(byte_end).ok_or_else(|| {
+                CactError::InvalidModelFormat(format!(
+                    "QMat::concat_row_slices mmap end overflow at index {idx}"
+                ))
+            })?;
+            if abs_end > mmap_len {
+                return Err(CactError::InvalidModelFormat(format!(
+                    "QMat::concat_row_slices mmap slice {abs_start}..{abs_end} exceeds mmap len {mmap_len} at index {idx}"
+                )));
+            }
+            Ok((row_count > 0).then_some((abs_start, abs_end)))
+        }
+    }
+
+    /// Vertically concatenates row slices `(mat, row_start, row_count)` of shared-input
+    /// `QMat` matrices into a single `QMat`.
+    ///
+    /// All input matrices must share `cols`, `group_size`, `bits`, `n_groups`, `row_bytes`,
+    /// and quantization codebook `table`. Stays zero-copy if all non-empty slices are already
+    /// contiguous in `mmap`; otherwise packs the concatenated rows into `owned_indices`.
+    pub fn concat_row_slices(mmap: &[u8], slices: &[(&Self, usize, usize)]) -> Result<Self> {
+        if slices.is_empty() {
+            return Err(CactError::InvalidModelFormat(
+                "QMat::concat_row_slices requires at least one matrix slice".into(),
+            ));
+        }
+
+        let first = slices[0].0;
+        let mut total_rows = 0usize;
+        let mut contiguous_start: Option<usize> = None;
+        let mut contiguous_end: Option<usize> = None;
+        let mut is_contiguous = true;
+
+        for (idx, &(mat, row_start, row_count)) in slices.iter().enumerate() {
+            let mmap_range =
+                mat.validate_concat_slice(first, idx, row_start, row_count, mmap.len())?;
+            if row_count > 0 {
+                match (mmap_range, contiguous_end) {
+                    (Some((abs_start, abs_end)), None) => {
+                        contiguous_start = Some(abs_start);
+                        contiguous_end = Some(abs_end);
+                    }
+                    (Some((abs_start, abs_end)), Some(prev_end)) if prev_end == abs_start => {
+                        contiguous_end = Some(abs_end);
+                    }
+                    _ => is_contiguous = false,
+                }
+            }
+            total_rows = total_rows.checked_add(row_count).ok_or_else(|| {
+                CactError::InvalidModelFormat("QMat::concat_row_slices total rows overflow".into())
+            })?;
+        }
+
+        let mut nf = Vec::with_capacity(total_rows * first.n_groups);
+        for &(mat, row_start, row_count) in slices {
+            let start = row_start * mat.n_groups;
+            let end = (row_start + row_count) * mat.n_groups;
+            nf.extend_from_slice(&mat.nf[start..end]);
+        }
+        let nf_tiled4 = Self::tile_nf4(&nf, total_rows, first.n_groups);
+
+        let (data_offset, owned_indices) = if is_contiguous && total_rows > 0 {
+            (contiguous_start.unwrap_or(0), None)
+        } else if total_rows == 0 {
+            (0, Some(Vec::new()))
+        } else {
+            let mut buf = Vec::with_capacity(total_rows * first.row_bytes);
+            for &(mat, row_start, row_count) in slices {
+                let src = mat.indices(mmap);
+                let start = row_start * mat.row_bytes;
+                let end = (row_start + row_count) * mat.row_bytes;
+                buf.extend_from_slice(&src[start..end]);
+            }
+            (0, Some(buf))
+        };
+
+        Ok(Self {
+            rows: total_rows,
+            cols: first.cols,
+            group_size: first.group_size,
+            bits: first.bits,
+            n_groups: first.n_groups,
+            row_bytes: first.row_bytes,
+            data_offset,
+            table: first.table,
+            nf,
+            nf_tiled4,
+            owned_indices,
+        })
+    }
+
+    /// Vertically concatenates full shared-input `QMat` matrices into a single `QMat`.
+    ///
+    /// Equivalent to [`QMat::concat_row_slices`] over `(mat, 0, mat.rows)` for each matrix.
+    pub fn concat_rows(mmap: &[u8], mats: &[&Self]) -> Result<Self> {
+        if mats.is_empty() {
+            return Err(CactError::InvalidModelFormat(
+                "QMat::concat_rows requires at least one matrix".into(),
+            ));
+        }
+        let slices: Vec<(&Self, usize, usize)> = mats.iter().map(|&m| (m, 0, m.rows)).collect();
+        Self::concat_row_slices(mmap, &slices)
     }
 }
 
@@ -1280,6 +1536,7 @@ impl<'a> TensorLoader<'a> {
             table,
             nf,
             nf_tiled4,
+            owned_indices: None,
         })
     }
 
