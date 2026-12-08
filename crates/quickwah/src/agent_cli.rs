@@ -87,7 +87,7 @@ pub struct AgentArgs {
     pub prefix_cache_capacity: usize,
 
     /// Optional cap on `<think>` reasoning tokens (`None` = unlimited, `0` = immediate `</think>`).
-    #[arg(long, env = "QUICKWAH_MAX_THINK_TOKENS")]
+    #[arg(long, env = "QUICKWAH_AGENT_MAX_THINK_TOKENS")]
     pub max_think_tokens: Option<usize>,
 
     /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
@@ -251,7 +251,7 @@ mod tests {
                 "prefix_cache_capacity",
                 "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
             ),
-            ("max_think_tokens", "QUICKWAH_MAX_THINK_TOKENS"),
+            ("max_think_tokens", "QUICKWAH_AGENT_MAX_THINK_TOKENS"),
             ("ha_url", "QUICKWAH_HA_URL"),
             ("ha_token", "QUICKWAH_HA_TOKEN"),
             ("ha_refresh_secs", "QUICKWAH_HA_REFRESH_SECS"),

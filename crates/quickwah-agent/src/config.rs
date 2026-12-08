@@ -73,7 +73,7 @@ impl ConfidenceThresholds {
     }
 }
 
-/// Parses an optional `QUICKWAH_MAX_THINK_TOKENS` value into `Option<usize>`.
+/// Parses an optional `QUICKWAH_AGENT_MAX_THINK_TOKENS` value into `Option<usize>`.
 ///
 /// An empty or whitespace-only string maps to `Ok(None)` (unlimited thinking).
 /// `"0"` maps to `Ok(Some(0))` (immediate `</think>` low-latency mode).

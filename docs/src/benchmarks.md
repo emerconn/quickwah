@@ -202,7 +202,7 @@ Measured on `ha_assist_multi` (6 HA Assist tools, cached prefix) comparing `gene
 
 ### Think-Token Budget Sweep (`max_think_tokens`)
 
-Measured on `ha_assist_multi` (cached prefix, `PrefixKvCache::restore_into`, `ProbeAccumulator` disabled) across `max_think_tokens` budgets (`0`, `8`, `16`, `32`, `unlimited`). At `L=12`, setting `QUICKWAH_MAX_THINK_TOKENS=0` emits `<think></think><tool_call>` immediately, cutting generated tokens from `54` to `26` and E2E latency by **1.92×** on NAS (`649.50 → 337.49 ms`) and **1.81×** on Desktop (`141.79 → 78.45 ms`) while preserving the exact `set_temperature` tool call. Mid-thought truncation (`8`, `16`) can cause empty `[]` tool outputs at `L=16`, so validate budgets at your chosen depth.
+Measured on `ha_assist_multi` (cached prefix, `PrefixKvCache::restore_into`, `ProbeAccumulator` disabled) across `max_think_tokens` budgets (`0`, `8`, `16`, `32`, `unlimited`). At `L=12`, setting `QUICKWAH_AGENT_MAX_THINK_TOKENS=0` emits `<think></think><tool_call>` immediately, cutting generated tokens from `54` to `26` and E2E latency by **1.92×** on NAS (`649.50 → 337.49 ms`) and **1.81×** on Desktop (`141.79 → 78.45 ms`) while preserving the exact `set_temperature` tool call. Mid-thought truncation (`8`, `16`) can cause empty `[]` tool outputs at `L=16`, so validate budgets at your chosen depth.
 
 #### NAS — Celeron J4125 (4-core, SSSE3/SSE4.1 / no AVX)
 

@@ -202,7 +202,7 @@ pub struct AllArgs {
     pub agent_prefix_cache_capacity: usize,
 
     /// Optional cap on Agent `<think>` reasoning tokens (`None` = unlimited, `0` = immediate `</think>`).
-    #[arg(long, env = "QUICKWAH_MAX_THINK_TOKENS")]
+    #[arg(long, env = "QUICKWAH_AGENT_MAX_THINK_TOKENS")]
     pub agent_max_think_tokens: Option<usize>,
 
     /// Optional bearer API key required on incoming Agent `/v1/*` requests (never logged).
@@ -619,7 +619,7 @@ mod tests {
                 "agent_prefix_cache_capacity",
                 "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
             ),
-            ("agent_max_think_tokens", "QUICKWAH_MAX_THINK_TOKENS"),
+            ("agent_max_think_tokens", "QUICKWAH_AGENT_MAX_THINK_TOKENS"),
             ("agent_api_key", "QUICKWAH_AGENT_API_KEY"),
             ("tts_uri", "QUICKWAH_TTS_URI"),
             ("tts_model_dir", "QUICKWAH_TTS_MODEL_DIR"),
