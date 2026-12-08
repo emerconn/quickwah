@@ -18,9 +18,9 @@
 
 ### Text-to-Speech (`quickwah-tts` or `quickwah`)
 
-1. Start `quickwah-tts` or `quickwah` (container port `10200`, mapped to host port `10302` in the quick start).
+1. Start `quickwah-tts` or `quickwah` (default TTS port `10200`).
 2. In Home Assistant, go to **Settings → Devices & Services → Add Integration** → **Wyoming Protocol**.
-3. Enter the host/IP and port `10302`.
+3. Enter the host/IP and port `10200`.
 4. Go to **Settings → Voice Assistants**, open your Assist pipeline, and select **quickwah-tts** as the Text-to-speech engine.
 
 ## Configuration Reference
