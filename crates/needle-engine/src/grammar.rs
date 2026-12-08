@@ -34,6 +34,10 @@ use crate::{NeedleError, Result};
 /// Maximum number of active NFA branches retained for `anyOf`/`oneOf` unions.
 const MAX_ACTIVE_BRANCHES: usize = 64;
 
+/// Maximum number of tool call objects permitted in a single `<tool_call>[...]` array.
+/// Prevents greedy decode repetition loops from emitting unbounded duplicate calls.
+const MAX_TOOL_CALLS_PER_TURN: u8 = 4;
+
 /// Index into [`CompiledSchema::nodes`].
 type SchemaId = usize;
 
@@ -492,6 +496,7 @@ impl ToolCallGrammar {
             schema: Arc::clone(&self.schema),
             branches: vec![Branch {
                 stack: vec![Frame::ExpectValue(self.schema.root)],
+                tool_calls_emitted: 0,
             }],
         }
     }
@@ -632,6 +637,7 @@ enum Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Branch {
     stack: Vec<Frame>,
+    tool_calls_emitted: u8,
 }
 
 /// Active byte-level parse state for a [`ToolCallGrammar`].
@@ -1818,6 +1824,7 @@ fn step_tool_call_array(
             }
             if b == b'}' {
                 let mut next = branch.clone();
+                next.tool_calls_emitted = next.tool_calls_emitted.saturating_add(1);
                 *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
                     schema_id,
                     stage: ToolCallArrayStage::AfterCallClose,
@@ -1834,7 +1841,7 @@ fn step_tool_call_array(
                 let mut next = branch.clone();
                 next.stack.pop();
                 push_branch(out, next);
-            } else if b == b',' {
+            } else if b == b',' && branch.tool_calls_emitted < MAX_TOOL_CALLS_PER_TURN {
                 let mut next = branch.clone();
                 *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
                     schema_id,

@@ -324,9 +324,27 @@ fn parse_response_with_recovery(
                         text: None,
                     };
                 }
+                let salvaged = salvage_leading_tool_calls(candidate);
+                if !salvaged.is_empty() {
+                    warn!(
+                        prompt_tokens,
+                        completion_tokens,
+                        recovered_calls = salvaged.len(),
+                        "salvaged complete leading tool call(s) from truncated <tool_call> array"
+                    );
+                    return ParsedResponse {
+                        thinking: None,
+                        tool_calls: salvaged,
+                        has_tool_call_block: true,
+                        text: None,
+                    };
+                }
             }
 
-            let preview: String = raw_output.chars().take(300).collect();
+            let preview_src = raw_output
+                .find(TOOL_CALL_OPEN)
+                .map_or(raw_output, |pos| &raw_output[pos..]);
+            let preview: String = preview_src.chars().take(600).collect();
             warn!(
                 error = %err,
                 prompt_tokens,
@@ -342,6 +360,60 @@ fn parse_response_with_recovery(
             }
         }
     }
+}
+
+/// Extracts and deduplicates any complete leading `{...}` [`ToolCall`] objects from a truncated
+/// `<tool_call>[{...}, {...` JSON array.
+fn salvage_leading_tool_calls(candidate: &str) -> Vec<ToolCall> {
+    let trimmed = candidate.trim_start();
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, ch) in rest.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(start) = obj_start.take() {
+                        if let Ok(call) = serde_json::from_str::<ToolCall>(&rest[start..=idx]) {
+                            if !calls.contains(&call) {
+                                calls.push(call);
+                            }
+                        }
+                    }
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    calls
 }
 
 #[cfg(test)]
@@ -380,5 +452,18 @@ mod tests {
         let parsed = parse_response_with_recovery(raw, 400, 384);
         assert!(parsed.is_refusal());
         assert_eq!(parsed.tool_calls.len(), 0);
+    }
+
+    #[test]
+    fn recovery_salvages_and_deduplicates_complete_leading_calls_from_truncated_array() {
+        let raw = r#"<think>Set thermostat.</think>
+<tool_call>[{"name":"climate_hass_climate_set_temperature","arguments":{"name":"Thermostat","temperature":70}},{"name":"climate_hass_climate_set_temperature","arguments":{"name":"Thermostat","temperature":70}},{"name":"climate_hass_climate_set_temperature","arguments":{"temp"#;
+        let parsed = parse_response_with_recovery(raw, 650, 384);
+        assert!(parsed.has_tool_call_block);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(
+            parsed.tool_calls[0].name,
+            "climate_hass_climate_set_temperature"
+        );
     }
 }
