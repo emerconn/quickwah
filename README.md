@@ -35,12 +35,12 @@
 | --- | --- |
 | **Download size** *(all 3 models baked in)* | **85.8 MB** *(100 MB unpacked)* |
 | **Memory usage** | **~250 MB RAM** |
-| **Full voice turn — Celeron J4125 NAS** *(no AVX)* | **0.74–1.10 s** |
-| **Full voice turn — Ryzen 9 Desktop** | **0.10–0.17 s** |
+| **End-to-end response** *(low-power Celeron J4125)* | **~0.9 s** *(speech → action → spoken reply)* |
+| **End-to-end response** *(desktop Ryzen 9 5950X)* | **~0.13 s** *(speech → action → spoken reply)* |
 | **Speech-to-Text vs `faster-whisper`** | **7–70× faster** (~0.1 s vs 1–8 s) |
-| **Voice synthesis** | **24 kHz**, ~7× real-time on NAS |
+| **Voice reply generation** | **~0.05–0.4 s** *(24 kHz audio)* |
 
-*Want the full numbers, hardware tables, and standalone image sizes? See [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html).*
+See full benchmarks [here](https://emerconn.github.io/quickwah/benchmarks.html).
 
 ## Quick Start
 
@@ -66,11 +66,9 @@ services:
 
 ### 2. Add the Home Assistant integration
 
-1. **Install the custom integration** via HACS (add `https://github.com/emerconn/quickwah` as a custom **Integration** repository) or unzip `quickwah-ha-integration.zip` from the [latest release](https://github.com/emerconn/quickwah/releases/latest) into `/config/custom_components/quickwah/`, then restart Home Assistant.
+1. In **HACS → Integrations → ⋮ → Custom repositories**, add `https://github.com/emerconn/quickwah` as an **Integration**, install **Quickwah**, and restart Home Assistant.
 2. Go to **Settings → Devices & services → + Add integration → Quickwah**.
-3. Follow the 3-step setup wizard—connect Quickwah Agent, confirm Wyoming STT & TTS, and create your Assist voice pipeline.
-
-Future integration updates can be installed in one click right from Home Assistant's **Settings** page.
+3. Follow the 3-step setup wizard—connect the agent, confirm Wyoming STT & TTS, and create your Assist voice pipeline.
 
 ## Documentation
 
