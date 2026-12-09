@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.15.1](https://github.com/emerconn/quickwah/compare/v0.15.0...v0.15.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ha:** display conversation agent as quickwah-agent in Assist pipelines ([#265](https://github.com/emerconn/quickwah/issues/265)) ([572a068](https://github.com/emerconn/quickwah/commit/572a06845791364b0cba431e877c72b1abf930e5))
+
+
+### CI
+
+* **release:** publish quickwah-ha-integration.zip in an independent parallel job ([#263](https://github.com/emerconn/quickwah/issues/263)) ([4ecf4ed](https://github.com/emerconn/quickwah/commit/4ecf4ed59e88aaf231ddb482a20fc58ea4fdf791))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#262](https://github.com/emerconn/quickwah/issues/262)) ([7096b6f](https://github.com/emerconn/quickwah/commit/7096b6fbfa7e30bb703c849f5ac705dff6506ee3))
+
 ## [0.15.0](https://github.com/emerconn/quickwah/compare/v0.14.0...v0.15.0) (2026-12-09)
 
 
