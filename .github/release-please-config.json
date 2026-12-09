@@ -28,6 +28,11 @@
           "type": "toml",
           "path": "Cargo.lock",
           "jsonpath": "$.package[?(!@.source)].version"
+        },
+        {
+          "type": "json",
+          "path": "custom_components/quickwah/manifest.json",
+          "jsonpath": "$.version"
         }
       ]
     }
