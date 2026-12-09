@@ -9,7 +9,7 @@
 
 ---
 
-- [Whistle Specification](whistle-spec.md)
-- [Needle 3 Specification](needle-spec.md)
-- [TTS Specification](tts-spec.md)
+- [Whistle Specs](whistle-spec.md)
+- [Needle 3 Specs](needle-spec.md)
+- [KittenTTS 2 Specs](tts-spec.md)
 - [Changelog](changelog.md)

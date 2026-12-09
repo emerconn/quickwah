@@ -60,7 +60,7 @@ A two-tier design keeps common commands instant while unlocking natural language
 - **Confidence gating & probe-pool retrieval**: Ships with a calibrated `confidence_head` (`code = 2`) for act/confirm/refuse gating, and exposes its 3,072-float probe pool for deterministic cosine shortlisting of large Home Assistant entity/tool catalogs (the current release does not ship a contrastive embedding head; keeping prompts under ~24 tools preserves accuracy).
 - **Action & reply loop**: Emits structured Home Assistant Assist API tool calls (e.g., `HassTurnOn`, `HassLightSet`, `HassGetState`) over an OpenAI-compatible `/v1/chat/completions` endpoint, lets Home Assistant execute the actions, and returns fast templated confirmations (or formatted query answers) for TTS.
 
-See the [Needle 3 Technical Specification](needle-spec.md) for byte-level container details, wire prompt format, confidence-head math, and the full implementation plan.
+See the [Needle 3 Specs](needle-spec.md) for byte-level container details, wire prompt format, confidence-head math, and the full implementation plan.
 
 ### 4. TTS ([`KittenTTS 2`](https://github.com/KittenML/KittenTTS) Nano & Pico) — Built
 
@@ -125,11 +125,11 @@ While Home Assistant's per-stage local hops only add ~0.5–2 ms, the all-in-one
 
 Progress is tracked in the [End-to-End Voice Assistant Roadmap (#120)](https://github.com/emerconn/quickwah/issues/120):
 
-1. **STT (`quickwah-stt` / Whistle)** — Done ([Whistle Specification](whistle-spec.md)).
+1. **STT (`quickwah-stt` / Whistle)** — Done ([Whistle Specs](whistle-spec.md)).
 2. **Shared core (`cact-core`) & `hada_mlp` `768→1024`** — Done ([#114](https://github.com/emerconn/quickwah/pull/114)). Extracted shared `.cact` loader, probe head parsing, and SIMD kernels with zero regression on Whistle benchmarks.
-3. **Needle 3 engine (`needle-engine`)** — Done ([#115](https://github.com/emerconn/quickwah/issues/115) / [#122](https://github.com/emerconn/quickwah/pull/122)). Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specification](needle-spec.md)).
+3. **Needle 3 engine (`needle-engine`)** — Done ([#115](https://github.com/emerconn/quickwah/issues/115) / [#122](https://github.com/emerconn/quickwah/pull/122)). Decoder stack, sliding-window KV cache, batched prefill, 20-layer ladder, and golden parity against the quantized float32 reference ([Needle 3 Specs](needle-spec.md)).
 4. **HA Conversation Agent (`quickwah-agent`)** — Done ([#116](https://github.com/emerconn/quickwah/issues/116) / [#124](https://github.com/emerconn/quickwah/pull/124)). Prefix KV caching, `confidence_head` gating, probe-pool tool/entity shortlisting, byte-level JSON grammar constraints, and OpenAI-compatible `/v1/chat/completions` endpoint paired with local-first `hassil`.
-5. **TTS (`tts-engine` / `quickwah-tts`)** — Done ([#117](https://github.com/emerconn/quickwah/issues/117)). Pure-Rust `KittenTTS 2` (Pico 7.2M & Nano 17M) 24 kHz synthesis with espeak-free English G2P over Wyoming TCP ([TTS Specification](tts-spec.md)).
+5. **TTS (`tts-engine` / `quickwah-tts`)** — Done ([#117](https://github.com/emerconn/quickwah/issues/117)). Pure-Rust `KittenTTS 2` (Pico 7.2M & Nano 17M) 24 kHz synthesis with espeak-free English G2P over Wyoming TCP ([KittenTTS 2 Specs](tts-spec.md)).
 6. **Multi-target packaging & low-end benchmarking (`quickwah` all-in-one & standalone images)** — Done ([#118](https://github.com/emerconn/quickwah/issues/118)). Feature-gated `quickwah`, `quickwah-stt`, `quickwah-agent`, and `quickwah-tts` binaries and multi-arch `FROM scratch` containers from one multi-target `Dockerfile`, with container-to-container benchmarks on Desktop (Ryzen 9 5950X) and NAS (Celeron J4125) ([Benchmarks](benchmarks.md)).
 
 ## Potential Future Optimizations
