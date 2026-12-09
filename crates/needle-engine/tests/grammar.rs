@@ -1430,3 +1430,215 @@ fn production_agent_options_emit_accurate_tool_calls_across_depths_if_model_pres
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn repetition_loop_guard_breaks_l20_think_and_l12_loops_if_model_present() {
+    let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");
+    if !model_path.exists() {
+        eprintln!(
+            "skipping repetition_loop_guard_breaks_l20_think_and_l12_loops_if_model_present: {} not present",
+            model_path.display()
+        );
+        return;
+    }
+    let model = NeedleModel::from_file(&model_path).expect("load needle3.cact");
+
+    let tools = vec![
+        json!({
+            "name": "hass_turn_off",
+            "description": "Turns off/closes a device or entity",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "area": {"type": "string"},
+                    "floor": {"type": "string"},
+                    "domain": {"type": "array", "items": {"type": "string"}},
+                    "device_class": {"type": "array", "items": {"type": "string"}}
+                }
+            }
+        }),
+        json!({
+            "name": "hass_turn_on",
+            "description": "Turns on/opens a device or entity",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "area": {"type": "string"},
+                    "floor": {"type": "string"},
+                    "domain": {"type": "array", "items": {"type": "string"}},
+                    "device_class": {"type": "array", "items": {"type": "string"}}
+                }
+            }
+        }),
+        json!({
+            "name": "hass_climate_set_temperature",
+            "description": "Sets the target temperature of a climate device or area",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "area": {"type": "string"},
+                    "temperature": {"type": "number"}
+                },
+                "required": ["temperature"]
+            }
+        }),
+        json!({
+            "name": "assist_satellite_broadcast",
+            "description": "Broadcast a message to all assist satellites",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string"}
+                },
+                "required": ["message"]
+            }
+        }),
+    ];
+
+    let grammar = ToolCallGrammar::from_tools(&tools).expect("compile grammar");
+    let mask = TokenGrammarMask::new(model.tokenizer(), grammar);
+    let mut ws = model.new_workspace();
+
+    let system = "You are a voice assistant for Home Assistant. Answer in plain text. Keep it simple and to the point.";
+    let entity_ctx = "<context>Kitchen Light (Kitchen); Kitchen Island (Kitchen); BedroomLamp1 (Bedroom); BedroomLamp2 (Bedroom); Living Room Lamp (Living Room); Living Room Thermostat (Living Room); Hallway Light (Hallway); Office Desk Light (Office); Porch Light (Porch)</context>";
+
+    let build_prompt = |ctx: Option<&str>, utterance: &str| {
+        let mut p = needle_engine::format_prefix(Some(system), &tools).expect("format_prefix");
+        if let Some(c) = ctx {
+            p.push('\n');
+            p.push_str(c);
+        }
+        p.push_str(&needle_engine::format_first_user_turn(utterance));
+        model.tokenizer().encode_prompt(&p)
+    };
+
+    // 1. Non-looping L=20 prompt must remain bit-exact with `guard_repetition_loops = false`.
+    {
+        let prompt_tokens = build_prompt(None, "All lights off.");
+        let opts_guarded = GenerateOptions {
+            depth: 20,
+            max_new_tokens: 384,
+            forced_first_token: Some(THINK_OPEN_ID),
+            think_repetition_penalty: 1.0,
+            force_tool_call_after_think: true,
+            guard_repetition_loops: true,
+            ..GenerateOptions::default()
+        };
+        let opts_raw = GenerateOptions {
+            guard_repetition_loops: false,
+            ..opts_guarded.clone()
+        };
+        let mut c1 = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 384);
+        let out_guarded = generate_constrained(
+            &model,
+            &prompt_tokens,
+            &opts_guarded,
+            Some(&mask),
+            &mut c1,
+            &mut ws,
+        )
+        .expect("guarded");
+        let mut c2 = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 384);
+        let out_raw = generate_constrained(
+            &model,
+            &prompt_tokens,
+            &opts_raw,
+            Some(&mask),
+            &mut c2,
+            &mut ws,
+        )
+        .expect("raw");
+        assert_eq!(
+            out_guarded, out_raw,
+            "non-looping L=20 trace must stay bit-exact when loop guard is enabled"
+        );
+    }
+
+    // 2. L=20 prompts with entity context that previously looped to 384 tokens must break early
+    //    and emit valid `hass_turn_off` tool calls.
+    for utterance in ["All lights off.", "Kitchen lights off."] {
+        let prompt_tokens = build_prompt(Some(entity_ctx), utterance);
+        let opts = GenerateOptions {
+            depth: 20,
+            max_new_tokens: 384,
+            forced_first_token: Some(THINK_OPEN_ID),
+            think_repetition_penalty: 1.0,
+            force_tool_call_after_think: true,
+            ..GenerateOptions::default()
+        };
+        let mut cache = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 384);
+        let out = generate_constrained(
+            &model,
+            &prompt_tokens,
+            &opts,
+            Some(&mask),
+            &mut cache,
+            &mut ws,
+        )
+        .expect("L=20 generate_constrained");
+        assert!(
+            out.tokens.len() < 200,
+            "L=20 '{utterance}': expected loop guard to break well below 384 tokens, got {}",
+            out.tokens.len()
+        );
+        let decoded = model.tokenizer().decode(&out.tokens);
+        let parsed = parse_response(&decoded).expect("parse L=20 response");
+        assert!(
+            parsed.has_tool_call_block && !parsed.tool_calls.is_empty(),
+            "L=20 '{utterance}': expected non-empty tool_calls, got {decoded:?}"
+        );
+        assert!(
+            parsed.tool_calls.iter().any(|c| c.name == "hass_turn_off"),
+            "L=20 '{utterance}': expected hass_turn_off, got {:?}",
+            parsed.tool_calls
+        );
+    }
+
+    // 3. L=12 with `max_think_tokens = None` and `max_think_tokens = Some(0)` on
+    //    "Set thermostat to 70 degrees." must both terminate cleanly well below 384 tokens.
+    for max_think in [None, Some(0usize)] {
+        let prompt_tokens = build_prompt(Some(entity_ctx), "Set thermostat to 70 degrees.");
+        let opts = GenerateOptions {
+            depth: 12,
+            max_new_tokens: 384,
+            forced_first_token: Some(THINK_OPEN_ID),
+            max_think_tokens: max_think,
+            think_repetition_penalty: 1.15,
+            force_tool_call_after_think: true,
+            ..GenerateOptions::default()
+        };
+        let mut cache = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 384);
+        let out = generate_constrained(
+            &model,
+            &prompt_tokens,
+            &opts,
+            Some(&mask),
+            &mut cache,
+            &mut ws,
+        )
+        .expect("L=12 generate_constrained");
+        assert!(
+            out.tokens.len() < 200,
+            "L=12 max_think={max_think:?}: expected < 200 tokens, got {}",
+            out.tokens.len()
+        );
+        let decoded = model.tokenizer().decode(&out.tokens);
+        let parsed = parse_response(&decoded).expect("parse L=12 response");
+        assert!(
+            parsed.has_tool_call_block && !parsed.tool_calls.is_empty(),
+            "L=12 max_think={max_think:?}: expected tool_calls, got {decoded:?}"
+        );
+        assert!(
+            parsed
+                .tool_calls
+                .iter()
+                .any(|c| c.name == "hass_climate_set_temperature"),
+            "L=12 max_think={max_think:?}: expected hass_climate_set_temperature, got {:?}",
+            parsed.tool_calls
+        );
+    }
+}
