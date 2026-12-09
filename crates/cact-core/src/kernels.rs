@@ -13888,12 +13888,21 @@ mod tests {
     fn qmat_vec_serial_and_parallel_match_scalar() {
         let mut rng = XorShift64::new(0x0A7_513D_0001);
         // Test both CQ2 and CQ4, and both below and above PARALLEL_ROW_THRESHOLD (2048).
-        for &(bits, rows, cols, group_size) in &[
-            (2u8, 16usize, 512usize, 64usize),
-            (4u8, 64usize, 512usize, 128usize),
-            (2u8, 512usize, 512usize, 128usize),
-            (4u8, 2176usize, 512usize, 64usize),
-        ] {
+        let cases: &[(u8, usize, usize, usize)] = if cfg!(miri) {
+            &[
+                (2u8, 16usize, 128usize, 64usize),
+                (4u8, 33usize, 256usize, 128usize),
+                (4u8, 2052usize, 128usize, 64usize),
+            ]
+        } else {
+            &[
+                (2u8, 16usize, 512usize, 64usize),
+                (4u8, 64usize, 512usize, 128usize),
+                (2u8, 512usize, 512usize, 128usize),
+                (4u8, 2176usize, 512usize, 64usize),
+            ]
+        };
+        for &(bits, rows, cols, group_size) in cases {
             let n_groups = cols.div_ceil(group_size);
             let row_bytes = (n_groups * group_size * usize::from(bits)) / 8;
             let mmap: Vec<u8> = (0..rows * row_bytes).map(|_| rng.next_u8()).collect();
@@ -15653,22 +15662,36 @@ mod tests {
     fn qmat_mat_bit_exact_all_m_and_backends() {
         let mut rng = XorShift64::new(0xBA7C_4ED0_6801);
 
-        let configs = [
-            // (bits, rows, row_start, row_count, cols, group_size, with_min_weight)
-            (2u8, 1usize, 0usize, 1usize, 128usize, 128usize, false),
-            (2u8, 7usize, 0usize, 7usize, 300usize, 128usize, false),
-            (2u8, 17usize, 3usize, 11usize, 512usize, 128usize, false),
-            (2u8, 9usize, 0usize, 9usize, 1280usize, 128usize, false),
-            (2u8, 9usize, 1usize, 5usize, 512usize, 128usize, true),
-            (2u8, 7usize, 0usize, 7usize, 256usize, 64usize, false),
-            (4u8, 1usize, 0usize, 1usize, 128usize, 128usize, false),
-            (4u8, 7usize, 0usize, 7usize, 300usize, 128usize, false),
-            (4u8, 17usize, 2usize, 13usize, 512usize, 128usize, false),
-            (4u8, 9usize, 0usize, 9usize, 512usize, 128usize, true),
-            (4u8, 7usize, 0usize, 7usize, 256usize, 64usize, false),
-        ];
+        let configs: &[(u8, usize, usize, usize, usize, usize, bool)] = if cfg!(miri) {
+            &[
+                // (bits, rows, row_start, row_count, cols, group_size, with_min_weight)
+                (2u8, 1usize, 0usize, 1usize, 128usize, 128usize, false),
+                (2u8, 17usize, 3usize, 11usize, 256usize, 128usize, false),
+                (2u8, 9usize, 1usize, 5usize, 256usize, 128usize, true),
+                (2u8, 7usize, 0usize, 7usize, 128usize, 64usize, false),
+                (4u8, 1usize, 0usize, 1usize, 128usize, 128usize, false),
+                (4u8, 17usize, 2usize, 13usize, 256usize, 128usize, false),
+                (4u8, 9usize, 0usize, 9usize, 256usize, 128usize, true),
+                (4u8, 7usize, 0usize, 7usize, 128usize, 64usize, false),
+            ]
+        } else {
+            &[
+                // (bits, rows, row_start, row_count, cols, group_size, with_min_weight)
+                (2u8, 1usize, 0usize, 1usize, 128usize, 128usize, false),
+                (2u8, 7usize, 0usize, 7usize, 300usize, 128usize, false),
+                (2u8, 17usize, 3usize, 11usize, 512usize, 128usize, false),
+                (2u8, 9usize, 0usize, 9usize, 1280usize, 128usize, false),
+                (2u8, 9usize, 1usize, 5usize, 512usize, 128usize, true),
+                (2u8, 7usize, 0usize, 7usize, 256usize, 64usize, false),
+                (4u8, 1usize, 0usize, 1usize, 128usize, 128usize, false),
+                (4u8, 7usize, 0usize, 7usize, 300usize, 128usize, false),
+                (4u8, 17usize, 2usize, 13usize, 512usize, 128usize, false),
+                (4u8, 9usize, 0usize, 9usize, 512usize, 128usize, true),
+                (4u8, 7usize, 0usize, 7usize, 256usize, 64usize, false),
+            ]
+        };
 
-        for &(bits, rows, row_start, row_count, cols, group_size, with_min_weight) in &configs {
+        for &(bits, rows, row_start, row_count, cols, group_size, with_min_weight) in configs {
             let n_groups = cols.div_ceil(group_size);
             let row_bytes = (n_groups * group_size * usize::from(bits)) / 8;
             let mmap: Vec<u8> = (0..rows * row_bytes).map(|_| rng.next_u8()).collect();
@@ -15725,7 +15748,12 @@ mod tests {
                 );
             }
 
-            for m in 0..=max_m {
+            let m_list: &[usize] = if cfg!(miri) {
+                &[0, 1, 4, 5, 9]
+            } else {
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+            };
+            for &m in m_list {
                 let act_refs: Vec<&QuantizedActivation> = acts_owned[..m].iter().collect();
 
                 let check_exact = |label: &str, got: &[Vec<f32>]| {
@@ -15869,10 +15897,14 @@ mod tests {
     #[test]
     fn qmat_mat_slice_parallel_lm_head_bit_exact() {
         let mut rng = XorShift64::new(0x1E4D_6802_BEEF);
-        let rows = PARALLEL_ROW_THRESHOLD + 453; // > 2048, non-multiple of PARALLEL_ROW_CHUNK
+        let rows = if cfg!(miri) {
+            PARALLEL_ROW_THRESHOLD + 13
+        } else {
+            PARALLEL_ROW_THRESHOLD + 453 // > 2048, non-multiple of PARALLEL_ROW_CHUNK
+        };
         let row_start = 7;
         let row_count = rows - row_start - 3;
-        let cols = 512;
+        let cols = if cfg!(miri) { 128 } else { 512 };
         let group_size = 128;
         let n_groups = cols / group_size;
 
@@ -15906,7 +15938,7 @@ mod tests {
                 owned_indices: None,
             };
 
-            let max_m = 9usize;
+            let max_m = if cfg!(miri) { 5usize } else { 9usize };
             let mut acts_owned = Vec::with_capacity(max_m);
             for _ in 0..max_m {
                 let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
@@ -15927,7 +15959,8 @@ mod tests {
                 );
             }
 
-            for m in [1usize, 4, 5, 9] {
+            let m_list: &[usize] = if cfg!(miri) { &[1, 5] } else { &[1, 4, 5, 9] };
+            for &m in m_list {
                 let act_refs: Vec<&QuantizedActivation> = acts_owned[..m].iter().collect();
                 let mut got = vec![vec![0.0f32; row_count]; m];
                 let mut slices: Vec<&mut [f32]> = got.iter_mut().map(Vec::as_mut_slice).collect();
@@ -16383,7 +16416,17 @@ mod tests {
         let mut rng = XorShift64::new(0x1550_4800_C024);
         let group_size = 128usize;
         let max_m = 17usize;
-        let cols = 512usize; // 4 groups -> multi-group K accumulation
+        let cols = if cfg!(miri) { 256usize } else { 512usize }; // multi-group K accumulation
+        let row_list: &[usize] = if cfg!(miri) {
+            &[1, 3, 4, 5, 9, 17]
+        } else {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        };
+        let m_list: &[usize] = if cfg!(miri) {
+            &[1, 3, 4, 5, 9, 16, 17]
+        } else {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        };
 
         let mut acts_owned = Vec::with_capacity(max_m);
         for _ in 0..max_m {
@@ -16403,7 +16446,7 @@ mod tests {
                 *slot = v;
             }
 
-            for rows in 1..=17usize {
+            for &rows in row_list {
                 let mut mmap = Vec::new();
                 let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
 
@@ -16416,7 +16459,7 @@ mod tests {
                     qmat_mat_slice_scalar(&mmap, &mat, 0, rows, &all_refs, &mut exp_slices);
                 }
 
-                for m in 1..=max_m {
+                for &m in m_list {
                     let act_refs = &all_refs[..m];
 
                     let check_slices = |label: &str, got: &[Vec<f32>]| {
@@ -16598,7 +16641,7 @@ mod tests {
     fn qmat_concat_rows_and_slices_bit_exact() {
         let mut rng = XorShift64::new(0xC0CA_7158_FACE);
         let group_size = 128usize;
-        let cols = 768usize;
+        let cols = if cfg!(miri) { 256usize } else { 768usize };
 
         for bits in [2u8, 4u8] {
             let mut table = [0i8; 16];
@@ -16612,7 +16655,12 @@ mod tests {
 
             // 1. Non-contiguous matrices with non-multiple-of-4 row counts (5 + 3 + 7 = 15)
             //    and Needle-like fused projection sizes (768 + 96 + 96 + 608 = 1568).
-            for row_specs in [&[5usize, 3, 7][..], &[768usize, 96, 96, 608][..]] {
+            let row_spec_sets: &[&[usize]] = if cfg!(miri) {
+                &[&[5usize, 3, 7], &[32usize, 16, 16, 21]]
+            } else {
+                &[&[5usize, 3, 7], &[768usize, 96, 96, 608]]
+            };
+            for &row_specs in row_spec_sets {
                 let mut mmap = Vec::new();
                 let mut mats = Vec::new();
                 for &r in row_specs {
@@ -16844,12 +16892,23 @@ mod tests {
     fn qmat_vec_sharded_bit_exact_across_row_counts() {
         let mut rng = XorShift64::new(0x54A4_D158_BEEF);
         let group_size = 128usize;
-        let cols = 768usize;
+        let cols = if cfg!(miri) { 256usize } else { 768usize };
         let backend = QMatBackend::detect();
 
         let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
         let mut act = QuantizedActivation::default();
         act.set(&x, group_size);
+
+        let row_counts: &[usize] = if cfg!(miri) {
+            &[24, 65, 128]
+        } else {
+            &[24, 96, 128, 576, 768, 1536, 1568, 8192]
+        };
+        let shard_counts: &[usize] = if cfg!(miri) {
+            &[2, 3, 4]
+        } else {
+            &[2, 3, 4, 8]
+        };
 
         for bits in [2u8, 4u8] {
             let mut table = [0i8; 16];
@@ -16861,7 +16920,7 @@ mod tests {
                 *slot = v;
             }
 
-            for rows in [24usize, 96, 128, 576, 768, 1536, 1568, 8192] {
+            for &rows in row_counts {
                 let mut mmap = Vec::new();
                 let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
 
@@ -16878,7 +16937,7 @@ mod tests {
 
                 // Exercise recursive rayon::join sharding explicitly across 2, 3, 4, 8 shards
                 // regardless of host backend threshold, including unaligned row_start.
-                for shards in [2usize, 3, 4, 8] {
+                for &shards in shard_counts {
                     let mut sharded_out = vec![0.0f32; rows];
                     run_vec_slice_parallel(
                         backend,
@@ -17116,10 +17175,20 @@ mod tests {
             return;
         }
         let mut rng = XorShift64::new(0x55E4_1155_C0DE);
-        let cols = 512usize; // 4 groups of 128
+        let cols = if cfg!(miri) { 256usize } else { 512usize }; // multi-group of 128
         let group_size = 128usize;
         let n_groups = cols / group_size;
         let max_m = 17usize;
+        let row_list: &[usize] = if cfg!(miri) {
+            &[1, 3, 4, 5, 9, 17]
+        } else {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        };
+        let m_list: &[usize] = if cfg!(miri) {
+            &[1, 3, 4, 5, 9, 17]
+        } else {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        };
 
         let mut acts_owned = Vec::with_capacity(max_m);
         for _ in 0..max_m {
@@ -17140,7 +17209,7 @@ mod tests {
                 *slot = v;
             }
 
-            for rows in 1..=17usize {
+            for &rows in row_list {
                 let mmap: Vec<u8> = (0..rows * row_bytes).map(|_| rng.next_u8()).collect();
                 let nf: Vec<f32> = (0..rows * n_groups)
                     .map(|_| rng.next_f32() * 0.25)
@@ -17176,7 +17245,7 @@ mod tests {
                     );
                 }
 
-                for m in 1..=max_m {
+                for &m in m_list {
                     let act_refs: Vec<&QuantizedActivation> = acts_owned[..m].iter().collect();
                     let mut got = vec![vec![0.0f32; row_count]; m];
                     let mut slices: Vec<&mut [f32]> =
@@ -17256,17 +17325,26 @@ mod tests {
         // Shapes covering Needle 3 projections + edge/non-aligned row counts:
         // (rows, cols): tiny mhc_proj (24x3072), boundary (64x512), odd non-16-aligned (77x512),
         // out_proj (768x640), engram_kv_proj (1536x768), qkvg_proj (1728x768).
-        let shapes = [
-            (24usize, 3072usize),
-            (64, 512),
-            (77, 512),
-            (768, 640),
-            (1536, 768),
-            (1728, 768),
-        ];
-        let mut batch_sizes: Vec<usize> = (1..=33).collect();
-        batch_sizes.push(64);
-        batch_sizes.push(65);
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(24, 256), (64, 256), (77, 256)]
+        } else {
+            &[
+                (24usize, 3072usize),
+                (64, 512),
+                (77, 512),
+                (768, 640),
+                (1536, 768),
+                (1728, 768),
+            ]
+        };
+        let batch_sizes: Vec<usize> = if cfg!(miri) {
+            vec![1, 4, 5, 16, 17]
+        } else {
+            let mut v: Vec<usize> = (1..=33).collect();
+            v.push(64);
+            v.push(65);
+            v
+        };
 
         for bits in [2u8, 4u8] {
             let mut table = [0i8; 16];
@@ -17278,7 +17356,7 @@ mod tests {
                 *slot = v;
             }
 
-            for &(rows, cols) in &shapes {
+            for &(rows, cols) in shapes {
                 let mut mmap = Vec::new();
                 let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, bits, table);
 
@@ -17317,15 +17395,24 @@ mod tests {
     fn qmat_mat_2d_sharding_explicit_thread_counts() {
         let mut rng = XorShift64::new(0x1610_742E_AD55);
         let group_size = 128usize;
-        let shapes = [(24usize, 3072usize), (77, 640), (768, 640), (1728, 768)];
-        let batch_sizes = [1usize, 2, 4, 7, 8, 9, 12, 17, 18, 24, 31, 32, 33, 64, 65];
+        let shapes: &[(usize, usize)] = if cfg!(miri) {
+            &[(24, 256), (77, 256)]
+        } else {
+            &[(24usize, 3072usize), (77, 640), (768, 640), (1728, 768)]
+        };
+        let batch_sizes: &[usize] = if cfg!(miri) {
+            &[1, 4, 9, 17]
+        } else {
+            &[1usize, 2, 4, 7, 8, 9, 12, 17, 18, 24, 31, 32, 33, 64, 65]
+        };
+        let thread_counts: &[usize] = if cfg!(miri) { &[1, 4] } else { &[1, 4, 8, 16] };
 
         let mut table = [0i8; 16];
         for (i, slot) in (0i16..).zip(table.iter_mut()) {
             *slot = (i * 15 - 112) as i8;
         }
 
-        for &(rows, cols) in &shapes {
+        for &(rows, cols) in shapes {
             let mut mmap = Vec::new();
             let mat = make_test_qmat(&mut rng, &mut mmap, rows, cols, group_size, 4, table);
             let max_m = *batch_sizes.iter().max().unwrap();
@@ -17341,13 +17428,13 @@ mod tests {
             let mut serial_full = vec![0.0f32; max_m * rows];
             qmat_mat_serial(&mmap, &mat, &acts, &mut serial_full);
 
-            for threads in [1usize, 4, 8, 16] {
+            for &threads in thread_counts {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .expect("failed to build rayon test pool");
                 pool.install(|| {
-                    for &m in &batch_sizes {
+                    for &m in batch_sizes {
                         let mut par_out = vec![f32::NAN; m * rows];
                         qmat_mat(&mmap, &mat, &acts[..m], &mut par_out);
                         for i in 0..m * rows {

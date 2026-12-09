@@ -305,7 +305,7 @@ unsafe fn kernel_4ch_interior_avx2(
                     acc30 = _mm256_fmadd_ps(vw3, x0, acc30);
                     acc31 = _mm256_fmadd_ps(vw3, x1, acc31);
 
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -339,7 +339,7 @@ unsafe fn kernel_4ch_interior_avx2(
                     acc1 = _mm256_fmadd_ps(_mm256_set1_ps(*w1_ptr.add(w_off)), x0, acc1);
                     acc2 = _mm256_fmadd_ps(_mm256_set1_ps(*w2_ptr.add(w_off)), x0, acc2);
                     acc3 = _mm256_fmadd_ps(_mm256_set1_ps(*w3_ptr.add(w_off)), x0, acc3);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -369,7 +369,7 @@ unsafe fn kernel_4ch_interior_avx2(
                     acc1 = _mm_fmadd_ps(_mm_set1_ps(*w1_ptr.add(w_off)), x0, acc1);
                     acc2 = _mm_fmadd_ps(_mm_set1_ps(*w2_ptr.add(w_off)), x0, acc2);
                     acc3 = _mm_fmadd_ps(_mm_set1_ps(*w3_ptr.add(w_off)), x0, acc3);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -446,7 +446,7 @@ unsafe fn kernel_1ch_interior_avx2(
                     let vw = _mm256_set1_ps(*w0_ptr.add(w_off));
                     acc0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x_ptr), acc0);
                     acc1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x_ptr.add(8)), acc1);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -465,7 +465,7 @@ unsafe fn kernel_1ch_interior_avx2(
                 for _ci in 0..c_in {
                     let vw = _mm256_set1_ps(*w0_ptr.add(w_off));
                     acc0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x_ptr), acc0);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -483,7 +483,7 @@ unsafe fn kernel_1ch_interior_avx2(
                 for _ci in 0..c_in {
                     let vw = _mm_set1_ps(*w0_ptr.add(w_off));
                     acc0 = _mm_fmadd_ps(vw, _mm_loadu_ps(x_ptr), acc0);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -583,7 +583,7 @@ unsafe fn kernel_4ch_interior_sse41(
                     acc30 = _mm_add_ps(acc30, _mm_mul_ps(vw3, x0));
                     acc31 = _mm_add_ps(acc31, _mm_mul_ps(vw3, x1));
 
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -617,7 +617,7 @@ unsafe fn kernel_4ch_interior_sse41(
                     acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_set1_ps(*w1_ptr.add(w_off)), x0));
                     acc2 = _mm_add_ps(acc2, _mm_mul_ps(_mm_set1_ps(*w2_ptr.add(w_off)), x0));
                     acc3 = _mm_add_ps(acc3, _mm_mul_ps(_mm_set1_ps(*w3_ptr.add(w_off)), x0));
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -691,7 +691,7 @@ unsafe fn kernel_1ch_interior_sse41(
                     let vw = _mm_set1_ps(*w0_ptr.add(w_off));
                     acc0 = _mm_add_ps(acc0, _mm_mul_ps(vw, _mm_loadu_ps(x_ptr)));
                     acc1 = _mm_add_ps(acc1, _mm_mul_ps(vw, _mm_loadu_ps(x_ptr.add(4))));
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -710,7 +710,7 @@ unsafe fn kernel_1ch_interior_sse41(
                 for _ci in 0..c_in {
                     let vw = _mm_set1_ps(*w0_ptr.add(w_off));
                     acc0 = _mm_add_ps(acc0, _mm_mul_ps(vw, _mm_loadu_ps(x_ptr)));
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -828,7 +828,7 @@ unsafe fn kernel_4ch_interior_neon(
                     acc32 = vfmaq_n_f32(acc32, x2, kw3);
                     acc33 = vfmaq_n_f32(acc33, x3, kw3);
 
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -888,7 +888,7 @@ unsafe fn kernel_4ch_interior_neon(
                     acc30 = vfmaq_n_f32(acc30, x0, kw3);
                     acc31 = vfmaq_n_f32(acc31, x1, kw3);
 
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -922,7 +922,7 @@ unsafe fn kernel_4ch_interior_neon(
                     acc1 = vfmaq_n_f32(acc1, x0, *w1_ptr.add(w_off));
                     acc2 = vfmaq_n_f32(acc2, x0, *w2_ptr.add(w_off));
                     acc3 = vfmaq_n_f32(acc3, x0, *w3_ptr.add(w_off));
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -1000,7 +1000,7 @@ unsafe fn kernel_1ch_interior_neon(
                     acc1 = vfmaq_n_f32(acc1, vld1q_f32(x_ptr.add(4)), kw);
                     acc2 = vfmaq_n_f32(acc2, vld1q_f32(x_ptr.add(8)), kw);
                     acc3 = vfmaq_n_f32(acc3, vld1q_f32(x_ptr.add(12)), kw);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -1023,7 +1023,7 @@ unsafe fn kernel_1ch_interior_neon(
                     let kw = *w0_ptr.add(w_off);
                     acc0 = vfmaq_n_f32(acc0, vld1q_f32(x_ptr), kw);
                     acc1 = vfmaq_n_f32(acc1, vld1q_f32(x_ptr.add(4)), kw);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -1042,7 +1042,7 @@ unsafe fn kernel_1ch_interior_neon(
                 for _ci in 0..c_in {
                     let kw = *w0_ptr.add(w_off);
                     acc0 = vfmaq_n_f32(acc0, vld1q_f32(x_ptr), kw);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2570,6 +2570,7 @@ mod tests {
     fn conv1d_simd_odd_and_even_channels_and_lengths() {
         // Odd/even channel counts (including <4 and non-multiples of 4) and
         // odd/even lengths spanning sub-SIMD, single-tile, and multi-tile edges.
+        #[cfg(not(miri))]
         let shapes = [
             (1, 1, 7, 3, 1, 1, 1),
             (3, 2, 15, 3, 1, 1, 1),
@@ -2581,6 +2582,16 @@ mod tests {
             (16, 22, 257, 7, 1, 3, 1),
             (17, 19, 513, 3, 1, 1, 1),
             (12, 11, 25, 1, 1, 0, 1), // pointwise k=1, pad=0
+        ];
+        #[cfg(miri)]
+        let shapes = [
+            (1, 1, 7, 3, 1, 1, 1),
+            (3, 2, 15, 3, 1, 1, 1),
+            (5, 3, 16, 3, 1, 1, 1),
+            (7, 5, 17, 3, 1, 1, 1),
+            (9, 13, 33, 5, 1, 2, 1),
+            (5, 7, 260, 3, 1, 1, 1),
+            (12, 11, 25, 1, 1, 0, 1),
         ];
         for (c_in, c_out, t_in, k, s, p, d) in shapes {
             assert_all_backends_match(c_in, c_out, t_in, k, s, p, d, 1, true);

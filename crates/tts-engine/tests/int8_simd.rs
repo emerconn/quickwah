@@ -386,6 +386,7 @@ fn matvec_int8_parity_and_edge_shapes() {
 
 #[test]
 fn linear_batch_int8_edge_and_tiled_shapes() {
+    #[cfg(not(miri))]
     let shapes = [
         // Zero dimensions
         (0, 8, 8),
@@ -411,6 +412,20 @@ fn linear_batch_int8_edge_and_tiled_shapes() {
         (300, 41, 29),
         (32, 300, 67),
         (17, 260, 45),
+    ];
+    #[cfg(miri)]
+    let shapes = [
+        (0, 8, 8),
+        (4, 0, 8),
+        (4, 8, 0),
+        (1, 1, 1),
+        (1, 17, 13),
+        (2, 5, 7),
+        (3, 9, 15),
+        (4, 16, 16),
+        (5, 17, 19),
+        (7, 257, 17),
+        (16, 64, 67),
     ];
     for (m, k, n) in shapes {
         check_linear_case(m, k, n, true);
@@ -462,6 +477,7 @@ fn linear_batch_int8_extreme_i8_bounds() {
 
 #[test]
 fn conv1d_int8_odd_and_even_channels_and_lengths() {
+    #[cfg(not(miri))]
     let shapes = [
         (1, 1, 1, 1, 1, 0, 1),
         (1, 1, 7, 3, 1, 1, 1),
@@ -475,6 +491,17 @@ fn conv1d_int8_odd_and_even_channels_and_lengths() {
         (13, 17, 300, 5, 1, 2, 1),
         (17, 19, 513, 3, 1, 1, 1),
         (12, 11, 25, 1, 1, 0, 1), // pointwise k=1, pad=0
+    ];
+    #[cfg(miri)]
+    let shapes = [
+        (1, 1, 1, 1, 1, 0, 1),
+        (1, 1, 7, 3, 1, 1, 1),
+        (3, 2, 15, 3, 1, 1, 1),
+        (5, 3, 16, 3, 1, 1, 1),
+        (7, 5, 17, 3, 1, 1, 1),
+        (9, 13, 33, 5, 1, 2, 1),
+        (5, 7, 260, 3, 1, 1, 1),
+        (12, 11, 25, 1, 1, 0, 1),
     ];
     for (c_in, c_out, t_in, k, s, p, d) in shapes {
         check_conv1d_case(c_in, c_out, t_in, k, s, p, d, 1, true);

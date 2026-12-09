@@ -711,8 +711,11 @@ mod tests {
 
     #[test]
     fn probe_pool_and_confidence_score_synthetic_3072() {
-        let (mmap, head) = make_synthetic_confidence_head(20, 768, 4, 4);
-        let seq_len = 5usize;
+        #[cfg(miri)]
+        let (num_layers, seq_len) = (4usize, 2usize);
+        #[cfg(not(miri))]
+        let (num_layers, seq_len) = (20usize, 5usize);
+        let (mmap, head) = make_synthetic_confidence_head(num_layers, 768, 4, 4);
         let num_rows = head.num_rows;
         let d_model = head.d_model;
 

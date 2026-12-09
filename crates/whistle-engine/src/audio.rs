@@ -2192,10 +2192,20 @@ mod tests {
 
     #[test]
     fn extract_cancellable_honors_cancel_flag() {
+        #[cfg(not(miri))]
         let fb = vec![0.01f32; N_BINS * MEL_BINS];
+        #[cfg(miri)]
+        let fb = synthetic_sparse_mel_filterbank();
         let fe = AudioFrontend::new(&fb);
-        // 1.5s of non-zero audio (> 64 frames)
-        let pcm: Vec<f32> = (0..24_000).map(|i| ((i as f32) * 0.01).sin()).collect();
+        // 1.5s of non-zero audio (> 64 frames); under Miri use 65 frames to still exercise
+        // the >64-frame Rayon path without spending ~30 minutes interpreting dense mel bins.
+        #[cfg(not(miri))]
+        let sample_count = 24_000;
+        #[cfg(miri)]
+        let sample_count = 65 * HOP_SAMPLES;
+        let pcm: Vec<f32> = (0..sample_count)
+            .map(|i| ((i as f32) * 0.01).sin())
+            .collect();
 
         let cancel_true = AtomicBool::new(true);
         let err = fe
@@ -2418,7 +2428,11 @@ mod tests {
 
     #[test]
     fn cmvn_row_major_matches_column_major_bit_exact() {
-        for &frames in &[1usize, 2, 7, 64, 150] {
+        #[cfg(not(miri))]
+        const FRAME_COUNTS: &[usize] = &[1, 2, 7, 64, 150];
+        #[cfg(miri)]
+        const FRAME_COUNTS: &[usize] = &[1, 2, 7, 16];
+        for &frames in FRAME_COUNTS {
             let mut input = vec![0.0f32; frames * MEL_BINS];
             for (idx, slot) in input.iter_mut().enumerate() {
                 *slot = ((idx as f32) * 0.137).sin() * 4.5 - 2.25;
@@ -2489,7 +2503,14 @@ mod tests {
         let fe = AudioFrontend::new(&fb);
 
         // Cover odd and even frame counts below, at, and above the Rayon threshold (64).
-        for &target_frames in &[2usize, 3, 15, 16, 17, 63, 64, 65, 127, 128] {
+        // Under Miri, keep representative odd/even sizes so the O(N*B*M) f64 reference
+        // finishes quickly while still exercising all SIMD backends and tail cases;
+        // the >=64-frame Rayon path is also covered by `rayon_parallel_path_matches_sequential_bit_exact`.
+        #[cfg(not(miri))]
+        let frame_counts: &[usize] = &[2, 3, 15, 16, 17, 63, 64, 65, 127, 128];
+        #[cfg(miri)]
+        let frame_counts: &[usize] = &[2, 3, 16];
+        for &target_frames in frame_counts {
             let pcm_len = target_frames * HOP_SAMPLES;
             let pcm: Vec<f32> = (0..pcm_len)
                 .map(|i| {
@@ -2545,7 +2566,11 @@ mod tests {
         let fb = synthetic_sparse_mel_filterbank();
         let fe = AudioFrontend::new(&fb);
 
-        for &target_frames in &[63usize, 64, 65, 130] {
+        #[cfg(not(miri))]
+        let frame_counts: &[usize] = &[63, 64, 65, 130];
+        #[cfg(miri)]
+        let frame_counts: &[usize] = &[63, 65];
+        for &target_frames in frame_counts {
             let pcm_len = target_frames * HOP_SAMPLES;
             let pcm: Vec<f32> = (0..pcm_len)
                 .map(|i| ((i as f32) * 0.031).sin() * 0.6 + ((i as f32) * 0.113).cos() * 0.2)

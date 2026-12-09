@@ -945,6 +945,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "EnglishFrontend G2P initialization exceeds Miri CI timeout; model forward path is covered by workspace_* tests"
+    )]
     fn concurrent_tts_engine_synthesis_and_bounded_pool() {
         let engine = build_synthetic_engine(77);
 
@@ -978,6 +982,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "EnglishFrontend G2P initialization exceeds Miri CI timeout; model forward path is covered by workspace_* tests"
+    )]
     fn synthesize_streaming_multi_sentence_is_bit_identical_to_synthesize() {
         let engine = build_synthetic_engine(101);
         // Short 2-sentence HA reply (< 350 phonemes) must still stream per sentence for TTFA.
@@ -1007,6 +1015,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "EnglishFrontend G2P initialization exceeds Miri CI timeout; model forward path is covered by workspace_* tests"
+    )]
     fn synthesize_streaming_early_stop_cancels_remaining_chunks() {
         let engine = build_synthetic_engine(102);
         let text = "Timer set for fifteen minutes. I will let you know when it finishes.";
@@ -1030,6 +1042,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "EnglishFrontend G2P initialization exceeds Miri CI timeout; model forward path is covered by workspace_* tests"
+    )]
     fn synthesize_streaming_validates_inputs_and_empty_text() {
         let engine = build_synthetic_engine(103);
 

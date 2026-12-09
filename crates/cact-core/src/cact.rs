@@ -2011,17 +2011,21 @@ mod tests {
         }
 
         // 2. Large ~16 KB segment (realistic HA `<tools>` payload) completes in milliseconds.
+        let repeat_count = if cfg!(miri) { 8 } else { 350 };
         let large_ha_payload = format!(
             "<tools>[{}]</tools>",
-            "{\"name\":\"ab\",\"description\":\"abc abab bc\"},".repeat(350)
+            "{\"name\":\"ab\",\"description\":\"abc abab bc\"},".repeat(repeat_count)
         );
         let t0 = std::time::Instant::now();
         let ids = tok.encode(&large_ha_payload);
         let elapsed = t0.elapsed();
         assert_ne!(ids.len(), 0);
+        #[cfg(not(miri))]
         assert!(
             elapsed.as_millis() < 500,
             "O(N log N) BPE should encode 16 KB in milliseconds, took {elapsed:?}"
         );
+        #[cfg(miri)]
+        let _ = elapsed;
     }
 }

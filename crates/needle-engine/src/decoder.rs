@@ -1923,30 +1923,38 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::similar_names)]
+    #[allow(clippy::similar_names, clippy::too_many_lines)]
     fn fused_qkvg_and_engram_kv_match_unfused_bit_identically() {
+        #[cfg(miri)]
+        let (cols, q_rows, k_rows, v_rows, g_rows, t_len) = (128usize, 24, 8, 16, 32, 5);
+        #[cfg(not(miri))]
+        let (cols, q_rows, k_rows, v_rows, g_rows, t_len) = (768usize, 576, 96, 128, 768, 20);
+        let k_end = q_rows + k_rows;
+        let v_end = k_end + v_rows;
+        let qkvg_rows = v_end + g_rows;
+        let ekv_rows = 2 * cols;
+
         let mut mmap = Vec::new();
-        let q_proj = make_test_qmat(&mut mmap, 576, 768, 2, 1);
-        let k_proj = make_test_qmat(&mut mmap, 96, 768, 2, 2);
-        let v_proj = make_test_qmat(&mut mmap, 128, 768, 2, 3);
-        let gate_proj = make_test_qmat(&mut mmap, 768, 768, 2, 4);
+        let q_proj = make_test_qmat(&mut mmap, q_rows, cols, 2, 1);
+        let k_proj = make_test_qmat(&mut mmap, k_rows, cols, 2, 2);
+        let v_proj = make_test_qmat(&mut mmap, v_rows, cols, 2, 3);
+        let gate_proj = make_test_qmat(&mut mmap, g_rows, cols, 2, 4);
         let qkvg_proj = QMat::concat_rows(&mmap, &[&q_proj, &k_proj, &v_proj, &gate_proj])
             .expect("fuse qkvg_proj");
-        assert_eq!(qkvg_proj.rows, 1568);
-        assert_eq!(qkvg_proj.cols, 768);
+        assert_eq!(qkvg_proj.rows, qkvg_rows);
+        assert_eq!(qkvg_proj.cols, cols);
 
-        let key_proj = make_test_qmat(&mut mmap, 768, 768, 2, 5);
-        let val_proj = make_test_qmat(&mut mmap, 768, 768, 2, 6);
+        let key_proj = make_test_qmat(&mut mmap, cols, cols, 2, 5);
+        let val_proj = make_test_qmat(&mut mmap, cols, cols, 2, 6);
         let engram_kv_proj =
             QMat::concat_rows(&mmap, &[&key_proj, &val_proj]).expect("fuse engram_kv_proj");
-        assert_eq!(engram_kv_proj.rows, 1536);
-        assert_eq!(engram_kv_proj.cols, 768);
+        assert_eq!(engram_kv_proj.rows, ekv_rows);
+        assert_eq!(engram_kv_proj.cols, cols);
 
-        // Prepare 20 activation frames (> 16 to exercise parallel qmat_mat as well as qmat_vec).
-        let t_len = 20usize;
+        // Prepare activation frames (> 16 in non-Miri to exercise parallel qmat_mat as well as qmat_vec).
         let mut acts = Vec::with_capacity(t_len);
         for ti in 0..t_len {
-            let input: Vec<f32> = (0..768)
+            let input: Vec<f32> = (0..cols)
                 .map(|c| (((ti * 23 + c * 11) % 97) as f32 - 48.0) * 0.03)
                 .collect();
             let mut act = QuantizedActivation::default();
@@ -1955,82 +1963,86 @@ mod tests {
         }
 
         // Decode (M=1 qmat_vec) parity for qkvg_proj.
-        let mut fused_qkvg_vec = vec![0.0f32; 1568];
-        let mut ref_q = vec![0.0f32; 576];
-        let mut ref_k = vec![0.0f32; 96];
-        let mut ref_v = vec![0.0f32; 128];
-        let mut ref_g = vec![0.0f32; 768];
+        let mut fused_qkvg_vec = vec![0.0f32; qkvg_rows];
+        let mut ref_q = vec![0.0f32; q_rows];
+        let mut ref_k = vec![0.0f32; k_rows];
+        let mut ref_v = vec![0.0f32; v_rows];
+        let mut ref_g = vec![0.0f32; g_rows];
         qmat_vec(&mmap, &qkvg_proj, &acts[0], &mut fused_qkvg_vec);
         qmat_vec(&mmap, &q_proj, &acts[0], &mut ref_q);
         qmat_vec(&mmap, &k_proj, &acts[0], &mut ref_k);
         qmat_vec(&mmap, &v_proj, &acts[0], &mut ref_v);
         qmat_vec(&mmap, &gate_proj, &acts[0], &mut ref_g);
-        assert_bits_eq(&fused_qkvg_vec[..576], &ref_q, "decode qkvg q");
-        assert_bits_eq(&fused_qkvg_vec[576..672], &ref_k, "decode qkvg k");
-        assert_bits_eq(&fused_qkvg_vec[672..800], &ref_v, "decode qkvg v");
-        assert_bits_eq(&fused_qkvg_vec[800..1568], &ref_g, "decode qkvg gate");
+        assert_bits_eq(&fused_qkvg_vec[..q_rows], &ref_q, "decode qkvg q");
+        assert_bits_eq(&fused_qkvg_vec[q_rows..k_end], &ref_k, "decode qkvg k");
+        assert_bits_eq(&fused_qkvg_vec[k_end..v_end], &ref_v, "decode qkvg v");
+        assert_bits_eq(
+            &fused_qkvg_vec[v_end..qkvg_rows],
+            &ref_g,
+            "decode qkvg gate",
+        );
 
-        // Prefill (M=20 qmat_mat) parity for qkvg_proj.
-        let mut fused_qkvg_mat = vec![0.0f32; t_len * 1568];
-        let mut ref_q_mat = vec![0.0f32; t_len * 576];
-        let mut ref_k_mat = vec![0.0f32; t_len * 96];
-        let mut ref_v_mat = vec![0.0f32; t_len * 128];
-        let mut ref_g_mat = vec![0.0f32; t_len * 768];
+        // Prefill (qmat_mat) parity for qkvg_proj.
+        let mut fused_qkvg_mat = vec![0.0f32; t_len * qkvg_rows];
+        let mut ref_q_mat = vec![0.0f32; t_len * q_rows];
+        let mut ref_k_mat = vec![0.0f32; t_len * k_rows];
+        let mut ref_v_mat = vec![0.0f32; t_len * v_rows];
+        let mut ref_g_mat = vec![0.0f32; t_len * g_rows];
         qmat_mat(&mmap, &qkvg_proj, &acts, &mut fused_qkvg_mat);
         qmat_mat(&mmap, &q_proj, &acts, &mut ref_q_mat);
         qmat_mat(&mmap, &k_proj, &acts, &mut ref_k_mat);
         qmat_mat(&mmap, &v_proj, &acts, &mut ref_v_mat);
         qmat_mat(&mmap, &gate_proj, &acts, &mut ref_g_mat);
         for ti in 0..t_len {
-            let row = &fused_qkvg_mat[ti * 1568..(ti + 1) * 1568];
+            let row = &fused_qkvg_mat[ti * qkvg_rows..(ti + 1) * qkvg_rows];
             assert_bits_eq(
-                &row[..576],
-                &ref_q_mat[ti * 576..(ti + 1) * 576],
+                &row[..q_rows],
+                &ref_q_mat[ti * q_rows..(ti + 1) * q_rows],
                 "prefill q",
             );
             assert_bits_eq(
-                &row[576..672],
-                &ref_k_mat[ti * 96..(ti + 1) * 96],
+                &row[q_rows..k_end],
+                &ref_k_mat[ti * k_rows..(ti + 1) * k_rows],
                 "prefill k",
             );
             assert_bits_eq(
-                &row[672..800],
-                &ref_v_mat[ti * 128..(ti + 1) * 128],
+                &row[k_end..v_end],
+                &ref_v_mat[ti * v_rows..(ti + 1) * v_rows],
                 "prefill v",
             );
             assert_bits_eq(
-                &row[800..1568],
-                &ref_g_mat[ti * 768..(ti + 1) * 768],
+                &row[v_end..qkvg_rows],
+                &ref_g_mat[ti * g_rows..(ti + 1) * g_rows],
                 "prefill gate",
             );
         }
 
         // Decode & Prefill parity for engram_kv_proj.
-        let mut fused_ekv_vec = vec![0.0f32; 1536];
-        let mut ref_ek = vec![0.0f32; 768];
-        let mut ref_ev = vec![0.0f32; 768];
+        let mut fused_ekv_vec = vec![0.0f32; ekv_rows];
+        let mut ref_ek = vec![0.0f32; cols];
+        let mut ref_ev = vec![0.0f32; cols];
         qmat_vec(&mmap, &engram_kv_proj, &acts[0], &mut fused_ekv_vec);
         qmat_vec(&mmap, &key_proj, &acts[0], &mut ref_ek);
         qmat_vec(&mmap, &val_proj, &acts[0], &mut ref_ev);
-        assert_bits_eq(&fused_ekv_vec[..768], &ref_ek, "decode engram key");
-        assert_bits_eq(&fused_ekv_vec[768..1536], &ref_ev, "decode engram val");
+        assert_bits_eq(&fused_ekv_vec[..cols], &ref_ek, "decode engram key");
+        assert_bits_eq(&fused_ekv_vec[cols..ekv_rows], &ref_ev, "decode engram val");
 
-        let mut fused_ekv_mat = vec![0.0f32; t_len * 1536];
-        let mut ref_ek_mat = vec![0.0f32; t_len * 768];
-        let mut ref_ev_mat = vec![0.0f32; t_len * 768];
+        let mut fused_ekv_mat = vec![0.0f32; t_len * ekv_rows];
+        let mut ref_ek_mat = vec![0.0f32; t_len * cols];
+        let mut ref_ev_mat = vec![0.0f32; t_len * cols];
         qmat_mat(&mmap, &engram_kv_proj, &acts, &mut fused_ekv_mat);
         qmat_mat(&mmap, &key_proj, &acts, &mut ref_ek_mat);
         qmat_mat(&mmap, &val_proj, &acts, &mut ref_ev_mat);
         for ti in 0..t_len {
-            let row = &fused_ekv_mat[ti * 1536..(ti + 1) * 1536];
+            let row = &fused_ekv_mat[ti * ekv_rows..(ti + 1) * ekv_rows];
             assert_bits_eq(
-                &row[..768],
-                &ref_ek_mat[ti * 768..(ti + 1) * 768],
+                &row[..cols],
+                &ref_ek_mat[ti * cols..(ti + 1) * cols],
                 "prefill engram key",
             );
             assert_bits_eq(
-                &row[768..1536],
-                &ref_ev_mat[ti * 768..(ti + 1) * 768],
+                &row[cols..ekv_rows],
+                &ref_ev_mat[ti * cols..(ti + 1) * cols],
                 "prefill engram val",
             );
         }
@@ -2039,8 +2051,10 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn fused_mhc_begin_and_batched_match_unfused_bit_identically() {
-        let num_layers = 4usize;
-        let d_model = 768usize;
+        #[cfg(miri)]
+        let (num_layers, d_model, t_len) = (2usize, 32usize, 5usize);
+        #[cfg(not(miri))]
+        let (num_layers, d_model, t_len) = (4usize, 768usize, 20usize);
         let lanes = 4usize;
         let stream_dim = lanes * d_model;
 
@@ -2050,9 +2064,9 @@ mod tests {
         let phi_res = make_test_qmat(&mut mmap, num_layers * lanes * lanes, stream_dim, 4, 30);
 
         let mhc = MhcWeights {
-            a_pre: vec![0.15, 0.25, 0.35, 0.45],
-            a_post: vec![0.20, 0.30, 0.40, 0.50],
-            a_res: vec![0.10, 0.20, 0.30, 0.40],
+            a_pre: [0.15, 0.25, 0.35, 0.45][..num_layers].to_vec(),
+            a_post: [0.20, 0.30, 0.40, 0.50][..num_layers].to_vec(),
+            a_res: [0.10, 0.20, 0.30, 0.40][..num_layers].to_vec(),
             b_pre: (0..num_layers * lanes)
                 .map(|i| (i as f32 - 7.5) * 0.05)
                 .collect(),
@@ -2067,7 +2081,6 @@ mod tests {
             phi_res,
         };
 
-        let t_len = 20usize;
         let mut streams = vec![0.0f32; t_len * stream_dim];
         for (i, v) in streams.iter_mut().enumerate() {
             *v = (((i * 19) % 89) as f32 - 44.0) * 0.02;
@@ -2084,7 +2097,7 @@ mod tests {
             )
             .expect("fuse mhc_proj");
             assert_eq!(mhc_proj.rows, 24);
-            assert_eq!(mhc_proj.cols, 3072);
+            assert_eq!(mhc_proj.cols, stream_dim);
 
             let lane_idx = layer + 1;
             let mut acts = vec![QuantizedActivation::default(); t_len];
@@ -2323,10 +2336,17 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn parallel_prefill_stages_match_serial_across_batch_sizes_1_to_65() {
+        #[cfg(miri)]
+        let d_model = 128usize;
+        #[cfg(not(miri))]
         let d_model = 768usize;
         let lanes = 4usize;
         let stream_dim = lanes * d_model;
-        let max_t = 65usize;
+        #[cfg(miri)]
+        let batch_sizes: Vec<usize> = vec![1, 2, 3, 4, 8, 17];
+        #[cfg(not(miri))]
+        let batch_sizes: Vec<usize> = (1..=65).collect();
+        let max_t = *batch_sizes.last().expect("non-empty batch_sizes");
 
         let mut mmap = Vec::new();
         let phi_pre = make_test_qmat(&mut mmap, lanes, stream_dim, 4, 41);
@@ -2433,7 +2453,7 @@ mod tests {
             max_t
         ];
 
-        for t_len in 1..=max_t {
+        for &t_len in &batch_sizes {
             // Parallel mHC norm + act.set
             streams_all[..t_len * stream_dim]
                 .par_chunks(stream_dim)
