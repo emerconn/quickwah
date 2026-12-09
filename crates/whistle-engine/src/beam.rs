@@ -6,7 +6,8 @@ use rayon::prelude::*;
 
 use crate::cact::{CactModel, LANG_TOKEN_BASE, TEXT_VOCAB_SIZE};
 use crate::decoder::{
-    BeamCache, DecoderScratch, DecoderWorkspace, LogitMode, active_layers_for_depth, decoder_step,
+    BeamCache, BeamStepTarget, DecoderScratch, DecoderWorkspace, LogitMode,
+    active_layers_for_depth, decoder_step, decoder_step_batch_prepare_logits,
     decoder_step_prepare_logits,
 };
 use crate::encoder::CrossAttentionCache;
@@ -447,14 +448,43 @@ pub(crate) fn beam_search_with_signals(
         // 1. Advance each live beam by one step and collect text-token proposals.
         let n = beams.len();
         if n > 1 {
-            let use_parallel = rayon::current_num_threads() > 1;
+            let threads = rayon::current_num_threads();
+            let use_parallel = threads > 1;
             slot_to_beam.fill(None);
             for (beam_idx, beam) in beams.iter().enumerate() {
                 slot_to_beam[beam.cache_slot] = Some(beam_idx);
             }
 
-            // 1a. Per-beam decoder stack + final norm + activation quantization.
-            if use_parallel {
+            // 1a. Decoder stack + final norm + activation quantization across all live beams.
+            //     - When `threads < n` (1-thread or 2..4-core edge CPUs with B=5), step all live
+            //       beams in lockstep via `M = B` batched `qmat_mat` GEMMs and single-sweep
+            //       cross-attention to eliminate the `4 + 1` wave stall and 5x weight reads.
+            //     - When `threads >= n` (many-core CPUs with no wave stall), run all live beams
+            //       concurrently in a single `par_iter` barrier using the fused projections.
+            if threads < n {
+                let mut targets = Vec::with_capacity(n);
+                for ((&maybe_beam_idx, cache), scratch) in slot_to_beam[..width]
+                    .iter()
+                    .zip(caches[..width].iter_mut())
+                    .zip(ws.scratches[..width].iter_mut())
+                {
+                    if let Some(beam_idx) = maybe_beam_idx {
+                        targets.push(BeamStepTarget {
+                            cache,
+                            token: beams[beam_idx].next_input,
+                            out_quant: &mut scratch.quant,
+                        });
+                    }
+                }
+                decoder_step_batch_prepare_logits(
+                    model,
+                    &active_layers,
+                    cross,
+                    &mut targets,
+                    pos,
+                    &mut ws.batch,
+                );
+            } else {
                 slot_to_beam[..width]
                     .par_iter()
                     .zip(caches[..width].par_iter_mut())
@@ -476,19 +506,6 @@ pub(crate) fn beam_search_with_signals(
                         );
                         Ok(())
                     })?;
-            } else {
-                for beam in &beams {
-                    check_stop(cancel, early_stop)?;
-                    decoder_step_prepare_logits(
-                        model,
-                        &active_layers,
-                        cross,
-                        &mut caches[beam.cache_slot],
-                        beam.next_input,
-                        pos,
-                        &mut ws.scratches[beam.cache_slot],
-                    );
-                }
             }
 
             check_stop(cancel, early_stop)?;

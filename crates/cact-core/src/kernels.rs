@@ -2647,39 +2647,25 @@ fn sinkhorn_4x4(k: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 /// `layer` indexes the weight rows in `mhc` (`a_pre[layer]`, `b_pre[layer * 4..]`, `phi_pre[layer * 4..]`),
 /// while `lane_idx` selects the residual lane bias (`lane_idx % 4`): pass `layer` at full depth, or the
 /// active ordinal position `sub_pos` when running a ladder-sliced subnetwork.
-#[allow(clippy::too_many_arguments)]
-pub fn mhc_begin(
-    mmap: &[u8],
+/// Computes an [`MhcStep`] and writes `u_out` from pre-projected
+/// `[pre(4) | post(4) | res(16)]` values produced by a fused per-layer `mHC` projection.
+#[inline]
+pub fn mhc_step_from_raw(
     mhc: &MhcWeights,
     layer: usize,
     lane_idx: usize,
+    raw: &[f32; 24],
     stream: &[f32],
     d_model: usize,
-    nx_scratch: &mut [f32],
-    quant: &mut QuantizedActivation,
     u_out: &mut [f32],
 ) -> MhcStep {
     const LANES: usize = 4;
     debug_assert_eq!(stream.len(), LANES * d_model);
-    debug_assert_eq!(nx_scratch.len(), LANES * d_model);
     debug_assert_eq!(u_out.len(), d_model);
 
-    rms_norm_unscaled(stream, nx_scratch);
-    quant.set(nx_scratch, mhc.phi_pre.group_size);
-
-    let mut pre = [0.0f32; LANES];
-    let mut post = [0.0f32; LANES];
-    let mut res = [0.0f32; LANES * LANES];
-    qmat_vec_slice(mmap, &mhc.phi_pre, layer * LANES, LANES, quant, &mut pre);
-    qmat_vec_slice(mmap, &mhc.phi_post, layer * LANES, LANES, quant, &mut post);
-    qmat_vec_slice(
-        mmap,
-        &mhc.phi_res,
-        layer * LANES * LANES,
-        LANES * LANES,
-        quant,
-        &mut res,
-    );
+    let pre = &raw[0..LANES];
+    let post = &raw[LANES..2 * LANES];
+    let res = &raw[2 * LANES..2 * LANES + LANES * LANES];
 
     let lane = lane_idx % LANES;
     let a_pre = mhc.a_pre[layer];
@@ -2717,6 +2703,84 @@ pub fn mhc_begin(
         h_post,
         h_res,
     }
+}
+
+/// Fused single-vector `mhc.begin`: computes `[pre(4) | post(4) | res(16)]` in one `qmat_vec`
+/// call against a pre-concatenated per-layer `[24, 4 * d_model]` `QMat`.
+#[allow(clippy::too_many_arguments)]
+pub fn mhc_begin_fused(
+    mmap: &[u8],
+    mhc: &MhcWeights,
+    fused_phi: &QMat,
+    layer: usize,
+    lane_idx: usize,
+    stream: &[f32],
+    d_model: usize,
+    nx_scratch: &mut [f32],
+    quant: &mut QuantizedActivation,
+    u_out: &mut [f32],
+) -> MhcStep {
+    const LANES: usize = 4;
+    debug_assert_eq!(stream.len(), LANES * d_model);
+    debug_assert_eq!(nx_scratch.len(), LANES * d_model);
+    debug_assert_eq!(u_out.len(), d_model);
+    debug_assert_eq!(fused_phi.rows, 24);
+
+    rms_norm_unscaled(stream, nx_scratch);
+    quant.set(nx_scratch, fused_phi.group_size);
+
+    let mut raw = [0.0f32; 24];
+    qmat_vec(mmap, fused_phi, quant, &mut raw);
+    mhc_step_from_raw(mhc, layer, lane_idx, &raw, stream, d_model, u_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mhc_begin(
+    mmap: &[u8],
+    mhc: &MhcWeights,
+    layer: usize,
+    lane_idx: usize,
+    stream: &[f32],
+    d_model: usize,
+    nx_scratch: &mut [f32],
+    quant: &mut QuantizedActivation,
+    u_out: &mut [f32],
+) -> MhcStep {
+    const LANES: usize = 4;
+    debug_assert_eq!(stream.len(), LANES * d_model);
+    debug_assert_eq!(nx_scratch.len(), LANES * d_model);
+    debug_assert_eq!(u_out.len(), d_model);
+
+    rms_norm_unscaled(stream, nx_scratch);
+    quant.set(nx_scratch, mhc.phi_pre.group_size);
+
+    let mut raw = [0.0f32; 24];
+    qmat_vec_slice(
+        mmap,
+        &mhc.phi_pre,
+        layer * LANES,
+        LANES,
+        quant,
+        &mut raw[0..LANES],
+    );
+    qmat_vec_slice(
+        mmap,
+        &mhc.phi_post,
+        layer * LANES,
+        LANES,
+        quant,
+        &mut raw[LANES..2 * LANES],
+    );
+    qmat_vec_slice(
+        mmap,
+        &mhc.phi_res,
+        layer * LANES * LANES,
+        LANES * LANES,
+        quant,
+        &mut raw[2 * LANES..2 * LANES + LANES * LANES],
+    );
+
+    mhc_step_from_raw(mhc, layer, lane_idx, &raw, stream, d_model, u_out)
 }
 
 /// Scalar reference `mhc.finish(stream, x, u)` updating the 4-lane residual `stream` in-place.
@@ -16095,6 +16159,161 @@ mod tests {
         assert!(step_s.h_post[2] > 0.9 && step_s.h_post[1] < 0.1);
         // Mixed output u reflects the different selected lane.
         assert!((u_subpos_lane[0] - u_layer_lane[0]).abs() > 0.5);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mhc_begin_fused_and_batched_raw_match_mhc_begin_bit_exact() {
+        const LANES: usize = 4;
+        const D_MODEL: usize = 64;
+        const LAYERS: usize = 3;
+        const STREAM_DIM: usize = LANES * D_MODEL;
+        const GROUP_SIZE: usize = 64;
+        const N_GROUPS: usize = STREAM_DIM / GROUP_SIZE;
+        const ROW_BYTES: usize = STREAM_DIM / 2;
+
+        let mut seed = 0xCAFE_BABEu64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as u8
+        };
+        let mut table = [0i8; 16];
+        for (i, slot) in (0i16..).zip(table.iter_mut()) {
+            *slot = (i * 15 - 112) as i8;
+        }
+        let mut mmap = Vec::new();
+        let mut make_qmat = |rows: usize| -> QMat {
+            let data_offset = mmap.len();
+            for _ in 0..rows * ROW_BYTES {
+                mmap.push(next_u8());
+            }
+            let nf: Vec<f32> = (0..rows * N_GROUPS)
+                .map(|i| ((i as f32 * 0.23).sin()) * 0.2 + 0.05)
+                .collect();
+            let nf_tiled4 = QMat::tile_nf4(&nf, rows, N_GROUPS);
+            QMat {
+                rows,
+                cols: STREAM_DIM,
+                group_size: GROUP_SIZE,
+                bits: 4,
+                n_groups: N_GROUPS,
+                row_bytes: ROW_BYTES,
+                data_offset,
+                table,
+                nf,
+                nf_tiled4,
+                owned_indices: None,
+            }
+        };
+
+        let mhc = MhcWeights {
+            a_pre: vec![0.3, 0.5, 0.7],
+            a_post: vec![0.4, 0.6, 0.8],
+            a_res: vec![0.2, 0.35, 0.5],
+            b_pre: (0..LAYERS * LANES).map(|i| (i as f32) * 0.05).collect(),
+            b_post: (0..LAYERS * LANES).map(|i| -(i as f32) * 0.04).collect(),
+            b_res: (0..LAYERS * LANES * LANES)
+                .map(|i| ((i as f32 * 0.31).cos()) * 0.15)
+                .collect(),
+            phi_pre: make_qmat(LAYERS * LANES),
+            phi_post: make_qmat(LAYERS * LANES),
+            phi_res: make_qmat(LAYERS * LANES * LANES),
+        };
+
+        let batch = 3usize;
+        let streams: Vec<Vec<f32>> = (0..batch)
+            .map(|b| {
+                (0..STREAM_DIM)
+                    .map(|i| ((i + b * 17) as f32 * 0.13).sin())
+                    .collect()
+            })
+            .collect();
+
+        for layer in 0..LAYERS {
+            let fused_phi = QMat::concat_row_slices(
+                &mmap,
+                &[
+                    (&mhc.phi_pre, layer * LANES, LANES),
+                    (&mhc.phi_post, layer * LANES, LANES),
+                    (&mhc.phi_res, layer * LANES * LANES, LANES * LANES),
+                ],
+            )
+            .expect("concat mHC slices");
+
+            let mut quants = vec![QuantizedActivation::default(); batch];
+            let mut nx = vec![0.0f32; STREAM_DIM];
+            for (b, s) in streams.iter().enumerate() {
+                rms_norm_unscaled(s, &mut nx);
+                quants[b].set(&nx, fused_phi.group_size);
+            }
+            let mut raw_batch = vec![0.0f32; batch * 24];
+            qmat_mat_serial(&mmap, &fused_phi, &quants, &mut raw_batch);
+
+            for (b, s) in streams.iter().enumerate() {
+                let mut u_ref = vec![0.0f32; D_MODEL];
+                let mut u_fused = vec![0.0f32; D_MODEL];
+                let mut u_batched = vec![0.0f32; D_MODEL];
+                let mut q_tmp = QuantizedActivation::default();
+
+                let step_ref = mhc_begin(
+                    &mmap,
+                    &mhc,
+                    layer,
+                    layer % LANES,
+                    s,
+                    D_MODEL,
+                    &mut nx,
+                    &mut q_tmp,
+                    &mut u_ref,
+                );
+                let step_fused = mhc_begin_fused(
+                    &mmap,
+                    &mhc,
+                    &fused_phi,
+                    layer,
+                    layer % LANES,
+                    s,
+                    D_MODEL,
+                    &mut nx,
+                    &mut q_tmp,
+                    &mut u_fused,
+                );
+                let raw_b: &[f32; 24] = raw_batch[b * 24..(b + 1) * 24].try_into().unwrap();
+                let step_batched = mhc_step_from_raw(
+                    &mhc,
+                    layer,
+                    layer % LANES,
+                    raw_b,
+                    s,
+                    D_MODEL,
+                    &mut u_batched,
+                );
+
+                for i in 0..D_MODEL {
+                    assert_eq!(u_fused[i].to_bits(), u_ref[i].to_bits());
+                    assert_eq!(u_batched[i].to_bits(), u_ref[i].to_bits());
+                }
+                for i in 0..LANES {
+                    assert_eq!(step_fused.h_pre[i].to_bits(), step_ref.h_pre[i].to_bits());
+                    assert_eq!(step_batched.h_pre[i].to_bits(), step_ref.h_pre[i].to_bits());
+                    assert_eq!(step_fused.h_post[i].to_bits(), step_ref.h_post[i].to_bits());
+                    assert_eq!(
+                        step_batched.h_post[i].to_bits(),
+                        step_ref.h_post[i].to_bits()
+                    );
+                    for j in 0..LANES {
+                        assert_eq!(
+                            step_fused.h_res[i][j].to_bits(),
+                            step_ref.h_res[i][j].to_bits()
+                        );
+                        assert_eq!(
+                            step_batched.h_res[i][j].to_bits(),
+                            step_ref.h_res[i][j].to_bits()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

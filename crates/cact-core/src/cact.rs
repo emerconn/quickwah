@@ -591,6 +591,10 @@ pub struct CrossAttnWeights {
     pub k_proj: QMat,
     pub v_proj: QMat,
     pub gate_proj: QMat,
+    /// Fused `[k_proj; v_proj]` (`[num_heads * qk_head_dim + num_heads * v_head_dim, d_model]`).
+    pub cross_kv_proj: QMat,
+    /// Fused `[q_proj; gate_proj]` (`[num_heads * qk_head_dim + d_model, d_model]`).
+    pub cross_qg_proj: QMat,
     pub out_proj: QMat,
     pub cross_q_norm: Vec<f32>,
     pub cross_k_norm: Vec<f32>,
@@ -621,6 +625,8 @@ pub struct EncoderBlockWeights {
     pub k_proj: QMat,
     pub v_proj: QMat,
     pub gate_proj: QMat,
+    /// Fused `[q_proj; k_proj; v_proj; gate_proj]` (`[q_dim + k_dim + v_dim + d_model, d_model]`).
+    pub qkvg_proj: QMat,
     pub out_proj: QMat,
     pub q_norm: Vec<f32>,
     pub k_norm: Vec<f32>,
@@ -1102,15 +1108,23 @@ pub struct CactAudioModel {
     pub codebooks: Codebooks,
     pub embedding: QMat,
     pub decoder_blocks: Vec<DecoderBlockWeights>,
+    /// Per-layer fused decoder self-attention `[q_proj; k_proj; v_proj; gate_proj]`.
+    pub decoder_qkvg_projs: Vec<QMat>,
     pub decoder_mhc: MhcWeights,
+    /// Per-layer fused decoder `mHC` `[phi_pre[l]; phi_post[l]; phi_res[l]]` (`[24, lanes * d_model]`).
+    pub decoder_mhc_projs: Vec<QMat>,
     pub hada_p1: Vec<usize>,
     pub hada_p2: Vec<usize>,
     pub engrams: Vec<EngramSiteWeights>,
+    /// Per-site fused engram `[key_proj; value_proj]` (`[2 * d_model, d_model]`).
+    pub engram_kv_projs: Vec<QMat>,
     pub decoder_final_norm: Vec<f32>,
     pub cross_attn_blocks: Vec<CrossAttnWeights>,
     pub pe_gate: f32,
     pub encoder_blocks: Vec<EncoderBlockWeights>,
     pub encoder_mhc: MhcWeights,
+    /// Per-layer fused encoder `mHC` `[phi_pre[l]; phi_post[l]; phi_res[l]]` (`[24, lanes * d_model]`).
+    pub encoder_mhc_projs: Vec<QMat>,
     pub encoder_final_norm: Vec<f32>,
     pub stem: StemWeights,
     pub mel_filterbank: Vec<f32>,
@@ -1156,6 +1170,58 @@ impl CactArchive {
             ));
         };
         let audio = *audio;
+        let mmap_bytes: &[u8] = &self.mmap;
+
+        let mut decoder_qkvg_projs = Vec::with_capacity(self.decoder_blocks.len());
+        for blk in &self.decoder_blocks {
+            decoder_qkvg_projs.push(QMat::concat_rows(
+                mmap_bytes,
+                &[&blk.q_proj, &blk.k_proj, &blk.v_proj, &blk.gate_proj],
+            )?);
+        }
+
+        let mut engram_kv_projs = Vec::with_capacity(self.engrams.len());
+        for site in &self.engrams {
+            engram_kv_projs.push(QMat::concat_rows(
+                mmap_bytes,
+                &[&site.key_proj, &site.value_proj],
+            )?);
+        }
+
+        let dec_lanes = self.header.mhc_lanes;
+        let mut decoder_mhc_projs = Vec::with_capacity(self.header.num_layers);
+        for l in 0..self.header.num_layers {
+            decoder_mhc_projs.push(QMat::concat_row_slices(
+                mmap_bytes,
+                &[
+                    (&self.decoder_mhc.phi_pre, l * dec_lanes, dec_lanes),
+                    (&self.decoder_mhc.phi_post, l * dec_lanes, dec_lanes),
+                    (
+                        &self.decoder_mhc.phi_res,
+                        l * dec_lanes * dec_lanes,
+                        dec_lanes * dec_lanes,
+                    ),
+                ],
+            )?);
+        }
+
+        let enc_lanes = audio.manifest.enc_lanes;
+        let mut encoder_mhc_projs = Vec::with_capacity(audio.manifest.enc_layers);
+        for l in 0..audio.manifest.enc_layers {
+            encoder_mhc_projs.push(QMat::concat_row_slices(
+                mmap_bytes,
+                &[
+                    (&audio.encoder_mhc.phi_pre, l * enc_lanes, enc_lanes),
+                    (&audio.encoder_mhc.phi_post, l * enc_lanes, enc_lanes),
+                    (
+                        &audio.encoder_mhc.phi_res,
+                        l * enc_lanes * enc_lanes,
+                        enc_lanes * enc_lanes,
+                    ),
+                ],
+            )?);
+        }
+
         Ok(CactAudioModel {
             mmap: self.mmap,
             header: self.header,
@@ -1163,15 +1229,19 @@ impl CactArchive {
             codebooks: self.codebooks,
             embedding: self.embedding,
             decoder_blocks: self.decoder_blocks,
+            decoder_qkvg_projs,
             decoder_mhc: self.decoder_mhc,
+            decoder_mhc_projs,
             hada_p1: self.hada_p1,
             hada_p2: self.hada_p2,
             engrams: self.engrams,
+            engram_kv_projs,
             decoder_final_norm: self.decoder_final_norm,
             cross_attn_blocks: audio.cross_attn_blocks,
             pe_gate: audio.pe_gate,
             encoder_blocks: audio.encoder_blocks,
             encoder_mhc: audio.encoder_mhc,
+            encoder_mhc_projs,
             encoder_final_norm: audio.encoder_final_norm,
             stem: audio.stem,
             mel_filterbank: audio.mel_filterbank,
@@ -1645,12 +1715,20 @@ impl<'a> TensorLoader<'a> {
         let qk_dim = h.num_heads * h.qk_head_dim;
         let v_dim = h.num_heads * h.v_head_dim;
         let d = h.d_model;
+        let q_proj = self.load_qmat(base + 1, &[qk_dim, d])?;
+        let k_proj = self.load_qmat(base + 2, &[qk_dim, d])?;
+        let v_proj = self.load_qmat(base + 3, &[v_dim, d])?;
+        let gate_proj = self.load_qmat(base + 4, &[d, d])?;
+        let cross_kv_proj = QMat::concat_rows(self.bytes, &[&k_proj, &v_proj])?;
+        let cross_qg_proj = QMat::concat_rows(self.bytes, &[&q_proj, &gate_proj])?;
         Ok(CrossAttnWeights {
             cross_norm: self.load_fp16(base, d)?,
-            q_proj: self.load_qmat(base + 1, &[qk_dim, d])?,
-            k_proj: self.load_qmat(base + 2, &[qk_dim, d])?,
-            v_proj: self.load_qmat(base + 3, &[v_dim, d])?,
-            gate_proj: self.load_qmat(base + 4, &[d, d])?,
+            q_proj,
+            k_proj,
+            v_proj,
+            gate_proj,
+            cross_kv_proj,
+            cross_qg_proj,
             out_proj: self.load_qmat(base + 5, &[d, d])?,
             cross_q_norm: self.load_fp16(base + 6, h.qk_head_dim)?,
             cross_k_norm: self.load_fp16(base + 7, h.qk_head_dim)?,
@@ -1669,6 +1747,11 @@ impl<'a> TensorLoader<'a> {
         let k_dim = h.num_kv_heads * h.qk_head_dim;
         let v_dim = h.num_kv_heads * h.v_head_dim;
         let d = h.d_model;
+        let q_proj = self.load_qmat(base + 6, &[q_dim, d])?;
+        let k_proj = self.load_qmat(base + 7, &[k_dim, d])?;
+        let v_proj = self.load_qmat(base + 8, &[v_dim, d])?;
+        let gate_proj = self.load_qmat(base + 9, &[d, d])?;
+        let qkvg_proj = QMat::concat_rows(self.bytes, &[&q_proj, &k_proj, &v_proj, &gate_proj])?;
         Ok(EncoderBlockWeights {
             pre_hada_norm_0: self.load_fp16(base, d)?,
             norm_0: self.load_fp16(base + 1, d)?,
@@ -1676,10 +1759,11 @@ impl<'a> TensorLoader<'a> {
             conv_norm: self.load_fp16(base + 3, d)?,
             conv_out_norm: self.load_fp16(base + 4, d)?,
             pre_hada_norm: self.load_fp16(base + 5, d)?,
-            q_proj: self.load_qmat(base + 6, &[q_dim, d])?,
-            k_proj: self.load_qmat(base + 7, &[k_dim, d])?,
-            v_proj: self.load_qmat(base + 8, &[v_dim, d])?,
-            gate_proj: self.load_qmat(base + 9, &[d, d])?,
+            q_proj,
+            k_proj,
+            v_proj,
+            gate_proj,
+            qkvg_proj,
             out_proj: self.load_qmat(base + 10, &[d, d])?,
             q_norm: self.load_fp16(base + 11, h.qk_head_dim)?,
             k_norm: self.load_fp16(base + 12, h.qk_head_dim)?,
