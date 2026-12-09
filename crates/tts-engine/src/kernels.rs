@@ -535,17 +535,10 @@ pub fn matvec(w: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
 /// Symmetric per-output-channel INT8 weight-only matrix-vector product:
 /// `out[m] = scales[m] * dot(w_q[m, :], x) + bias[m]`.
 ///
-/// Temporary scalar implementation until `crate::int8_simd::matvec_int8` is wired at integration.
+/// Uses runtime-dispatched SIMD (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`, scalar fallback) with
+/// in-register `i8 -> f32` dequantization.
 pub fn matvec_int8(w_q: &[i8], scales: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
-    let k = x.len();
-    for (m, o) in out.iter_mut().enumerate() {
-        let row = &w_q[m * k..(m + 1) * k];
-        let mut acc = 0.0f32;
-        for (&wq, &xv) in row.iter().zip(x.iter()) {
-            acc += f32::from(wq) * xv;
-        }
-        *o = acc * scales[m] + bias.map_or(0.0, |b| b[m]);
-    }
+    crate::int8_simd::matvec_int8(w_q, scales, bias, x, out);
 }
 
 /// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`, writing into `out[..m * n]`.
@@ -567,8 +560,8 @@ pub fn linear_batch_into(
 /// Batched symmetric per-output-channel INT8 weight-only linear layer:
 /// `C[M, N] = A[M, K] * (W_q[N, K] * scales[N])^T + bias[N]`, writing into `out[..m * n]`.
 ///
-/// Temporary scalar implementation until `crate::int8_simd::linear_batch_int8_into` is wired at
-/// integration.
+/// Uses a runtime-dispatched 4x8 register-tiled INT8 GEMM (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`,
+/// scalar fallback) with in-register dequantization and Rayon row-block parallelism.
 #[allow(clippy::too_many_arguments)]
 pub fn linear_batch_int8_into(
     a: &[f32],
@@ -580,12 +573,7 @@ pub fn linear_batch_int8_into(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    let out = &mut out[..m * n];
-    for r in 0..m {
-        let a_row = &a[r * k..(r + 1) * k];
-        let out_row = &mut out[r * n..(r + 1) * n];
-        matvec_int8(w_q, scales, bias, a_row, out_row);
-    }
+    crate::int8_simd::linear_batch_int8_into(a, m, k, w_q, scales, n, bias, out);
 }
 
 /// Batched symmetric per-output-channel INT8 weight-only linear layer.
@@ -722,8 +710,8 @@ pub fn conv1d(
 /// 1D convolution with symmetric per-output-channel INT8 weights on channel-first
 /// `[C_in, T_in]` -> `[C_out, T_out]`, writing into `output[..c_out * t_out]`.
 ///
-/// Temporary scalar implementation until `crate::int8_simd::conv1d_int8_into` is wired at
-/// integration.
+/// Uses L1-time-tiled runtime-dispatched SIMD (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`, scalar
+/// fallback) with in-register `i8 -> f32` dequantization.
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d_int8_into(
     input: &[f32],
@@ -740,43 +728,21 @@ pub fn conv1d_int8_into(
     groups: usize,
     output: &mut [f32],
 ) -> usize {
-    debug_assert!(groups >= 1);
-    debug_assert_eq!(c_in % groups, 0);
-    debug_assert_eq!(c_out % groups, 0);
-
-    let t_out = conv1d_out_len(t_in, kernel_size, stride, padding, dilation);
-    let output = &mut output[..c_out * t_out];
-    let c_in_g = c_in / groups;
-    let c_out_g = c_out / groups;
-
-    for g in 0..groups {
-        let in_ch_base = g * c_in_g;
-        let out_ch_base = g * c_out_g;
-        for co_local in 0..c_out_g {
-            let co = out_ch_base + co_local;
-            let scale = scales[co];
-            let b = bias.map_or(0.0, |bs| bs[co]);
-            let w_co = &w_q[co * c_in_g * kernel_size..(co + 1) * c_in_g * kernel_size];
-            let out_row = &mut output[co * t_out..(co + 1) * t_out];
-            for (to, out_val) in out_row.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                let base_t = (to * stride) as isize - padding as isize;
-                for ci_local in 0..c_in_g {
-                    let in_row =
-                        &input[(in_ch_base + ci_local) * t_in..(in_ch_base + ci_local + 1) * t_in];
-                    let w_ci = &w_co[ci_local * kernel_size..(ci_local + 1) * kernel_size];
-                    for (ki, &wq) in w_ci.iter().enumerate() {
-                        let ti = base_t + (ki * dilation) as isize;
-                        if ti >= 0 && (ti as usize) < t_in {
-                            acc += f32::from(wq) * in_row[ti as usize];
-                        }
-                    }
-                }
-                *out_val = acc * scale + b;
-            }
-        }
-    }
-    t_out
+    crate::int8_simd::conv1d_int8_into(
+        input,
+        c_in,
+        t_in,
+        w_q,
+        scales,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        output,
+    )
 }
 
 /// 1D convolution with symmetric per-output-channel INT8 weights on channel-first

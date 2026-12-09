@@ -3,16 +3,19 @@
 //! Usage:
 //! ```text
 //! cargo run --release --example bench_tts -- \
-//!   --model-dir /tmp/kitten_ref/pico [--voice eleanor] [--runs 5] [--warmup 1] [--speed 1.0]
+//!   --model-dir /tmp/kitten_ref/pico [--voice eleanor] [--runs 5] [--warmup 1] [--speed 1.0] \
+//!   [--write-int8 /tmp/kitten_ref/pico_int8]
 //! ```
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
 use tts_engine::TtsEngine;
+use tts_engine::config::RepoConfig;
+use tts_engine::weights::{SafeTensors, quantize_safetensors_to_int8};
 
 const DEFAULT_RUNS: usize = 5;
 const DEFAULT_WARMUP: usize = 1;
@@ -37,6 +40,7 @@ struct Config {
     runs: usize,
     warmup: usize,
     speed: f32,
+    write_int8: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -45,6 +49,7 @@ fn parse_args() -> Result<Config, String> {
     let mut runs = DEFAULT_RUNS;
     let mut warmup = DEFAULT_WARMUP;
     let mut speed = DEFAULT_SPEED;
+    let mut write_int8: Option<PathBuf> = None;
 
     // Benchmark CLI flags only; argv[0] is skipped and never used for security decisions.
     // nosemgrep
@@ -79,9 +84,15 @@ fn parse_args() -> Result<Config, String> {
                     .parse::<f32>()
                     .map_err(|_| format!("invalid --speed: {val}"))?;
             }
+            "--write-int8" => {
+                let val = args
+                    .next()
+                    .ok_or("--write-int8 requires a directory path")?;
+                write_int8 = Some(PathBuf::from(val));
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bench_tts --model-dir <DIR> [--voice <NAME>] [--runs N] [--warmup N] [--speed F]"
+                    "Usage: bench_tts --model-dir <DIR> [--voice <NAME>] [--runs N] [--warmup N] [--speed F] [--write-int8 <OUT_DIR>]"
                 );
                 process::exit(0);
             }
@@ -96,7 +107,37 @@ fn parse_args() -> Result<Config, String> {
         runs,
         warmup,
         speed,
+        write_int8,
     })
+}
+
+fn export_int8_model_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    let repo_cfg = RepoConfig::load(src_dir).map_err(|e| format!("load config.json: {e}"))?;
+    let lang = repo_cfg
+        .languages
+        .get("en")
+        .ok_or_else(|| "missing `en` language entry in config.json".to_owned())?;
+    fs::create_dir_all(dst_dir).map_err(|e| format!("create {}: {e}", dst_dir.display()))?;
+    for file in ["config.json", "vocab.json", lang.voices.as_str()] {
+        let src = src_dir.join(file);
+        let dst = dst_dir.join(file);
+        fs::copy(&src, &dst)
+            .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    }
+    let st_src = src_dir.join(&lang.weights_file);
+    let st = SafeTensors::load(&st_src).map_err(|e| format!("load {}: {e}", st_src.display()))?;
+    let int8_bytes =
+        quantize_safetensors_to_int8(&st).map_err(|e| format!("quantize to INT8: {e}"))?;
+    let st_dst = dst_dir.join(&lang.weights_file);
+    fs::write(&st_dst, &int8_bytes).map_err(|e| format!("write {}: {e}", st_dst.display()))?;
+    let fp32_len = fs::metadata(&st_src).map_or(0, |m| m.len());
+    println!(
+        "Exported INT8 checkpoint to {} ({:.2} MB -> {:.2} MB)",
+        dst_dir.display(),
+        fp32_len as f64 / 1e6,
+        int8_bytes.len() as f64 / 1e6
+    );
+    Ok(())
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -129,6 +170,14 @@ fn main() {
         }
     };
 
+    if let Some(out_dir) = &cfg.write_int8 {
+        if let Err(e) = export_int8_model_dir(&cfg.model_dir, out_dir) {
+            eprintln!("failed to export INT8 model: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let t_load = Instant::now();
     let engine = TtsEngine::load_from_dir(&cfg.model_dir).unwrap_or_else(|e| {
         eprintln!("failed to load model from {}: {e}", cfg.model_dir.display());
@@ -153,8 +202,8 @@ fn main() {
         cfg.warmup
     );
     println!(
-        "{:<14} {:>9} {:>9} {:>8}  Text",
-        "Phrase", "Median ms", "Audio s", "RTF"
+        "{:<14} {:>9} {:>9} {:>9} {:>8}  Text",
+        "Phrase", "Median ms", "TTFA ms", "Audio s", "RTF"
     );
 
     let mut all_rtfs = Vec::with_capacity(BENCH_PHRASES.len());
@@ -163,20 +212,30 @@ fn main() {
     for &(name, text) in BENCH_PHRASES {
         for _ in 0..cfg.warmup {
             let _ = engine
-                .synthesize(text, Some(&voice_key), cfg.speed)
+                .synthesize_streaming(text, Some(&voice_key), cfg.speed, |_| true)
                 .expect("warmup synthesis");
         }
         let mut times_ms = Vec::with_capacity(cfg.runs);
+        let mut ttfas_ms = Vec::with_capacity(cfg.runs);
         let mut audio_secs = 0.0f64;
         for _ in 0..cfg.runs {
             let t0 = Instant::now();
-            let out = engine
-                .synthesize(text, Some(&voice_key), cfg.speed)
+            let mut first_ms: Option<f64> = None;
+            let total_samples = engine
+                .synthesize_streaming(text, Some(&voice_key), cfg.speed, |_pcm| {
+                    if first_ms.is_none() {
+                        first_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    true
+                })
                 .expect("synthesis");
-            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            audio_secs = f64::from(out.duration_secs());
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            times_ms.push(total_ms);
+            ttfas_ms.push(first_ms.unwrap_or(total_ms));
+            audio_secs = (total_samples as f64) / f64::from(engine.sample_rate());
         }
         let med_ms = median(&mut times_ms);
+        let med_ttfa_ms = median(&mut ttfas_ms);
         let rtf = if audio_secs > 0.0 {
             (med_ms / 1000.0) / audio_secs
         } else {
@@ -184,7 +243,9 @@ fn main() {
         };
         all_latencies.push(med_ms);
         all_rtfs.push(rtf);
-        println!("{name:<14} {med_ms:>9.1} {audio_secs:>9.2} {rtf:>8.3}  \"{text}\"");
+        println!(
+            "{name:<14} {med_ms:>9.1} {med_ttfa_ms:>9.1} {audio_secs:>9.2} {rtf:>8.3}  \"{text}\""
+        );
     }
 
     let overall_med_ms = median(&mut all_latencies);
