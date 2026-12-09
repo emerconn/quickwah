@@ -183,7 +183,7 @@ FROM scratch AS stt-base
 
 LABEL org.opencontainers.image.title="quickwah-stt" \
       org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
-      org.opencontainers.image.description="The fastest & lightest Wyoming STT, powered by Cactus Whistle" \
+      org.opencontainers.image.description="The fastest & lightest local CPU-only smart home voice assistant (STT only)." \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
@@ -216,7 +216,7 @@ FROM scratch AS agent-base
 
 LABEL org.opencontainers.image.title="quickwah-agent" \
       org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
-      org.opencontainers.image.description="Pure-Rust Home Assistant Conversation Agent powered by Cactus Needle 3" \
+      org.opencontainers.image.description="The fastest & lightest local CPU-only smart home voice assistant (Agent only)." \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
@@ -251,7 +251,7 @@ FROM scratch AS tts-base
 
 LABEL org.opencontainers.image.title="quickwah-tts" \
       org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
-      org.opencontainers.image.description="Pure-Rust Wyoming TTS server powered by KittenTTS 2" \
+      org.opencontainers.image.description="The fastest & lightest local CPU-only smart home voice assistant (TTS only)." \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
 COPY --from=model-tts /models/kitten-tts /models/kitten-tts
@@ -283,7 +283,7 @@ FROM scratch AS all-base
 
 LABEL org.opencontainers.image.title="quickwah" \
       org.opencontainers.image.source="https://github.com/emerconn/quickwah" \
-      org.opencontainers.image.description="All-in-one pure-Rust Home Assistant voice suite (Whistle STT + Needle 3 Agent + KittenTTS 2)" \
+      org.opencontainers.image.description="The fastest & lightest local CPU-only smart home voice assistant." \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
