@@ -15,7 +15,7 @@ use needle_engine::{
     generate_constrained_with_probe, parse_response,
 };
 use serde_json::Value;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::AgentError;
 
@@ -404,6 +404,13 @@ fn parse_response_with_recovery(
                 completion_tokens,
                 raw_preview = %preview,
                 "failed to parse model <tool_call> output; returning graceful refusal"
+            );
+            debug!(
+                error = %err,
+                prompt_tokens,
+                completion_tokens,
+                raw_output = %raw_output,
+                "full raw model output on <tool_call> parse failure"
             );
             ParsedResponse {
                 thinking: None,

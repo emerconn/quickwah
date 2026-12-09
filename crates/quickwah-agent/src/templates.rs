@@ -327,10 +327,24 @@ pub fn format_query_reply(call: &ExecutedToolCall) -> Option<String> {
         });
     }
 
-    // 5. Simple single-line `{"result": "..."}` or `{"time": "..."}` or `{"date": "..."}`.
+    // 5. Home Assistant list/todo items (`{"data": {"items": [...]}}` or `{"items": [...]}`).
+    if let Some(items) = json
+        .get("data")
+        .and_then(|d| d.get("items"))
+        .or_else(|| json.get("items"))
+        .and_then(Value::as_array)
+    {
+        return Some(format_list_items_reply(items, &call.arguments));
+    }
+
+    // 6. Simple single-line `{"result": "..."}` / `{"data": {"result": "..."}}` or `time`/`date`/`remaining`.
     //    Multi-line or oversized blobs (e.g. `GetLiveContext` YAML dumps) fall back to the model.
     for key in ["result", "time", "date", "remaining"] {
-        if let Some(val) = json.get(key).and_then(Value::as_str) {
+        let candidate = json
+            .get(key)
+            .or_else(|| json.get("data").and_then(|d| d.get(key)))
+            .and_then(Value::as_str);
+        if let Some(val) = candidate {
             let trimmed = val.trim();
             if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.len() <= 200 {
                 return Some(if trimmed.ends_with('.') {
@@ -343,6 +357,107 @@ pub fn format_query_reply(call: &ExecutedToolCall) -> Option<String> {
     }
 
     None
+}
+
+fn format_list_items_reply(items: &[Value], args: &Value) -> String {
+    let list_name = args
+        .get("name")
+        .or_else(|| args.get("entity_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut names = Vec::new();
+    for item in items.iter().take(10) {
+        let label = item
+            .as_str()
+            .or_else(|| {
+                item.get("summary")
+                    .or_else(|| item.get("item"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(l) = label {
+            names.push(l);
+        }
+    }
+
+    if names.is_empty() {
+        return match list_name {
+            Some(list) => format!("There are no items on {}.", with_the(list)),
+            None => "There are no items on the list.".to_owned(),
+        };
+    }
+
+    let joined = names.join(", ");
+    let suffix = if items.len() > names.len() {
+        format!(", and {} more", items.len() - names.len())
+    } else {
+        String::new()
+    };
+    match list_name {
+        Some(list) => format!("On {}: {joined}{suffix}.", with_the(list)),
+        None => format!("On the list: {joined}{suffix}."),
+    }
+}
+
+/// Returns `true` if `text` appears to be raw JSON or unstripped tool markup that must never be
+/// spoken verbatim to TTS.
+#[must_use]
+pub fn looks_like_raw_json_or_markup(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("<tool_call>")
+        || trimmed.contains("</tool_call>")
+        || trimmed.contains("<tool_result>")
+        || trimmed.contains("</tool_result>")
+        || trimmed.contains("<think>")
+        || trimmed.contains("</think>")
+    {
+        return true;
+    }
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if serde_json::from_str::<Value>(trimmed).is_ok() {
+            return true;
+        }
+    }
+    // Catch truncated JSON envelopes like `{"data":{"result":...`
+    trimmed.starts_with("{\"") || trimmed.starts_with("[{\"")
+}
+
+/// Safe spoken fallback when a query tool's model follow-up pass produces empty output or echoes
+/// raw JSON/tool markup.
+#[must_use]
+pub fn safe_query_followup_fallback(calls: &[ExecutedToolCall]) -> String {
+    for call in calls {
+        if let Some(err) = extract_error_message(call) {
+            return err;
+        }
+        if let Some(reply) = format_query_reply(call) {
+            return reply;
+        }
+    }
+    for call in calls {
+        let raw = call.result_raw.trim();
+        if !raw.is_empty()
+            && !looks_like_raw_json_or_markup(raw)
+            && !raw.contains('\n')
+            && raw.len() <= 200
+        {
+            return if raw.ends_with('.') {
+                raw.to_owned()
+            } else {
+                format!("{raw}.")
+            };
+        }
+    }
+    "Sorry, I couldn't summarize that information.".to_owned()
 }
 
 fn format_light_set(args: &Value, target: Option<&str>) -> String {
@@ -657,5 +772,66 @@ mod tests {
             resolve_tool_followup(&[call]),
             FollowupResolution::NeedsModelReply
         );
+    }
+
+    #[test]
+    fn todo_get_items_formats_empty_and_non_empty_lists_without_raw_json() {
+        let empty = ExecutedToolCall {
+            name: "todo__get_items".to_owned(),
+            arguments: json!({"name": "Shopping List"}),
+            result_raw: r#"{"data":{"items":[]},"error":false}"#.to_owned(),
+            result_json: Some(json!({"data": {"items": []}, "error": false})),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[empty]),
+            FollowupResolution::NaturalQueryReply(
+                "There are no items on the Shopping List.".to_owned()
+            )
+        );
+
+        let populated = ExecutedToolCall {
+            name: "todo__get_items".to_owned(),
+            arguments: json!({}),
+            result_raw: r#"{"data":{"items":[{"summary":"Milk"},{"summary":"Eggs"}]},"error":false}"#
+                .to_owned(),
+            result_json: Some(json!({
+                "data": {"items": [{"summary": "Milk"}, {"summary": "Eggs"}]},
+                "error": false
+            })),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[populated]),
+            FollowupResolution::NaturalQueryReply("On the list: Milk, Eggs.".to_owned())
+        );
+    }
+
+    #[test]
+    fn raw_json_detector_and_safe_fallback_block_envelopes_to_tts() {
+        assert!(looks_like_raw_json_or_markup(
+            r#"{"data":{"result":"Live Context: ..."},"error":false}"#
+        ));
+        assert!(looks_like_raw_json_or_markup(
+            r#"{"data":{"items":[]},"error":false}"#
+        ));
+        assert!(looks_like_raw_json_or_markup(
+            r#"<tool_call>[]</tool_call>"#
+        ));
+        assert!(!looks_like_raw_json_or_markup(
+            "The living room thermostat is currently 70 degrees."
+        ));
+
+        let live_ctx = ExecutedToolCall {
+            name: "homeassistant__GetLiveContext".to_owned(),
+            arguments: json!({}),
+            result_raw: r#"{"data":{"result":"Live Context:\n- light.kitchen: on"},"error":false}"#
+                .to_owned(),
+            result_json: Some(json!({
+                "data": {"result": "Live Context:\n- light.kitchen: on"},
+                "error": false
+            })),
+        };
+        let fallback = safe_query_followup_fallback(&[live_ctx]);
+        assert!(!looks_like_raw_json_or_markup(&fallback));
+        assert_eq!(fallback, "Sorry, I couldn't summarize that information.");
     }
 }
