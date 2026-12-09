@@ -1985,10 +1985,26 @@ mod tests {
         let a = make_vec(&mut st, HADA_1024_N, 0.25);
         let b = make_vec(&mut st, HADA_1024_N, 0.25);
 
+        let mut tmp_scalar = [0.0f32; HADA_1024_N];
+        let mut out_scalar = [0.0f32; HADA_1024_N];
+        kron_32x32_scalar(&z, &a, &b, &mut tmp_scalar, &mut out_scalar);
+
+        let mut tmp_disp = [0.0f32; HADA_1024_N];
+        let mut out_disp = [0.0f32; HADA_1024_N];
+        kron_32x32(&z, &a, &b, &mut tmp_disp, &mut out_disp);
+
         // Naive f64 einsum("ij,ik,jl->kl"): out[k, l] = sum_{i,j} z[i,j] * A[i,k] * B[j,l]
-        let mut naive = [0.0f32; HADA_1024_N];
-        for k in 0..HADA_1024_FACTOR {
-            for l in 0..HADA_1024_FACTOR {
+        // Under Miri, sample representative (k, l) corners/interiors instead of all 1024^2 ops.
+        let coords: &[usize] = if cfg!(miri) {
+            &[0, 7, 15, 31]
+        } else {
+            &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ]
+        };
+        for &k in coords {
+            for &l in coords {
                 let mut acc = 0.0f64;
                 for i in 0..HADA_1024_FACTOR {
                     let aik = f64::from(a[i * HADA_1024_FACTOR + k]);
@@ -1998,31 +2014,21 @@ mod tests {
                             * f64::from(b[j * HADA_1024_FACTOR + l]);
                     }
                 }
-                naive[k * HADA_1024_FACTOR + l] = acc as f32;
+                let expected = acc as f32;
+                let idx = k * HADA_1024_FACTOR + l;
+                assert!(
+                    (out_scalar[idx] - expected).abs() <= 1e-5,
+                    "scalar kron_32x32 mismatch at {idx}: got={}, expected={}",
+                    out_scalar[idx],
+                    expected
+                );
+                assert!(
+                    (out_disp[idx] - expected).abs() <= 1e-5,
+                    "dispatched kron_32x32 mismatch at {idx}: got={}, expected={}",
+                    out_disp[idx],
+                    expected
+                );
             }
-        }
-
-        let mut tmp_scalar = [0.0f32; HADA_1024_N];
-        let mut out_scalar = [0.0f32; HADA_1024_N];
-        kron_32x32_scalar(&z, &a, &b, &mut tmp_scalar, &mut out_scalar);
-
-        let mut tmp_disp = [0.0f32; HADA_1024_N];
-        let mut out_disp = [0.0f32; HADA_1024_N];
-        kron_32x32(&z, &a, &b, &mut tmp_disp, &mut out_disp);
-
-        for idx in 0..HADA_1024_N {
-            assert!(
-                (out_scalar[idx] - naive[idx]).abs() <= 1e-5,
-                "scalar kron_32x32 mismatch at {idx}: got={}, expected={}",
-                out_scalar[idx],
-                naive[idx]
-            );
-            assert!(
-                (out_disp[idx] - naive[idx]).abs() <= 1e-5,
-                "dispatched kron_32x32 mismatch at {idx}: got={}, expected={}",
-                out_disp[idx],
-                naive[idx]
-            );
         }
     }
 
