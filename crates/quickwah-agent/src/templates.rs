@@ -561,8 +561,10 @@ fn extract_error_message(call: &ExecutedToolCall) -> Option<String> {
 }
 
 fn extract_ha_speech(result_json: Option<&Value>) -> Option<String> {
-    let speech = result_json?
-        .get("speech")?
+    let json = result_json?;
+    let speech = json
+        .get("speech")
+        .or_else(|| json.get("data").and_then(|d| d.get("speech")))?
         .get("plain")?
         .get("speech")?
         .as_str()?
@@ -749,6 +751,37 @@ mod tests {
         assert_eq!(
             resolve_tool_followup(&[kitchen_green]),
             FollowupResolution::FastConfirmation("Set the kitchen lights to green.".to_owned())
+        );
+
+        // HA LiteLLM wraps tool results in `{"data": ..., "error": false}`.
+        let litellm_action = ExecutedToolCall {
+            name: "set_thermostat_mode".to_owned(),
+            arguments: json!({"mode": "cool"}),
+            result_raw: r#"{"data":{"speech":{"plain":{"speech":"Set the thermostat to cool."}}},"error":false}"#.to_owned(),
+            result_json: Some(json!({
+                "data": {"speech": {"plain": {"speech": "Set the thermostat to cool."}}},
+                "error": false
+            })),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[litellm_action]),
+            FollowupResolution::FastConfirmation("Set the thermostat to cool.".to_owned())
+        );
+
+        let litellm_query = ExecutedToolCall {
+            name: "get_state".to_owned(),
+            arguments: json!({"target": "thermostat"}),
+            result_raw: r#"{"data":{"speech":{"plain":{"speech":"Thermostat is set to cool at 68 degrees."}}},"error":false}"#.to_owned(),
+            result_json: Some(json!({
+                "data": {"speech": {"plain": {"speech": "Thermostat is set to cool at 68 degrees."}}},
+                "error": false
+            })),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[litellm_query]),
+            FollowupResolution::NaturalQueryReply(
+                "Thermostat is set to cool at 68 degrees.".to_owned()
+            )
         );
     }
 
