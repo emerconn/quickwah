@@ -1,17 +1,27 @@
 # Benchmarks
 
+## At a Glance
+
+| Hardware | Cached E2E (`L=12` / `L=20`) | STT (`L=8`, 3.75s) | Agent Cached (`L=12` / `L=20`) | TTS Pico (3.08s reply) | Peak RSS (All-in-One) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **NAS** — Celeron J4125 (no AVX) | **0.94s / 1.10s** | **112–115 ms** | **384 / 550 ms** | **440 ms** (6.9× RT) | **250–262 MiB** |
+| **Desktop** — Ryzen 9 5950X (AVX2) | **0.13s / 0.17s** | **10–12 ms** | **62 / 101 ms** | **57–60 ms** (45× RT) | **251–263 MiB** |
+
+> **Real-world Home Assistant turns** using `custom_components/quickwah` (~300–370 prompt tokens, 100% prefix-cache hit rate at `depth=20` on Celeron J4125): **~460–650 ms** warm agent inference, **0 ms** confirmation formatting, and **~345 ms** TTS time-to-first-audio.
+
 ## End-to-End & Multi-Target Containers (`quickwah` / `quickwah-{stt,agent,tts}`)
 
-> Measured container-to-container on `v0.9.0` over Wyoming TCP (`10300` STT, `10200` TTS) and HTTP `/v1/chat/completions` (`8080` Agent) using `scripts/bench-e2e-nas.sh` and `scripts/bench_e2e_client.py` (`jfk_short.wav` 3.75s, 6-tool `ha_assist_multi` / 368 prompt tokens, KittenTTS 2 Pico `eleanor` 3.08s reply; median of 3 runs on NAS and 5 runs on Desktop).
+> Measured container-to-container on `v0.9.0` over Wyoming TCP (`10300` STT, `10200` TTS) and HTTP `/v1/chat/completions` (`8080` Agent) using `scripts/bench-e2e-nas.sh` (`jfk_short.wav` 3.75s, 6-tool `ha_assist_multi` / 368 prompt tokens, KittenTTS 2 Pico `eleanor` 3.08s reply; median of 3 runs on NAS and 5 runs on Desktop).
 
-### Container Image Sizes (`linux/amd64`, `FROM scratch`, static musl, non-root)
+### Container & Release Asset Sizes (`linux/amd64`, `FROM scratch`, static musl, non-root)
 
-| Target | GHCR Package | Binary | Baked Models | Unpacked | Compressed (Pull) |
+| Target | Artifact / GHCR Package | Binary | Baked Models | Unpacked | Compressed (Pull) |
 | --- | --- | ---: | --- | ---: | ---: |
 | `stt` | `ghcr.io/emerconn/quickwah-stt` | 3.33 MB | `whistle.cact` (16.9 MB) | **20.4 MB** | **17.6 MB** |
 | `agent` | `ghcr.io/emerconn/quickwah-agent` | 3.34 MB | `needle3.cact` (35.3 MB) | **38.8 MB** | **35.2 MB** |
 | `tts` | `ghcr.io/emerconn/quickwah-tts` | 14.4 MB | `kitten-tts-2-pico` (31.1 MB) | **45.5 MB** | **35.1 MB** |
 | `all` | `ghcr.io/emerconn/quickwah` | 16.9 MB | All 3 models (83.3 MB) | **100.4 MB** | **85.8 MB** |
+| `ha` | `quickwah-ha-integration.zip` | — | — | **~180 KiB** | **~80 KiB** |
 
 ### Standalone Containers
 
