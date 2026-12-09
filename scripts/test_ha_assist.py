@@ -47,11 +47,14 @@ READ_ONLY_PROMPTS: list[str] = [
 ]
 
 WRITE_PROMPTS: list[str] = [
+    "All lights on.",
+    "All lights off.",
+    "Turn all lights on.",
+    "Turn all lights off.",
     "Set all lights to red.",
     "Set all lights to blue.",
     "Set all lights to 1 percent.",
     "Set all lights to 50 percent brightness.",
-    "Turn all lights off.",
     "Set the thermostat to cool.",
     "Set the thermostat to heat.",
     "Set thermostat to 68.",
@@ -156,16 +159,14 @@ def build_quickwah_tools(
             "type": "function",
             "function": {
                 "name": "set_lights",
-                "description": (
-                    "Turn lights on or off, or set their brightness level (0-100) or color."
-                ),
+                "description": ("Turn lights on or off, or set their brightness (0-100) or color."),
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "action": {"type": "string", "enum": ["on", "off"]},
                         "area": {"type": "string", "enum": areas},
+                        "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
                         "color": {"type": "string", "enum": list(QUICKWAH_COLORS)},
-                        "level": {"type": "integer", "minimum": 0, "maximum": 100},
-                        "state": {"type": "string", "enum": ["on", "off"]},
                     },
                     "required": [],
                 },

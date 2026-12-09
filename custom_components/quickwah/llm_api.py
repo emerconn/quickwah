@@ -167,15 +167,17 @@ def _format_target_phrase(key: str, label: str, noun_plural: str) -> str:
 
 
 class SetLightsTool(llm.Tool):
-    """Turn lights on or off, or set their brightness level or color.
+    """Turn lights on or off, or set their brightness or color.
 
-    Uses `area`, `color`, `level`, `state` (alphabetical order) with optional
-    properties so Needle 3 emits `area` first and only the requested attribute(s).
+    Uses `action`, `area`, `brightness`, `color` (alphabetical order) with optional
+    properties so Needle 3's GBNF decoder offers `action` and `brightness` before
+    the 12-item `color` enum—preventing color hallucinations on on/off and dimming
+    commands.
     """
 
     name = "set_lights"
     title = "Set Lights"
-    description = "Turn lights on or off, or set their brightness level (0-100) or color."
+    description = "Turn lights on or off, or set their brightness (0-100) or color."
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
 
@@ -191,10 +193,10 @@ class SetLightsTool(llm.Tool):
         keys = list(targets.keys())
         self.parameters = vol.Schema(
             {
+                vol.Optional("action"): vol.In(["on", "off"]),
                 vol.Optional("area"): vol.In(keys),
+                vol.Optional("brightness"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
                 vol.Optional("color"): vol.In(list(COLOR_SERVICE_DATA.keys())),
-                vol.Optional("level"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
-                vol.Optional("state"): vol.In(["on", "off"]),
             }
         )
 
@@ -212,11 +214,13 @@ class SetLightsTool(llm.Tool):
 
         label = self._labels.get(target, target)
         phrase = _format_target_phrase(target, label, "lights")
-        state = args.get("state")
-        level = args.get("level")
+        action = args.get("action") or args.get("state")
+        brightness = (
+            args.get("brightness") if args.get("brightness") is not None else args.get("level")
+        )
         color = args.get("color")
 
-        if state == "off" or (level is not None and int(level) <= 0):
+        if action == "off" or (brightness is not None and int(brightness) <= 0):
             await hass.services.async_call(
                 "light",
                 "turn_off",
@@ -227,8 +231,8 @@ class SetLightsTool(llm.Tool):
             return _speech(f"Turned {phrase} off.")
 
         service_data: dict[str, Any] = {"entity_id": entity_ids}
-        if level is not None:
-            service_data["brightness_pct"] = int(level)
+        if brightness is not None:
+            service_data["brightness_pct"] = int(brightness)
         if color is not None and color in COLOR_SERVICE_DATA:
             service_data.update(COLOR_SERVICE_DATA[color])
 
@@ -241,12 +245,12 @@ class SetLightsTool(llm.Tool):
         )
 
         color_spoken = color.replace("_", " ") if isinstance(color, str) else None
-        if color_spoken and level is not None:
-            return _speech(f"Set {phrase} to {color_spoken} at {level}%.")
+        if color_spoken and brightness is not None:
+            return _speech(f"Set {phrase} to {color_spoken} at {brightness}%.")
         if color_spoken:
             return _speech(f"Set {phrase} to {color_spoken}.")
-        if level is not None:
-            return _speech(f"Set {phrase} to {level}%.")
+        if brightness is not None:
+            return _speech(f"Set {phrase} to {brightness}%.")
         return _speech(f"Turned {phrase} on.")
 
 

@@ -18,7 +18,7 @@ Tools are registered dynamically per turn based on the entities you expose to As
 
 | Tool | Registered When | Parameters | Notes |
 | --- | --- | --- | --- |
-| `set_lights` | Exposed `light.*` exist | `area?`, `color?`, `level?` (0–100), `state?` (`on`/`off`) | Uses `area` → `color` → `level` → `state` alphabetical ordering so Needle 3 emits only requested attributes; `area` defaults to the satellite's room or `"all"`. |
+| `set_lights` | Exposed `light.*` exist | `action?` (`on`/`off`), `area?`, `brightness?` (0–100), `color?` | Uses `action` → `area` → `brightness` → `color` alphabetical ordering so Needle 3's GBNF decoder offers power and brightness before the 12-item `color` enum; `area` defaults to the satellite's room or `"all"`. |
 | `set_thermostat` | Exposed `climate.*` exist | `area?`, `mode?`, `temperature?` | Supports both `climate.set_hvac_mode` (dynamically using the thermostat's actual `hvac_modes`) and `climate.set_temperature`. |
 | `set_switch` | Exposed `switch.*` / `fan.*` exist | `target`, `state` (`on`/`off`) | Controls switches and fans. |
 | `set_cover` | Exposed `cover.*` exist | `target`, `action` (`open`/`close`/`stop`) | Controls blinds, shades, and garage doors. |
