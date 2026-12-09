@@ -7,12 +7,14 @@ from collections.abc import Callable
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er, llm
+from homeassistant.helpers import config_validation as cv, entity_registry as er, llm
 from homeassistant.helpers.typing import ConfigType
 
 from .const import CONF_PENDING_PIPELINE, DOMAIN
 from .llm_api import QuickwahAssistAPI
 from .pipeline import async_apply_pipeline_config
+
+CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 
 _DATA_UNREGISTER = f"{DOMAIN}_unregister_api"
 _DATA_FORWARDED_PLATFORMS = f"{DOMAIN}_forwarded_platforms"

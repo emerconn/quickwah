@@ -312,6 +312,9 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     ha_typing = types.ModuleType("homeassistant.helpers.typing")
     ha_typing.ConfigType = dict  # type: ignore[attr-defined]
 
+    ha_cv = types.ModuleType("homeassistant.helpers.config_validation")
+    ha_cv.empty_config_schema = lambda domain: {"empty_config_schema": domain}  # type: ignore[attr-defined]
+
     ha_ar = types.ModuleType("homeassistant.helpers.area_registry")
     ha_ar.AreaRegistry = object  # type: ignore[attr-defined]
 
@@ -328,6 +331,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     ]
 
     ha_helpers.llm = ha_llm  # type: ignore[attr-defined]
+    ha_helpers.config_validation = ha_cv  # type: ignore[attr-defined]
     ha_helpers.area_registry = ha_ar  # type: ignore[attr-defined]
     ha_helpers.device_registry = ha_dr  # type: ignore[attr-defined]
     ha_helpers.entity_registry = ha_er  # type: ignore[attr-defined]
@@ -425,6 +429,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "homeassistant.helpers.json": ha_json,
         "homeassistant.helpers.selector": ha_selector,
         "homeassistant.helpers.typing": ha_typing,
+        "homeassistant.helpers.config_validation": ha_cv,
         "homeassistant.helpers.area_registry": ha_ar,
         "homeassistant.helpers.device_registry": ha_dr,
         "homeassistant.helpers.entity_registry": ha_er,
@@ -748,6 +753,7 @@ def test_setup_entry_forwards_conversation_applies_pipeline_once_and_unloads(
     """Verify setup registers LLM API, forwards conversation, applies one-shot pipeline, and unloads."""
     stubs = _install_ha_stubs(monkeypatch)
     init_mod = importlib.import_module("custom_components.quickwah")
+    assert init_mod.CONFIG_SCHEMA == {"empty_config_schema": "quickwah"}
 
     conv_reg_entry = types.SimpleNamespace(
         entity_id="conversation.quickwah_agent",
