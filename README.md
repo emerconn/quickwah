@@ -66,6 +66,8 @@ services:
 
 ### 2. Add the Home Assistant integration
 
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=quickwah)
+
 1. In **HACS → Integrations → ⋮ → Custom repositories**, add `https://github.com/emerconn/quickwah` as an **Integration**, install **Quickwah**, and restart Home Assistant.
 2. Go to **Settings → Devices & services → + Add integration → Quickwah**.
 3. Follow the 3-step setup wizard—connect the agent, confirm Wyoming STT & TTS, and create your Assist voice pipeline.
