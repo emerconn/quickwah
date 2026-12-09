@@ -1064,7 +1064,6 @@ unsafe fn gemm_block_int8_avx2(
     let mut b_pack = [0i8; KC * 8];
     let a_ptr = a.as_ptr();
     let out_ptr = out.as_mut_ptr();
-    let bp_ptr = b_pack.as_ptr();
 
     for k0 in (0..k).step_by(KC) {
         let kc = (k - k0).min(KC);
@@ -1077,6 +1076,7 @@ unsafe fn gemm_block_int8_avx2(
             unsafe {
                 pack_b_panel_i8_sse41(w_q, k, col, ncols, k0, kc, &mut b_pack);
             }
+            let bp_ptr = b_pack.as_ptr();
 
             let mut r = 0usize;
             while r + 4 <= rows {
@@ -1188,7 +1188,10 @@ unsafe fn gemm_block_int8_avx2(
                         _mm256_storeu_ps(tmp[2].as_mut_ptr(), c2);
                         _mm256_storeu_ps(tmp[3].as_mut_ptr(), c3);
                         for (rr, row_tmp) in tmp.iter_mut().enumerate() {
-                            let out_row = &mut out[(r + rr) * n + col..(r + rr) * n + col + ncols];
+                            let out_row = std::slice::from_raw_parts_mut(
+                                out_ptr.add((r + rr) * n + col),
+                                ncols,
+                            );
                             if !first_k {
                                 for j in 0..ncols {
                                     row_tmp[j] += out_row[j];
@@ -1282,7 +1285,8 @@ unsafe fn gemm_block_int8_avx2(
                     } else {
                         let mut tmp = [0.0f32; 8];
                         _mm256_storeu_ps(tmp.as_mut_ptr(), c);
-                        let out_row = &mut out[r * n + col..r * n + col + ncols];
+                        let out_row =
+                            std::slice::from_raw_parts_mut(out_ptr.add(r * n + col), ncols);
                         if !first_k {
                             for j in 0..ncols {
                                 tmp[j] += out_row[j];
@@ -1329,7 +1333,6 @@ unsafe fn gemm_block_int8_sse41(
     let mut b_pack = [0i8; KC * 8];
     let a_ptr = a.as_ptr();
     let out_ptr = out.as_mut_ptr();
-    let bp_ptr = b_pack.as_ptr();
 
     for k0 in (0..k).step_by(KC) {
         let kc = (k - k0).min(KC);
@@ -1342,6 +1345,7 @@ unsafe fn gemm_block_int8_sse41(
             unsafe {
                 pack_b_panel_i8_sse41(w_q, k, col, ncols, k0, kc, &mut b_pack);
             }
+            let bp_ptr = b_pack.as_ptr();
 
             let mut r = 0usize;
             while r + 4 <= rows {
@@ -1373,12 +1377,13 @@ unsafe fn gemm_block_int8_sse41(
                     }
                 } else {
                     let mut init = [[0.0f32; 8]; 4];
-                    for (rr, row_init) in init.iter_mut().enumerate() {
-                        row_init[..ncols]
-                            .copy_from_slice(&out[(r + rr) * n + col..(r + rr) * n + col + ncols]);
-                    }
-                    // SAFETY: each init[rr] has 8 elements.
+                    // SAFETY: r + 4 <= rows, col + ncols <= n, and each init[rr] has 8 elements.
                     unsafe {
+                        for (rr, row_init) in init.iter_mut().enumerate() {
+                            let out_row =
+                                std::slice::from_raw_parts(out_ptr.add((r + rr) * n + col), ncols);
+                            row_init[..ncols].copy_from_slice(out_row);
+                        }
                         (
                             _mm_loadu_ps(init[0].as_ptr()),
                             _mm_loadu_ps(init[0].as_ptr().add(4)),
@@ -1478,7 +1483,7 @@ unsafe fn gemm_block_int8_sse41(
                             }
                         }
                         for (rr, row_tmp) in tmp.iter().enumerate() {
-                            out[(r + rr) * n + col..(r + rr) * n + col + ncols]
+                            std::slice::from_raw_parts_mut(out_ptr.add((r + rr) * n + col), ncols)
                                 .copy_from_slice(&row_tmp[..ncols]);
                         }
                     }
@@ -1500,9 +1505,10 @@ unsafe fn gemm_block_int8_sse41(
                     }
                 } else {
                     let mut init = [0.0f32; 8];
-                    init[..ncols].copy_from_slice(&out[r * n + col..r * n + col + ncols]);
-                    // SAFETY: init has 8 elements.
+                    // SAFETY: r < rows, col + ncols <= n, and init has 8 elements.
                     unsafe {
+                        let out_row = std::slice::from_raw_parts(out_ptr.add(r * n + col), ncols);
+                        init[..ncols].copy_from_slice(out_row);
                         (
                             _mm_loadu_ps(init.as_ptr()),
                             _mm_loadu_ps(init.as_ptr().add(4)),
@@ -1548,7 +1554,8 @@ unsafe fn gemm_block_int8_sse41(
                                 }
                             }
                         }
-                        out[r * n + col..r * n + col + ncols].copy_from_slice(&tmp[..ncols]);
+                        std::slice::from_raw_parts_mut(out_ptr.add(r * n + col), ncols)
+                            .copy_from_slice(&tmp[..ncols]);
                     }
                 }
                 r += 1;
@@ -1578,7 +1585,6 @@ unsafe fn gemm_block_int8_neon(
     let mut b_pack = [0i8; KC * 8];
     let a_ptr = a.as_ptr();
     let out_ptr = out.as_mut_ptr();
-    let bp_ptr = b_pack.as_ptr();
 
     for k0 in (0..k).step_by(KC) {
         let kc = (k - k0).min(KC);
@@ -1591,6 +1597,7 @@ unsafe fn gemm_block_int8_neon(
             unsafe {
                 pack_b_panel_i8_neon(w_q, k, col, ncols, k0, kc, &mut b_pack);
             }
+            let bp_ptr = b_pack.as_ptr();
 
             let mut r = 0usize;
             while r + 4 <= rows {
@@ -1622,12 +1629,13 @@ unsafe fn gemm_block_int8_neon(
                     }
                 } else {
                     let mut init = [[0.0f32; 8]; 4];
-                    for (rr, row_init) in init.iter_mut().enumerate() {
-                        row_init[..ncols]
-                            .copy_from_slice(&out[(r + rr) * n + col..(r + rr) * n + col + ncols]);
-                    }
-                    // SAFETY: each init[rr] has 8 elements.
+                    // SAFETY: r + 4 <= rows, col + ncols <= n, and each init[rr] has 8 elements.
                     unsafe {
+                        for (rr, row_init) in init.iter_mut().enumerate() {
+                            let out_row =
+                                std::slice::from_raw_parts(out_ptr.add((r + rr) * n + col), ncols);
+                            row_init[..ncols].copy_from_slice(out_row);
+                        }
                         (
                             vld1q_f32(init[0].as_ptr()),
                             vld1q_f32(init[0].as_ptr().add(4)),
@@ -1759,7 +1767,7 @@ unsafe fn gemm_block_int8_neon(
                             }
                         }
                         for (rr, row_tmp) in tmp.iter().enumerate() {
-                            out[(r + rr) * n + col..(r + rr) * n + col + ncols]
+                            std::slice::from_raw_parts_mut(out_ptr.add((r + rr) * n + col), ncols)
                                 .copy_from_slice(&row_tmp[..ncols]);
                         }
                     }
@@ -1781,9 +1789,12 @@ unsafe fn gemm_block_int8_neon(
                     }
                 } else {
                     let mut init = [0.0f32; 8];
-                    init[..ncols].copy_from_slice(&out[r * n + col..r * n + col + ncols]);
-                    // SAFETY: init has 8 elements.
-                    unsafe { (vld1q_f32(init.as_ptr()), vld1q_f32(init.as_ptr().add(4))) }
+                    // SAFETY: r < rows, col + ncols <= n, and init has 8 elements.
+                    unsafe {
+                        let out_row = std::slice::from_raw_parts(out_ptr.add(r * n + col), ncols);
+                        init[..ncols].copy_from_slice(out_row);
+                        (vld1q_f32(init.as_ptr()), vld1q_f32(init.as_ptr().add(4)))
+                    }
                 };
 
                 // SAFETY: r < rows and k0 + kc <= k.
@@ -1846,7 +1857,8 @@ unsafe fn gemm_block_int8_neon(
                                 }
                             }
                         }
-                        out[r * n + col..r * n + col + ncols].copy_from_slice(&tmp[..ncols]);
+                        std::slice::from_raw_parts_mut(out_ptr.add(r * n + col), ncols)
+                            .copy_from_slice(&tmp[..ncols]);
                     }
                 }
                 r += 1;
@@ -2217,7 +2229,7 @@ unsafe fn kernel_4ch_interior_i8_avx2(
                     acc30 = _mm256_fmadd_ps(vw3, x0, acc30);
                     acc31 = _mm256_fmadd_ps(vw3, x1, acc31);
 
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2249,7 +2261,7 @@ unsafe fn kernel_4ch_interior_i8_avx2(
                     acc1 = _mm256_fmadd_ps(_mm256_set1_ps(f32::from(*w1_ptr.add(w_off))), x0, acc1);
                     acc2 = _mm256_fmadd_ps(_mm256_set1_ps(f32::from(*w2_ptr.add(w_off))), x0, acc2);
                     acc3 = _mm256_fmadd_ps(_mm256_set1_ps(f32::from(*w3_ptr.add(w_off))), x0, acc3);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2277,7 +2289,7 @@ unsafe fn kernel_4ch_interior_i8_avx2(
                     acc1 = _mm_fmadd_ps(_mm_set1_ps(f32::from(*w1_ptr.add(w_off))), x0, acc1);
                     acc2 = _mm_fmadd_ps(_mm_set1_ps(f32::from(*w2_ptr.add(w_off))), x0, acc2);
                     acc3 = _mm_fmadd_ps(_mm_set1_ps(f32::from(*w3_ptr.add(w_off))), x0, acc3);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2373,7 +2385,7 @@ unsafe fn kernel_1ch_interior_i8_avx2(
                     let vw = _mm256_set1_ps(f32::from(*w0_ptr.add(w_off)));
                     acc0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x_ptr), acc0);
                     acc1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x_ptr.add(8)), acc1);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2392,7 +2404,7 @@ unsafe fn kernel_1ch_interior_i8_avx2(
                 for _ci in 0..c_in {
                     let vw = _mm256_set1_ps(f32::from(*w0_ptr.add(w_off)));
                     acc0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(x_ptr), acc0);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2410,7 +2422,7 @@ unsafe fn kernel_1ch_interior_i8_avx2(
                 for _ci in 0..c_in {
                     let vw = _mm_set1_ps(f32::from(*w0_ptr.add(w_off)));
                     acc0 = _mm_fmadd_ps(vw, _mm_loadu_ps(x_ptr), acc0);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2528,7 +2540,7 @@ unsafe fn kernel_4ch_interior_i8_sse41(
                     acc30 = _mm_add_ps(acc30, _mm_mul_ps(vw3, x0));
                     acc31 = _mm_add_ps(acc31, _mm_mul_ps(vw3, x1));
 
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2572,7 +2584,7 @@ unsafe fn kernel_4ch_interior_i8_sse41(
                         acc3,
                         _mm_mul_ps(_mm_set1_ps(f32::from(*w3_ptr.add(w_off))), x0),
                     );
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2655,7 +2667,7 @@ unsafe fn kernel_1ch_interior_i8_sse41(
                     let vw = _mm_set1_ps(f32::from(*w0_ptr.add(w_off)));
                     acc0 = _mm_add_ps(acc0, _mm_mul_ps(vw, _mm_loadu_ps(x_ptr)));
                     acc1 = _mm_add_ps(acc1, _mm_mul_ps(vw, _mm_loadu_ps(x_ptr.add(4))));
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2674,7 +2686,7 @@ unsafe fn kernel_1ch_interior_i8_sse41(
                 for _ci in 0..c_in {
                     let vw = _mm_set1_ps(f32::from(*w0_ptr.add(w_off)));
                     acc0 = _mm_add_ps(acc0, _mm_mul_ps(vw, _mm_loadu_ps(x_ptr)));
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2790,7 +2802,7 @@ unsafe fn kernel_4ch_interior_i8_neon(
                     acc32 = vfmaq_n_f32(acc32, x2, kw3);
                     acc33 = vfmaq_n_f32(acc33, x3, kw3);
 
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2843,7 +2855,7 @@ unsafe fn kernel_4ch_interior_i8_neon(
                     let kw3 = f32::from(*w3_ptr.add(w_off));
                     acc30 = vfmaq_n_f32(acc30, x0, kw3);
                     acc31 = vfmaq_n_f32(acc31, x1, kw3);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2873,7 +2885,7 @@ unsafe fn kernel_4ch_interior_i8_neon(
                     acc1 = vfmaq_n_f32(acc1, x0, f32::from(*w1_ptr.add(w_off)));
                     acc2 = vfmaq_n_f32(acc2, x0, f32::from(*w2_ptr.add(w_off)));
                     acc3 = vfmaq_n_f32(acc3, x0, f32::from(*w3_ptr.add(w_off)));
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2955,7 +2967,7 @@ unsafe fn kernel_1ch_interior_i8_neon(
                     acc1 = vfmaq_n_f32(acc1, vld1q_f32(x_ptr.add(4)), kw);
                     acc2 = vfmaq_n_f32(acc2, vld1q_f32(x_ptr.add(8)), kw);
                     acc3 = vfmaq_n_f32(acc3, vld1q_f32(x_ptr.add(12)), kw);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2978,7 +2990,7 @@ unsafe fn kernel_1ch_interior_i8_neon(
                     let kw = f32::from(*w0_ptr.add(w_off));
                     acc0 = vfmaq_n_f32(acc0, vld1q_f32(x_ptr), kw);
                     acc1 = vfmaq_n_f32(acc1, vld1q_f32(x_ptr.add(4)), kw);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }
@@ -2997,7 +3009,7 @@ unsafe fn kernel_1ch_interior_i8_neon(
                 for _ci in 0..c_in {
                     let kw = f32::from(*w0_ptr.add(w_off));
                     acc0 = vfmaq_n_f32(acc0, vld1q_f32(x_ptr), kw);
-                    x_ptr = x_ptr.add(t_in);
+                    x_ptr = x_ptr.wrapping_add(t_in);
                     w_off += kernel_size;
                 }
             }

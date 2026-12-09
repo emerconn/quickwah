@@ -478,7 +478,6 @@ pub(crate) unsafe fn gemm_block_avx2(
     let mut b_pack = [0.0f32; KC * 8];
     let a_ptr = a.as_ptr();
     let out_ptr = out.as_mut_ptr();
-    let bp_ptr = b_pack.as_ptr();
 
     for k0 in (0..k).step_by(KC) {
         let kc = (k - k0).min(KC);
@@ -491,6 +490,7 @@ pub(crate) unsafe fn gemm_block_avx2(
             unsafe {
                 pack_b_panel_avx2(w, k, col, ncols, k0, kc, &mut b_pack);
             }
+            let bp_ptr = b_pack.as_ptr();
 
             let mut r = 0usize;
             while r + 4 <= rows {
@@ -586,7 +586,10 @@ pub(crate) unsafe fn gemm_block_avx2(
                         _mm256_storeu_ps(tmp[2].as_mut_ptr(), c2);
                         _mm256_storeu_ps(tmp[3].as_mut_ptr(), c3);
                         for (rr, row_tmp) in tmp.iter_mut().enumerate() {
-                            let out_row = &mut out[(r + rr) * n + col..(r + rr) * n + col + ncols];
+                            let out_row = std::slice::from_raw_parts_mut(
+                                out_ptr.add((r + rr) * n + col),
+                                ncols,
+                            );
                             if !first_k {
                                 for j in 0..ncols {
                                     row_tmp[j] += out_row[j];
@@ -661,7 +664,8 @@ pub(crate) unsafe fn gemm_block_avx2(
                     } else {
                         let mut tmp = [0.0f32; 8];
                         _mm256_storeu_ps(tmp.as_mut_ptr(), c);
-                        let out_row = &mut out[r * n + col..r * n + col + ncols];
+                        let out_row =
+                            std::slice::from_raw_parts_mut(out_ptr.add(r * n + col), ncols);
                         if !first_k {
                             for j in 0..ncols {
                                 tmp[j] += out_row[j];
@@ -700,7 +704,6 @@ pub(crate) unsafe fn gemm_block_sse41(
     let mut b_pack = [0.0f32; KC * 8];
     let a_ptr = a.as_ptr();
     let out_ptr = out.as_mut_ptr();
-    let bp_ptr = b_pack.as_ptr();
 
     for k0 in (0..k).step_by(KC) {
         let kc = (k - k0).min(KC);
@@ -713,6 +716,7 @@ pub(crate) unsafe fn gemm_block_sse41(
             unsafe {
                 pack_b_panel_sse41(w, k, col, ncols, k0, kc, &mut b_pack);
             }
+            let bp_ptr = b_pack.as_ptr();
 
             let mut r = 0usize;
             while r + 4 <= rows {
@@ -744,12 +748,13 @@ pub(crate) unsafe fn gemm_block_sse41(
                     }
                 } else {
                     let mut init = [[0.0f32; 8]; 4];
-                    for (rr, row_init) in init.iter_mut().enumerate() {
-                        row_init[..ncols]
-                            .copy_from_slice(&out[(r + rr) * n + col..(r + rr) * n + col + ncols]);
-                    }
-                    // SAFETY: each init[rr] has 8 elements.
+                    // SAFETY: r + 4 <= rows, col + ncols <= n, and each init[rr] has 8 elements.
                     unsafe {
+                        for (rr, row_init) in init.iter_mut().enumerate() {
+                            let out_row =
+                                std::slice::from_raw_parts(out_ptr.add((r + rr) * n + col), ncols);
+                            row_init[..ncols].copy_from_slice(out_row);
+                        }
                         (
                             _mm_loadu_ps(init[0].as_ptr()),
                             _mm_loadu_ps(init[0].as_ptr().add(4)),
@@ -830,7 +835,7 @@ pub(crate) unsafe fn gemm_block_sse41(
                             }
                         }
                         for (rr, row_tmp) in tmp.iter().enumerate() {
-                            out[(r + rr) * n + col..(r + rr) * n + col + ncols]
+                            std::slice::from_raw_parts_mut(out_ptr.add((r + rr) * n + col), ncols)
                                 .copy_from_slice(&row_tmp[..ncols]);
                         }
                     }
@@ -853,9 +858,10 @@ pub(crate) unsafe fn gemm_block_sse41(
                     }
                 } else {
                     let mut init = [0.0f32; 8];
-                    init[..ncols].copy_from_slice(&out[r * n + col..r * n + col + ncols]);
-                    // SAFETY: init has 8 elements.
+                    // SAFETY: r < rows, col + ncols <= n, and init has 8 elements.
                     unsafe {
+                        let out_row = std::slice::from_raw_parts(out_ptr.add(r * n + col), ncols);
+                        init[..ncols].copy_from_slice(out_row);
                         (
                             _mm_loadu_ps(init.as_ptr()),
                             _mm_loadu_ps(init.as_ptr().add(4)),
@@ -889,7 +895,8 @@ pub(crate) unsafe fn gemm_block_sse41(
                                 tmp[j] += b[col + j];
                             }
                         }
-                        out[r * n + col..r * n + col + ncols].copy_from_slice(&tmp[..ncols]);
+                        std::slice::from_raw_parts_mut(out_ptr.add(r * n + col), ncols)
+                            .copy_from_slice(&tmp[..ncols]);
                     }
                 }
                 r += 1;
@@ -917,7 +924,6 @@ pub(crate) unsafe fn gemm_block_neon(
     let mut b_pack = [0.0f32; KC * 8];
     let a_ptr = a.as_ptr();
     let out_ptr = out.as_mut_ptr();
-    let bp_ptr = b_pack.as_ptr();
 
     for k0 in (0..k).step_by(KC) {
         let kc = (k - k0).min(KC);
@@ -930,6 +936,7 @@ pub(crate) unsafe fn gemm_block_neon(
             unsafe {
                 pack_b_panel_neon(w, k, col, ncols, k0, kc, &mut b_pack);
             }
+            let bp_ptr = b_pack.as_ptr();
 
             let mut r = 0usize;
             while r + 4 <= rows {
@@ -961,12 +968,13 @@ pub(crate) unsafe fn gemm_block_neon(
                     }
                 } else {
                     let mut init = [[0.0f32; 8]; 4];
-                    for (rr, row_init) in init.iter_mut().enumerate() {
-                        row_init[..ncols]
-                            .copy_from_slice(&out[(r + rr) * n + col..(r + rr) * n + col + ncols]);
-                    }
-                    // SAFETY: each init[rr] has 8 elements.
+                    // SAFETY: r + 4 <= rows, col + ncols <= n, and each init[rr] has 8 elements.
                     unsafe {
+                        for (rr, row_init) in init.iter_mut().enumerate() {
+                            let out_row =
+                                std::slice::from_raw_parts(out_ptr.add((r + rr) * n + col), ncols);
+                            row_init[..ncols].copy_from_slice(out_row);
+                        }
                         (
                             vld1q_f32(init[0].as_ptr()),
                             vld1q_f32(init[0].as_ptr().add(4)),
@@ -1077,7 +1085,7 @@ pub(crate) unsafe fn gemm_block_neon(
                             }
                         }
                         for (rr, row_tmp) in tmp.iter().enumerate() {
-                            out[(r + rr) * n + col..(r + rr) * n + col + ncols]
+                            std::slice::from_raw_parts_mut(out_ptr.add((r + rr) * n + col), ncols)
                                 .copy_from_slice(&row_tmp[..ncols]);
                         }
                     }
@@ -1100,9 +1108,12 @@ pub(crate) unsafe fn gemm_block_neon(
                     }
                 } else {
                     let mut init = [0.0f32; 8];
-                    init[..ncols].copy_from_slice(&out[r * n + col..r * n + col + ncols]);
-                    // SAFETY: init has 8 elements.
-                    unsafe { (vld1q_f32(init.as_ptr()), vld1q_f32(init.as_ptr().add(4))) }
+                    // SAFETY: r < rows, col + ncols <= n, and init has 8 elements.
+                    unsafe {
+                        let out_row = std::slice::from_raw_parts(out_ptr.add(r * n + col), ncols);
+                        init[..ncols].copy_from_slice(out_row);
+                        (vld1q_f32(init.as_ptr()), vld1q_f32(init.as_ptr().add(4)))
+                    }
                 };
 
                 // SAFETY: r < rows and k0 + kc <= k.
@@ -1147,7 +1158,8 @@ pub(crate) unsafe fn gemm_block_neon(
                                 tmp[j] += b[col + j];
                             }
                         }
-                        out[r * n + col..r * n + col + ncols].copy_from_slice(&tmp[..ncols]);
+                        std::slice::from_raw_parts_mut(out_ptr.add(r * n + col), ncols)
+                            .copy_from_slice(&tmp[..ncols]);
                     }
                 }
                 r += 1;
@@ -1831,7 +1843,9 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn gemm_all_simd_paths_match_reference_odd_and_large_shapes() {
+        #[cfg(not(miri))]
         let shapes = [
             // Edge cases & remainders (<4, <8, K=0, K<4, K>KC)
             (0, 8, 16),
@@ -1849,6 +1863,20 @@ mod tests {
             (16, 64, 128),
             (19, 131, 263),
             (37, 256, 515),
+        ];
+        #[cfg(miri)]
+        let shapes = [
+            (0, 8, 16),
+            (4, 0, 16),
+            (4, 8, 0),
+            (1, 1, 1),
+            (1, 7, 5),
+            (2, 9, 13),
+            (3, 15, 29),
+            (4, 8, 8),
+            (5, 17, 33),
+            (7, 23, 257),
+            (16, 64, 128),
         ];
 
         for (m, n, k) in shapes {

@@ -1796,6 +1796,7 @@ mod tests {
                 has_bias: true,
             },
             // Small c_out, large t_out (> 2048) to exercise parallel disjoint time strips
+            #[cfg(not(miri))]
             ConvTCase {
                 c_in: 16,
                 c_out: 2,
@@ -1807,6 +1808,19 @@ mod tests {
                 groups: 1,
                 has_bias: true,
             },
+            #[cfg(miri)]
+            ConvTCase {
+                c_in: 5,
+                c_out: 2,
+                t_in: 260,
+                k: 16,
+                stride: 8,
+                pad: 4,
+                out_pad: 0,
+                groups: 1,
+                has_bias: true,
+            },
+            #[cfg(not(miri))]
             ConvTCase {
                 c_in: 12,
                 c_out: 4,
@@ -1819,6 +1833,7 @@ mod tests {
                 has_bias: false,
             },
             // Large c_out & large t_out (parallel channels + parallel strips)
+            #[cfg(not(miri))]
             ConvTCase {
                 c_in: 16,
                 c_out: 12,
@@ -1842,6 +1857,7 @@ mod tests {
                 groups: 16,
                 has_bias: true,
             },
+            #[cfg(not(miri))]
             ConvTCase {
                 c_in: 32,
                 c_out: 32,
