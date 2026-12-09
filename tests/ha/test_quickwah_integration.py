@@ -1156,7 +1156,7 @@ def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) 
 
 def test_select_tool_name_strips_colliding_domain_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify select helpers drop colliding domain prefixes like `thermostat_`."""
-    stubs = _install_ha_stubs(monkeypatch)
+    _install_ha_stubs(monkeypatch)
     llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
 
     used = {"set_lights", "set_thermostat", "get_state"}
