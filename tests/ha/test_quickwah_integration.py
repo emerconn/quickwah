@@ -894,6 +894,9 @@ def test_conversation_entity_two_turn_tool_loop(monkeypatch: pytest.MonkeyPatch)
         options={},
     )
     entity = conv_mod.QuickwahConversationEntity(entry)
+    assert entity._attr_name == "quickwah-agent"
+    assert entity._attr_has_entity_name is False
+    assert not hasattr(entity, "_attr_device_info")
     entity.hass = _make_fake_hass()
 
     # Round 1 returns tool_call; Round 2 returns confirmation text.
