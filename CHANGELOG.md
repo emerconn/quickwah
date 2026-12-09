@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.16.0](https://github.com/emerconn/quickwah/compare/v0.15.1...v0.16.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cli:** unify CLI flags across standalone and all-in-one binaries ([#271](https://github.com/emerconn/quickwah/issues/271))
+
+### Features
+
+* **cli:** unify CLI flags across standalone and all-in-one binaries ([#271](https://github.com/emerconn/quickwah/issues/271)) ([4ea53ce](https://github.com/emerconn/quickwah/commit/4ea53ce59cbdd71e9e09e7086462fc06b3fc524c))
+
+
+### Bug Fixes
+
+* **ha:** order set_lights parameters action/area/brightness/color to prevent color hallucinations ([#266](https://github.com/emerconn/quickwah/issues/266)) ([8b62b1e](https://github.com/emerconn/quickwah/commit/8b62b1e6831b7863eb8302ab382eabe39afb4e49))
+
+
+### Documentation
+
+* **readme:** simplify HA integration setup and clarify benchmark table ([#270](https://github.com/emerconn/quickwah/issues/270)) ([6b7270c](https://github.com/emerconn/quickwah/commit/6b7270c02113d893679d7e3592c18a976c89e495))
+* **readme:** streamline root README for end users with bold highlights and HA quickstart ([#268](https://github.com/emerconn/quickwah/issues/268)) ([60db318](https://github.com/emerconn/quickwah/commit/60db3183d48ff49f0e86eddc82018218269a06ce))
+* refresh overview, installation, usage, HA integration, and benchmark pages ([#269](https://github.com/emerconn/quickwah/issues/269)) ([ed9f597](https://github.com/emerconn/quickwah/commit/ed9f59788d46bff777a7d12c0dea2dedd2ea2f00))
+
 ## [0.15.1](https://github.com/emerconn/quickwah/compare/v0.15.0...v0.15.1) (2026-12-09)
 
 
