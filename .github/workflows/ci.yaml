@@ -26,7 +26,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       docker: ${{ steps.filter.outputs.docker }}
-      miri_crates: ${{ steps.filter.outputs.miri_crates }}
+      miri_matrix: ${{ steps.filter.outputs.miri_matrix }}
       miri_mode: ${{ steps.filter.outputs.miri_mode }}
       miri_run: ${{ steps.filter.outputs.miri_run }}
     steps:
@@ -44,12 +44,32 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
-          all_miri_crates='["cact-core","whistle-engine","needle-engine","tts-engine"]'
+          build_miri_matrix() {
+            local entries=()
+            local crate p
+            for crate in "$@"; do
+              if [[ "$crate" == "needle-engine" ]]; then
+                entries+=("{\"crate\":\"${crate}\",\"partition\":1,\"total\":1,\"label\":\"${crate}\"}")
+              else
+                for p in 1 2 3 4; do
+                  entries+=("{\"crate\":\"${crate}\",\"partition\":${p},\"total\":4,\"label\":\"${crate} ${p}/4\"}")
+                done
+              fi
+            done
+            if [[ "${#entries[@]}" -eq 0 ]]; then
+              echo "[]"
+            else
+              local IFS=,
+              echo "[${entries[*]}]"
+            fi
+          }
+
+          all_miri_matrix="$(build_miri_matrix cact-core whistle-engine needle-engine tts-engine)"
           if [[ "$EVENT_NAME" == "schedule" ]]; then
             echo "rust=false" >> "$GITHUB_OUTPUT"
             echo "docker=false" >> "$GITHUB_OUTPUT"
             echo "miri_mode=full" >> "$GITHUB_OUTPUT"
-            echo "miri_crates=${all_miri_crates}" >> "$GITHUB_OUTPUT"
+            echo "miri_matrix=${all_miri_matrix}" >> "$GITHUB_OUTPUT"
             echo "miri_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -57,7 +77,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "docker=true" >> "$GITHUB_OUTPUT"
             echo "miri_mode=full" >> "$GITHUB_OUTPUT"
-            echo "miri_crates=${all_miri_crates}" >> "$GITHUB_OUTPUT"
+            echo "miri_matrix=${all_miri_matrix}" >> "$GITHUB_OUTPUT"
             echo "miri_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -75,7 +95,7 @@ jobs:
 
           echo "miri_mode=fast" >> "$GITHUB_OUTPUT"
           if [[ "$HEAD_REF" == release-please--* ]]; then
-            echo "miri_crates=[]" >> "$GITHUB_OUTPUT"
+            echo "miri_matrix=[]" >> "$GITHUB_OUTPUT"
             echo "miri_run=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -106,17 +126,16 @@ jobs:
           fi
 
           crates=()
-          if [[ "$cact_core" == "true" ]]; then crates+=('"cact-core"'); fi
-          if [[ "$whistle_engine" == "true" ]]; then crates+=('"whistle-engine"'); fi
-          if [[ "$needle_engine" == "true" ]]; then crates+=('"needle-engine"'); fi
-          if [[ "$tts_engine" == "true" ]]; then crates+=('"tts-engine"'); fi
+          if [[ "$cact_core" == "true" ]]; then crates+=(cact-core); fi
+          if [[ "$whistle_engine" == "true" ]]; then crates+=(whistle-engine); fi
+          if [[ "$needle_engine" == "true" ]]; then crates+=(needle-engine); fi
+          if [[ "$tts_engine" == "true" ]]; then crates+=(tts-engine); fi
 
           if [[ "${#crates[@]}" -eq 0 ]]; then
-            echo "miri_crates=[]" >> "$GITHUB_OUTPUT"
+            echo "miri_matrix=[]" >> "$GITHUB_OUTPUT"
             echo "miri_run=false" >> "$GITHUB_OUTPUT"
           else
-            IFS=,
-            echo "miri_crates=[${crates[*]}]" >> "$GITHUB_OUTPUT"
+            echo "miri_matrix=$(build_miri_matrix "${crates[@]}")" >> "$GITHUB_OUTPUT"
             echo "miri_run=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -216,7 +235,7 @@ jobs:
         run: cargo test --doc --workspace
 
   miri:
-    name: Miri [${{ matrix.crate }} / ${{ needs.changes.outputs.miri_mode }} / AMD64]
+    name: Miri [${{ matrix.label }} / ${{ needs.changes.outputs.miri_mode }} / AMD64]
     needs: changes
     if: needs.changes.outputs.miri_run == 'true'
     runs-on: ubuntu-latest
@@ -224,7 +243,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: ${{ fromJson(needs.changes.outputs.miri_crates) }}
+        include: ${{ fromJson(needs.changes.outputs.miri_matrix) }}
     env:
       RAYON_NUM_THREADS: "1"
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-deterministic-floats -Zmiri-ignore-leaks"
@@ -246,13 +265,23 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: miri-${{ matrix.crate }}
+      - name: Get Rust nightly version
+        id: rustc
+        run: echo "version=$(rustc -vV | grep -E '^(release|commit-hash):' | tr '\n' '-' | tr -s ' ' '-')" >> "$GITHUB_OUTPUT"
+      - name: Cache Miri sysroot
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cache/miri
+          key: miri-sysroot-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.version }}
       - name: Setup Miri sysroot
         run: cargo miri setup
-      - name: Run Miri on ${{ matrix.crate }} (${{ needs.changes.outputs.miri_mode }})
+      - name: Run Miri on ${{ matrix.label }} (${{ needs.changes.outputs.miri_mode }})
         shell: bash
         env:
           CRATE: ${{ matrix.crate }}
           MIRI_MODE: ${{ needs.changes.outputs.miri_mode }}
+          PARTITION: ${{ matrix.partition }}
+          PARTITION_TOTAL: ${{ matrix.total }}
         run: |
           set -euo pipefail
           ARGS=(-p "${CRATE}" --lib)
@@ -261,6 +290,9 @@ jobs:
           fi
           if [[ "${MIRI_MODE}" == "fast" ]]; then
             ARGS=(--profile miri "${ARGS[@]}")
+          fi
+          if [[ "${PARTITION_TOTAL}" -gt 1 ]]; then
+            ARGS+=(--partition "hash:${PARTITION}/${PARTITION_TOTAL}" --no-tests=pass)
           fi
           cargo miri nextest run --no-fail-fast "${ARGS[@]}"
 
