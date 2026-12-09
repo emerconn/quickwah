@@ -1155,15 +1155,18 @@ fn sanitize_ha_tool_arguments(
             merge_domains(map, promoted_domains);
         }
 
-        // 2b. Reroute `HassTurnOn` to `HassLightSet` when setting light color or brightness
-        //     (e.g. `"Turn all lights green."` -> `HassTurnOn(color: "green")` or
-        //     `"Turn all lights blue."` -> `HassTurnOn(name: "blue", domain: ["light"])`).
+        // 2b. Reroute mismatched tools to `HassLightSet` when setting light color or brightness:
+        //     - `HassTurnOn` carrying `color`/`brightness`/`color_temp` or a color word in `name`
+        //     - Any misrouted tool (e.g. `HassTurnOff`, `HassSetVolume`, `GetLiveContext`) when
+        //       the utterance is unambiguously a light-color command (`"Set all lights pink."`,
+        //       `"Kitchen lights red."`, `"Set all lights orange."`, `"Setlights Red."`).
         let mut canonical = canonical_ha_intent(&call.name);
-        if canonical == "hassturnon" {
+        if canonical != "hasslightset" {
             if let Some(target_light_set) = light_set_tool {
-                let has_light_attr_slot = map.contains_key("color")
-                    || map.contains_key("brightness")
-                    || map.contains_key("color_temp");
+                let has_light_attr_slot = canonical == "hassturnon"
+                    && (map.contains_key("color")
+                        || map.contains_key("brightness")
+                        || map.contains_key("color_temp"));
                 let color_in_name = map
                     .get("name")
                     .and_then(Value::as_str)
@@ -1174,22 +1177,31 @@ fn sanitize_ha_tool_arguments(
                                 .iter()
                                 .any(|v| v == &n.to_ascii_lowercase())
                     });
-                let utt_light_color = (infer_domain_from_utterance(utterance) == Some("light"))
+                let utt_light_color = is_light_color_command(utterance)
                     .then(|| extract_color_from_utterance(utterance))
                     .flatten();
 
-                if has_light_attr_slot || color_in_name.is_some() || utt_light_color.is_some() {
+                let should_reroute = has_light_attr_slot
+                    || utt_light_color.is_some()
+                    || (canonical == "hassturnon" && color_in_name.is_some());
+
+                if should_reroute {
                     target_light_set.clone_into(&mut call.name);
                     "hasslightset".clone_into(&mut canonical);
                     if let Some(col) = color_in_name {
                         map.remove("name");
                         if !map.contains_key("color") {
-                            map.insert("color".to_owned(), Value::String(col));
+                            map.insert("color".to_owned(), Value::String(col.to_ascii_lowercase()));
                         }
                     }
                     if !map.contains_key("color") && !map.contains_key("brightness") {
                         if let Some(col) = utt_light_color {
                             map.insert("color".to_owned(), Value::String(col.to_owned()));
+                        }
+                    }
+                    if !map.contains_key("area") {
+                        if let Some(area_name) = find_area_in_utterance(&utt_lower, registry) {
+                            map.insert("area".to_owned(), Value::String(area_name));
                         }
                     }
                     map.remove("domain");
@@ -1244,7 +1256,13 @@ fn sanitize_ha_tool_arguments(
                             })
                 });
 
-            if is_tool_echo || is_redundant_area_domain {
+            let is_light_placeholder_with_color = is_light_set
+                && !matches_real_entity
+                && (lower.starts_with("all light")
+                    || lower.starts_with("all lamp")
+                    || lower.starts_with("all bulb"));
+
+            if is_tool_echo || is_redundant_area_domain || is_light_placeholder_with_color {
                 map.remove("name");
             } else if is_light_set && is_light_color_word(&lower) && !matches_real_entity {
                 map.remove("name");
@@ -1263,15 +1281,30 @@ fn sanitize_ha_tool_arguments(
             }
         }
 
-        // 4. If a HassTurnOn/HassTurnOff call ended up with no target (`name`, `area`, `floor`,
-        //    or `domain` — e.g. `"Turn all lights off."` after dropping a bogus `"home"` area),
-        //    infer `domain` from the user utterance so HA can execute the whole-domain command.
+        // 4. Fill missing target/attribute slots from the utterance when sanitization left a
+        //    call incomplete:
+        //    - `HassTurnOn`/`HassTurnOff` with no target (`name`, `area`, `floor`, `domain`) ->
+        //      infer `domain` from the utterance.
+        //    - `HassLightSet` missing both `color` and `brightness` -> infer `color` (and `area`
+        //      if neither `area` nor `name` is set) from the utterance.
         let has_any_target = ["name", "area", "floor", "domain"]
             .iter()
             .any(|k| map.contains_key(*k));
         if !has_any_target && matches!(canonical.as_str(), "hassturnon" | "hassturnoff") {
             if let Some(dom) = infer_domain_from_utterance(utterance) {
                 merge_domains(map, vec![dom.to_owned()]);
+            }
+        }
+        if is_light_set {
+            if !map.contains_key("color") && !map.contains_key("brightness") {
+                if let Some(col) = extract_color_from_utterance(utterance) {
+                    map.insert("color".to_owned(), Value::String(col.to_owned()));
+                }
+            }
+            if !map.contains_key("area") && !map.contains_key("name") {
+                if let Some(area_name) = find_area_in_utterance(&utt_lower, registry) {
+                    map.insert("area".to_owned(), Value::String(area_name));
+                }
             }
         }
 
@@ -1444,11 +1477,67 @@ fn area_mentioned_in_utterance(
     false
 }
 
+fn is_light_color_command(utterance: &str) -> bool {
+    let trimmed = utterance.trim();
+    if trimmed.ends_with('?') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_query = ["what ", "which ", "is ", "are ", "check ", "how "]
+        .iter()
+        .any(|p| lower.starts_with(p));
+    if is_query {
+        return false;
+    }
+    let mentions_other_domain = lower.split(|c: char| !c.is_alphanumeric()).any(|t| {
+        matches!(
+            t,
+            "volume"
+                | "tv"
+                | "speaker"
+                | "music"
+                | "media"
+                | "thermostat"
+                | "temperature"
+                | "timer"
+        )
+    });
+    if mentions_other_domain {
+        return false;
+    }
+    infer_domain_from_utterance(utterance) == Some("light")
+        && extract_color_from_utterance(utterance).is_some()
+}
+
+fn find_area_in_utterance(utt_lower: &str, registry: Option<&HaRegistry>) -> Option<String> {
+    let reg = registry?;
+    for area in &reg.areas {
+        let name_l = area.name.trim().to_ascii_lowercase();
+        let id_l = area.area_id.trim().to_ascii_lowercase();
+        if (!name_l.is_empty() && utt_lower.contains(&name_l))
+            || (!id_l.is_empty() && utt_lower.contains(&id_l.replace('_', " ")))
+            || area
+                .aliases
+                .iter()
+                .any(|a| !a.trim().is_empty() && utt_lower.contains(&a.trim().to_ascii_lowercase()))
+        {
+            return Some(area.name.trim().to_owned());
+        }
+    }
+    None
+}
+
 fn infer_domain_from_utterance(utterance: &str) -> Option<&'static str> {
     let lower = utterance.to_ascii_lowercase();
     for token in lower.split(|c: char| !c.is_alphanumeric()) {
+        if matches!(
+            token,
+            "light" | "lights" | "lamp" | "lamps" | "bulb" | "bulbs" | "setlight"
+        ) || (token.len() > 6 && token.ends_with("lights"))
+        {
+            return Some("light");
+        }
         match token {
-            "light" | "lights" | "lamp" | "lamps" | "bulb" | "bulbs" => return Some("light"),
             "fan" | "fans" => return Some("fan"),
             "switch" | "switches" | "plug" | "plugs" | "outlet" | "outlets" => {
                 return Some("switch");
@@ -2042,5 +2131,59 @@ Always answer concisely.";
             &raw_tools,
         );
         assert_eq!(calls[0].arguments, serde_json::json!({"domain": ["light"]}));
+
+        // 8. Misrouted `GetLiveContext` on `"Kitchen lights red."` reroutes to `light__HassLightSet` and infers area.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "homeassistant__GetLiveContext".to_owned(),
+            arguments: serde_json::json!({}),
+        }];
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Kitchen lights red.",
+            &raw_tools,
+        );
+        assert_eq!(calls[0].name, "light__HassLightSet");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"area": "Kitchen", "color": "red"})
+        );
+
+        // 9. Misrouted `HassSetVolume` on `"Set All Lights Pink."` reroutes to `light__HassLightSet` and drops bogus name/volume.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "media_player__HassSetVolume".to_owned(),
+            arguments: serde_json::json!({"name": "All Lights Pink", "volume_level": 50}),
+        }];
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Set All Lights Pink.",
+            &raw_tools,
+        );
+        assert_eq!(calls[0].name, "light__HassLightSet");
+        assert_eq!(calls[0].arguments, serde_json::json!({"color": "pink"}));
+
+        // 10. Misrouted `HassTurnOff` on `"Set all lights orange."` reroutes to `light__HassLightSet`.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "intent__HassTurnOff".to_owned(),
+            arguments: serde_json::json!({"name": "orange", "domain": ["light"]}),
+        }];
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Set all lights orange.",
+            &raw_tools,
+        );
+        assert_eq!(calls[0].name, "light__HassLightSet");
+        assert_eq!(calls[0].arguments, serde_json::json!({"color": "orange"}));
+
+        // 11. STT-merged `"Setlights Red."` misrouted to `HassSetVolume` reroutes cleanly.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "media_player__HassSetVolume".to_owned(),
+            arguments: serde_json::json!({"name": "Red"}),
+        }];
+        sanitize_ha_tool_arguments(&mut calls, Some(&registry), "Setlights Red.", &raw_tools);
+        assert_eq!(calls[0].name, "light__HassLightSet");
+        assert_eq!(calls[0].arguments, serde_json::json!({"color": "red"}));
     }
 }

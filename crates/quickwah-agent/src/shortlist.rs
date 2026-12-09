@@ -626,6 +626,8 @@ fn ha_tool_synonyms(tool_name: &str) -> &'static [&'static str] {
             "lamp",
             "lamps",
             "bulb",
+            "bulbs",
+            "set",
             "dim",
             "dimmer",
             "bright",
@@ -642,6 +644,18 @@ fn ha_tool_synonyms(tool_name: &str) -> &'static [&'static str] {
             "green",
             "blue",
             "white",
+            "yellow",
+            "orange",
+            "purple",
+            "violet",
+            "pink",
+            "cyan",
+            "magenta",
+            "teal",
+            "indigo",
+            "amber",
+            "gold",
+            "daylight",
         ],
         "hassclimatesettemperature" => &[
             "thermostat",
@@ -927,6 +941,9 @@ fn ha_intent_boost(tool_name: &str, intents: &QueryIntents, query_tokens: &[Stri
             } else {
                 0.9
             }
+        }
+        "hasssetvolume" | "hasssetvolumerelative" if intents.has_light && !intents.has_media => {
+            -0.5
         }
         "hassmediaplayermute" if intents.has_volume => {
             if has_any(&["mute", "silence"]) {

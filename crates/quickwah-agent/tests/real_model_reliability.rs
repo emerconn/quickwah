@@ -845,6 +845,11 @@ fn ha_2026_12_prefixed_24_tools_repro() {
         ("Turn all lights blue.", "light__HassLightSet"),
         ("Turn kitchen lights green.", "light__HassLightSet"),
         ("Turn kitchen lights white.", "light__HassLightSet"),
+        ("Kitchen lights red.", "light__HassLightSet"),
+        ("Set kitchen lights red.", "light__HassLightSet"),
+        ("Set all lights orange.", "light__HassLightSet"),
+        ("Set All Lights Pink.", "light__HassLightSet"),
+        ("Set all lights purple.", "light__HassLightSet"),
         (
             "Set thermostat to 70 degrees.",
             "climate__HassClimateSetTemperature",
@@ -897,6 +902,18 @@ fn ha_2026_12_prefixed_24_tools_repro() {
                 Some("lights"),
                 "bare domain name 'lights' leaked for {utt:?}: {args}"
             );
+            if expected == "light__HassLightSet" {
+                assert!(
+                    args.get("color")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| !c.is_empty()),
+                    "expected non-empty color on light__HassLightSet for {utt:?}: {args}"
+                );
+                assert!(
+                    args.get("domain").is_none(),
+                    "unexpected domain on light__HassLightSet for {utt:?}: {args}"
+                );
+            }
         }
     }
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
