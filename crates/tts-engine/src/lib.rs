@@ -281,7 +281,13 @@ impl TtsEngine {
             )));
         }
         let pack = self.voice_pack(voice)?;
-        let chunks = self.frontend.phonemize_chunks(text);
+        let trimmed = text.trim();
+        let mut chunks = Vec::new();
+        if !trimmed.is_empty() {
+            for sent in crate::frontend::split_sentences(trimmed) {
+                chunks.extend(self.frontend.phonemize_chunks(sent));
+            }
+        }
         if chunks.is_empty() {
             return Ok(0);
         }
@@ -968,25 +974,19 @@ mod tests {
     }
 
     #[test]
-    fn synthesize_streaming_multi_chunk_is_bit_identical_to_synthesize() {
+    fn synthesize_streaming_multi_sentence_is_bit_identical_to_synthesize() {
         let engine = build_synthetic_engine(101);
-        // Repeat short sentences so phonemize_chunks produces multiple chunks (> 350 phonemes).
-        let text = "The quick brown fox jumps over the lazy dog. ".repeat(14);
-        let expected_chunks = engine.frontend.phonemize_chunks(&text);
-        assert!(
-            expected_chunks.len() >= 2,
-            "expected multi-chunk input, got {} chunk(s)",
-            expected_chunks.len()
-        );
+        // Short 2-sentence HA reply (< 350 phonemes) must still stream per sentence for TTFA.
+        let text = "Timer set for fifteen minutes. I will let you know when it finishes.";
 
         let ref_out = engine
-            .synthesize(&text, Some("test"), 1.0)
+            .synthesize(text, Some("test"), 1.0)
             .expect("non-streaming synthesize");
 
         let mut streamed = Vec::new();
         let mut chunk_count = 0_usize;
         let total = engine
-            .synthesize_streaming(&text, Some("test"), 1.0, |pcm| {
+            .synthesize_streaming(text, Some("test"), 1.0, |pcm| {
                 assert_ne!(pcm.len(), 0);
                 chunk_count += 1;
                 streamed.extend_from_slice(pcm);
@@ -994,7 +994,10 @@ mod tests {
             })
             .expect("streaming synthesize");
 
-        assert_eq!(chunk_count, expected_chunks.len());
+        assert_eq!(
+            chunk_count, 2,
+            "expected 2 per-sentence streaming chunks for 2-sentence reply, got {chunk_count}"
+        );
         assert_eq!(total, ref_out.samples.len());
         assert_bit_identical(&streamed, &ref_out.samples, "streaming-vs-non-streaming");
     }
@@ -1002,12 +1005,11 @@ mod tests {
     #[test]
     fn synthesize_streaming_early_stop_cancels_remaining_chunks() {
         let engine = build_synthetic_engine(102);
-        let text = "The quick brown fox jumps over the lazy dog. ".repeat(14);
-        assert!(engine.frontend.phonemize_chunks(&text).len() >= 2);
+        let text = "Timer set for fifteen minutes. I will let you know when it finishes.";
 
         let mut calls = 0_usize;
         let accepted = engine
-            .synthesize_streaming(&text, Some("test"), 1.0, |_pcm| {
+            .synthesize_streaming(text, Some("test"), 1.0, |_pcm| {
                 calls += 1;
                 false
             })
