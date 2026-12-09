@@ -1,4 +1,4 @@
-"""Quickwah — compact LLM API, native Conversation Agent, and Assist Pipeline setup."""
+"""Quickwah — compact LLM API, native Conversation Agent, Update entity, and Assist Pipeline setup."""
 
 from __future__ import annotations
 
@@ -14,10 +14,8 @@ from .const import CONF_PENDING_PIPELINE, DOMAIN
 from .llm_api import QuickwahAssistAPI
 from .pipeline import async_apply_pipeline_config
 
-PLATFORMS: list[Platform] = [Platform.CONVERSATION]
-
 _DATA_UNREGISTER = f"{DOMAIN}_unregister_api"
-_DATA_FORWARDED_ENTRIES = f"{DOMAIN}_forwarded_entries"
+_DATA_FORWARDED_PLATFORMS = f"{DOMAIN}_forwarded_platforms"
 
 
 def _ensure_api_registered(hass: HomeAssistant) -> Callable[[], None]:
@@ -63,17 +61,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Quickwah LLM API, optional native Conversation Agent, and one-shot Pipeline."""
+    """Set up Quickwah LLM API, Update entity, optional Conversation Agent, and one-shot Pipeline."""
     _ensure_api_registered(hass)
 
     data = getattr(entry, "data", None) or {}
     options = getattr(entry, "options", None) or {}
     merged = {**data, **options}
 
+    platforms: list[Platform] = [Platform.UPDATE]
     if str(merged.get(CONF_URL) or "").strip():
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        forwarded: set[str] = hass.data.setdefault(_DATA_FORWARDED_ENTRIES, set())
-        forwarded.add(entry.entry_id)
+        platforms.insert(0, Platform.CONVERSATION)
+
+    await hass.config_entries.async_forward_entry_setups(entry, platforms)
+    forwarded: dict[str, list[Platform]] = hass.data.setdefault(
+        _DATA_FORWARDED_PLATFORMS, {}
+    )
+    forwarded[entry.entry_id] = platforms
 
     pending_pipeline = data.get(CONF_PENDING_PIPELINE)
     if isinstance(pending_pipeline, dict):
@@ -88,12 +91,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Quickwah config entry."""
-    forwarded: set[str] = hass.data.get(_DATA_FORWARDED_ENTRIES, set())
+    forwarded: dict[str, list[Platform]] = hass.data.get(_DATA_FORWARDED_PLATFORMS, {})
+    platforms = forwarded.get(entry.entry_id, [])
     unload_ok = True
-    if entry.entry_id in forwarded:
-        unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if platforms:
+        unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
         if unload_ok:
-            forwarded.discard(entry.entry_id)
+            forwarded.pop(entry.entry_id, None)
 
     if unload_ok:
         _unregister_api(hass)

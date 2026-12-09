@@ -18,10 +18,17 @@ COMPONENT_DIR = REPO_ROOT / "custom_components" / "quickwah"
 
 
 class _FakeResponse:
-    def __init__(self, status: int = 200, json_data: Any = None, text_data: str = "") -> None:
+    def __init__(
+        self,
+        status: int = 200,
+        json_data: Any = None,
+        text_data: str = "",
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status = status
         self._json_data = json_data if json_data is not None else {}
         self._text_data = text_data
+        self.headers = headers or {}
 
     async def __aenter__(self) -> _FakeResponse:
         return self
@@ -139,6 +146,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     class FakePlatform(enum.StrEnum):
         CONVERSATION = "conversation"
+        UPDATE = "update"
 
     class FakeConfigFlow:
         VERSION = 1
@@ -357,8 +365,45 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     ha_assist_pipeline_const = types.ModuleType("homeassistant.components.assist_pipeline.const")
     ha_assist_pipeline_const.DOMAIN = "assist_pipeline"  # type: ignore[attr-defined]
 
+    class FakeUpdateEntityFeature(enum.IntFlag):
+        INSTALL = 1
+        RELEASE_NOTES = 16
+
+    class FakeUpdateEntity:
+        pass
+
+    class FakeDataUpdateCoordinator:
+        def __class_getitem__(cls, item: Any) -> Any:
+            return cls
+
+        def __init__(self, hass: Any, logger: Any, **kwargs: Any) -> None:
+            self.hass = hass
+            self.logger = logger
+            self.data: Any = None
+            self.config_entry = kwargs.get("config_entry")
+            self.update_interval = kwargs.get("update_interval")
+
+        async def async_config_entry_first_refresh(self) -> None:
+            self.data = await self._async_update_data()
+
+    class FakeCoordinatorEntity:
+        def __class_getitem__(cls, item: Any) -> Any:
+            return cls
+
+        def __init__(self, coordinator: Any) -> None:
+            self.coordinator = coordinator
+
+    ha_update = types.ModuleType("homeassistant.components.update")
+    ha_update.UpdateEntity = FakeUpdateEntity  # type: ignore[attr-defined]
+    ha_update.UpdateEntityFeature = FakeUpdateEntityFeature  # type: ignore[attr-defined]
+
+    ha_update_coord = types.ModuleType("homeassistant.helpers.update_coordinator")
+    ha_update_coord.CoordinatorEntity = FakeCoordinatorEntity  # type: ignore[attr-defined]
+    ha_update_coord.DataUpdateCoordinator = FakeDataUpdateCoordinator  # type: ignore[attr-defined]
+
     ha_components.conversation = ha_conversation  # type: ignore[attr-defined]
     ha_components.assist_pipeline = ha_assist_pipeline  # type: ignore[attr-defined]
+    ha_components.update = ha_update  # type: ignore[attr-defined]
 
     ha_util = types.ModuleType("homeassistant.util")
     ha_util_json = types.ModuleType("homeassistant.util.json")
@@ -383,12 +428,14 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "homeassistant.helpers.area_registry": ha_ar,
         "homeassistant.helpers.device_registry": ha_dr,
         "homeassistant.helpers.entity_registry": ha_er,
+        "homeassistant.helpers.update_coordinator": ha_update_coord,
         "homeassistant.components": ha_components,
         "homeassistant.components.homeassistant": ha_comp_ha,
         "homeassistant.components.homeassistant.exposed_entities": ha_exposed,
         "homeassistant.components.conversation": ha_conversation,
         "homeassistant.components.assist_pipeline": ha_assist_pipeline,
         "homeassistant.components.assist_pipeline.const": ha_assist_pipeline_const,
+        "homeassistant.components.update": ha_update,
         "homeassistant.util": ha_util,
         "homeassistant.util.json": ha_util_json,
     }
@@ -998,3 +1045,91 @@ def test_brand_assets_transparent_marks_no_wide_logo() -> None:
     assert (brand_dir / "dark_icon.png").is_file()
     assert (brand_dir / "dark_icon@2x.png").is_file()
     assert not (brand_dir / "logo.png").exists()
+
+
+def test_update_version_picking_and_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify pick_installed_version reports the older of integration and server versions."""
+    _install_ha_stubs(monkeypatch)
+    upd_mod = importlib.import_module("custom_components.quickwah.update")
+
+    assert upd_mod.normalize_version("v0.11.0") == "0.11.0"
+    assert upd_mod.normalize_version(" 0.12.1 ") == "0.12.1"
+    assert upd_mod.normalize_version("") is None
+
+    assert upd_mod.pick_installed_version("0.11.0", "0.10.0") == "0.10.0"
+    assert upd_mod.pick_installed_version("0.10.0", "0.11.0") == "0.10.0"
+    assert upd_mod.pick_installed_version("0.11.0", "0.11.0") == "0.11.0"
+    assert upd_mod.pick_installed_version("0.11.0", None) == "0.11.0"
+    assert upd_mod.pick_installed_version(None, "0.11.0") == "0.11.0"
+
+
+def test_update_coordinator_and_entity_with_etag_and_offline_resilience(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify QuickwahUpdateEntity reads /healthz + GitHub Releases, caches ETag, and survives offline."""
+    stubs = _install_ha_stubs(monkeypatch)
+    upd_mod = importlib.import_module("custom_components.quickwah.update")
+
+    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda: "0.11.0")
+
+    entry = types.SimpleNamespace(
+        entry_id="upd-entry",
+        data={"url": "http://127.0.0.1:10400"},
+        options={},
+    )
+    hass = _make_fake_hass()
+
+    # First refresh: server at 0.10.0, GitHub latest at v0.12.0 with ETag.
+    stubs["session"].get_responses.extend(
+        [
+            _FakeResponse(200, {"status": "ok", "version": "0.10.0"}),
+            _FakeResponse(
+                200,
+                {
+                    "tag_name": "v0.12.0",
+                    "html_url": "https://github.com/emerconn/quickwah/releases/tag/v0.12.0",
+                    "body": "## Highlights\n- Added update entity\n- Improved voice labels",
+                },
+                headers={"ETag": '"etag-v0120"'},
+            ),
+        ]
+    )
+
+    added: list[Any] = []
+    asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
+    assert len(added) == 1
+    entity = added[0]
+
+    assert entity.installed_version == "0.10.0"
+    assert entity.latest_version == "0.12.0"
+    assert entity.release_url == "https://github.com/emerconn/quickwah/releases/tag/v0.12.0"
+    assert "Added update entity" in (entity.release_summary or "")
+    assert asyncio.run(entity.async_release_notes()) == "## Highlights\n- Added update entity\n- Improved voice labels"
+    assert entity.extra_state_attributes == {
+        "integration_version": "0.11.0",
+        "server_version": "0.10.0",
+    }
+
+    # Second refresh: server upgraded to 0.12.0, GitHub returns 304 Not Modified -> ETag sent & cache preserved.
+    stubs["session"].get_responses.extend(
+        [
+            _FakeResponse(200, {"status": "ok", "version": "0.12.0"}),
+            _FakeResponse(304),
+        ]
+    )
+    entity.coordinator.data = asyncio.run(entity.coordinator._async_update_data())
+    assert stubs["session"].get_calls[-1]["headers"]["If-None-Match"] == '"etag-v0120"'
+    # Integration is still 0.11.0 while server is 0.12.0 -> installed_version reports 0.11.0 so update stays visible.
+    assert entity.installed_version == "0.11.0"
+    assert entity.latest_version == "0.12.0"
+
+    # Third refresh: GitHub unreachable -> does not raise, retains cached latest release.
+    stubs["session"].get_responses.extend(
+        [
+            stubs["ClientError"]("server restarting"),
+            stubs["ClientError"]("offline"),
+        ]
+    )
+    entity.coordinator.data = asyncio.run(entity.coordinator._async_update_data())
+    assert entity.installed_version == "0.11.0"
+    assert entity.latest_version == "0.12.0"

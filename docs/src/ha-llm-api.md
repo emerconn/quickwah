@@ -4,7 +4,8 @@
 
 1. **Compact `Quickwah` [`llm.API`](https://contributors.home-assistant.io/core/internals/llm-api/)** — enum-constrained tools purpose-built for small local tool-calling models like **Cactus Needle 3**.
 2. **Native Quickwah Conversation Agent (`conversation.quickwah_agent`)** — talks directly to `quickwah-agent`'s `/v1/chat/completions` endpoint with the compact system prompt and `Quickwah` LLM API pre-wired (no LiteLLM or separate OpenAI integration required).
-3. **Guided Setup Wizard** — optionally auto-registers Home Assistant's built-in **Wyoming** integrations for `quickwah-stt` (`:10300`) and `quickwah-tts` (`:10200`) (reusing any existing entries), and creates or updates an **Assist voice pipeline** wired to Quickwah Agent, STT, TTS, and voice.
+3. **Update Detection (`update.quickwah_agent`)** — checks your running Quickwah server (`/healthz`) and installed integration version against the latest GitHub Release (every 6 hours, with ETag caching and full release notes) so updates surface directly in **Settings → Updates** and on the Quickwah device page.
+4. **Guided Setup Wizard** — optionally auto-registers Home Assistant's built-in **Wyoming** integrations for `quickwah-stt` (`:10300`) and `quickwah-tts` (`:10200`) (reusing any existing entries), and creates or updates an **Assist voice pipeline** wired to Quickwah Agent, STT, TTS, and voice.
 
 > **Why use the `Quickwah` LLM API instead of Home Assistant's built-in `Assist` LLM API?**
 > Home Assistant's built-in `Assist` API was designed for large cloud LLMs: it exposes 20–24+ overlapping tools (`HassTurnOn`, `HassTurnOff`, `HassLightSet`, `HassSetVolume`, etc.) with 5 overlapping targeting slots (`name`, `area`, `floor`, `domain`, `device_class`), omits HVAC mode switching (`climate.set_hvac_mode`), and injects a large entity catalog.
