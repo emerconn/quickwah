@@ -39,9 +39,7 @@ MAX_TOOL_ITERATIONS = 10
 AGENT_REQUEST_TIMEOUT_SECONDS = 60.0
 AGENT_PROBE_TIMEOUT_SECONDS = 10.0
 
-GITHUB_RELEASES_LATEST_URL = (
-    "https://api.github.com/repos/emerconn/quickwah/releases/latest"
-)
+GITHUB_RELEASES_LATEST_URL = "https://api.github.com/repos/emerconn/quickwah/releases/latest"
 UPDATE_SCAN_INTERVAL_HOURS = 6
 UPDATE_REQUEST_TIMEOUT_SECONDS = 15.0
 RELEASE_SUMMARY_MAX_CHARS = 240

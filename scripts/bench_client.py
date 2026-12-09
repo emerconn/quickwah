@@ -14,7 +14,6 @@ import argparse
 import json
 import socket
 import statistics
-import sys
 import time
 import wave
 
@@ -89,10 +88,16 @@ def one_run(port, pcm, rate, realtime, chunk_ms):
 
 def main():
     parser = argparse.ArgumentParser(description="Wyoming STT benchmark client")
-    parser.add_argument("--wait-ready", type=int, metavar="PORT", help="Wait for Wyoming server readiness")
+    parser.add_argument(
+        "--wait-ready", type=int, metavar="PORT", help="Wait for Wyoming server readiness"
+    )
     parser.add_argument("--timeout", type=float, default=30.0, help="Readiness timeout in seconds")
-    parser.add_argument("--warmup", type=int, default=0, help="Unmeasured warmup runs before timing")
-    parser.add_argument("--chunk-ms", type=int, default=64, help="Chunk size in ms for live/burst (default: 64)")
+    parser.add_argument(
+        "--warmup", type=int, default=0, help="Unmeasured warmup runs before timing"
+    )
+    parser.add_argument(
+        "--chunk-ms", type=int, default=64, help="Chunk size in ms for live/burst (default: 64)"
+    )
     parser.add_argument("args", nargs="*", help="<port> <wav> <runs> [live|burst]")
     ns = parser.parse_args()
 

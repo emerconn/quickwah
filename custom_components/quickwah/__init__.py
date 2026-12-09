@@ -7,7 +7,9 @@ from collections.abc import Callable
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import config_validation as cv, entity_registry as er, llm
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import llm
 from homeassistant.helpers.typing import ConfigType
 
 from .const import CONF_PENDING_PIPELINE, DOMAIN
@@ -75,9 +77,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         platforms.insert(0, Platform.CONVERSATION)
 
     await hass.config_entries.async_forward_entry_setups(entry, platforms)
-    forwarded: dict[str, list[Platform]] = hass.data.setdefault(
-        _DATA_FORWARDED_PLATFORMS, {}
-    )
+    forwarded: dict[str, list[Platform]] = hass.data.setdefault(_DATA_FORWARDED_PLATFORMS, {})
     forwarded[entry.entry_id] = platforms
 
     pending_pipeline = data.get(CONF_PENDING_PIPELINE)

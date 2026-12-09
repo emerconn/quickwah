@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import probatio as vol
-
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
@@ -295,7 +294,7 @@ class SetThermostatTool(llm.Tool):
         args = tool_input.tool_args
         target = args.get("area") or self._default_target
         entity_ids = self._targets.get(target) if target else None
-        if not entity_ids:
+        if not target or not entity_ids:
             return _error(f"Unknown thermostat target '{target}'")
 
         label = self._labels.get(target, "thermostat")
@@ -470,7 +469,7 @@ class SelectOptionTool(llm.Tool):
         args = tool_input.tool_args
         target = args.get("target") or self._default_target
         entity_ids = self._targets.get(target) if target else None
-        if not entity_ids:
+        if not target or not entity_ids:
             return _error(f"Unknown selector target '{target}'")
 
         option = str(args["option"])
@@ -484,7 +483,7 @@ class SelectOptionTool(llm.Tool):
                 blocking=True,
                 context=llm_context.context,
             )
-        label = self._labels.get(target, target or "selector")
+        label = self._labels.get(target, target)
         phrase = f"the {label}" if not label.lower().startswith("the ") else label
         return _speech(f"Set {phrase} to {option}.")
 
@@ -624,12 +623,12 @@ class QuickwahAssistAPI(llm.API):
                 tool_name = f"set_{obj_id}"
                 key = disp.lower()
                 tools.append(
-                    SelectOptionTool(
-                        tool_name, {key: [eid]}, {key: disp}, opts, default_target=key
-                    )
+                    SelectOptionTool(tool_name, {key: [eid]}, {key: disp}, opts, default_target=key)
                 )
         elif exposed_selects:
-            select_targets = {disp.lower(): [eid] for eid, disp, _ in exposed_selects[:MAX_ENUM_ITEMS]}
+            select_targets = {
+                disp.lower(): [eid] for eid, disp, _ in exposed_selects[:MAX_ENUM_ITEMS]
+            }
             select_labels = {disp.lower(): disp for _, disp, _ in exposed_selects[:MAX_ENUM_ITEMS]}
             all_opts: list[str] = []
             for _, _, opts in exposed_selects:
@@ -639,7 +638,11 @@ class QuickwahAssistAPI(llm.API):
             if all_opts:
                 tools.append(
                     SelectOptionTool(
-                        "select_option", select_targets, select_labels, all_opts, default_target=None
+                        "select_option",
+                        select_targets,
+                        select_labels,
+                        all_opts,
+                        default_target=None,
                     )
                 )
 

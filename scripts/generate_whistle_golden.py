@@ -18,6 +18,7 @@ import math
 import struct
 import wave
 from pathlib import Path
+from typing import Any
 
 import cactus
 
@@ -92,7 +93,7 @@ def main() -> None:
     except importlib.metadata.PackageNotFoundError:
         pkg_version = "unknown"
 
-    specs = [
+    specs: list[dict[str, Any]] = [
         {
             "name": "jfk_short",
             "wav": "jfk_short.wav",
@@ -126,9 +127,8 @@ def main() -> None:
         embed = whistle.embed(str(wav_path))
         embed_width = 512
         embed_frames = len(embed) // embed_width
-        assert len(embed) == embed_frames * embed_width, (
-            f"Unexpected embed length {len(embed)} for {spec['wav']}"
-        )
+        if len(embed) != embed_frames * embed_width:
+            raise ValueError(f"Unexpected embed length {len(embed)} for {spec['wav']}")
 
         embed_filename = f"{spec['name']}.embed.f32"
         embed_sha256, embed_l2 = save_embed_f32(fixtures_dir / embed_filename, embed)

@@ -98,7 +98,9 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         annotations: Any = None
 
     class FakeToolInput:
-        def __init__(self, id: str = "", tool_name: str = "", tool_args: dict[str, Any] | None = None) -> None:  # noqa: A002
+        def __init__(
+            self, id: str = "", tool_name: str = "", tool_args: dict[str, Any] | None = None
+        ) -> None:
             self.id = id
             self.tool_name = tool_name
             self.tool_args = tool_args or {}
@@ -109,7 +111,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             self.error = error
 
     class FakeAPI:
-        def __init__(self, hass: Any, id: str, name: str) -> None:  # noqa: A002
+        def __init__(self, hass: Any, id: str, name: str) -> None:
             self.hass = hass
             self.id = id
             self.name = name
@@ -150,6 +152,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     class FakeConfigFlow:
         VERSION = 1
+        domain: str | None = None
 
         def __init_subclass__(cls, *, domain: str | None = None, **kwargs: Any) -> None:
             super().__init_subclass__(**kwargs)
@@ -325,7 +328,9 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
     ha_er.RegistryEntry = object  # type: ignore[attr-defined]
-    ha_er.async_get = lambda hass: getattr(hass, "_entity_registry", types.SimpleNamespace(entities={}))  # type: ignore[attr-defined]
+    ha_er.async_get = lambda hass: getattr(  # type: ignore[attr-defined]
+        hass, "_entity_registry", types.SimpleNamespace(entities={})
+    )
     ha_er.async_entries_for_config_entry = lambda reg, entry_id: [  # type: ignore[attr-defined]
         e for e in reg.entities.values() if getattr(e, "config_entry_id", None) == entry_id
     ]
@@ -386,6 +391,9 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             self.data: Any = None
             self.config_entry = kwargs.get("config_entry")
             self.update_interval = kwargs.get("update_interval")
+
+        async def _async_update_data(self) -> Any:
+            return None
 
         async def async_config_entry_first_refresh(self) -> None:
             self.data = await self._async_update_data()
@@ -487,7 +495,9 @@ def _make_fake_hass(
     flow_queue = list(wyoming_flow_results or [])
 
     class FakeFlowManager:
-        async def async_init(self, domain: str, *, context: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+        async def async_init(
+            self, domain: str, *, context: dict[str, Any], data: dict[str, Any]
+        ) -> dict[str, Any]:
             flow_inits.append({"domain": domain, "context": context, "data": data})
             if flow_queue:
                 return flow_queue.pop(0)
@@ -606,8 +616,12 @@ def test_normalize_agent_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
     conv_mod = importlib.import_module("custom_components.quickwah.conversation")
 
     assert conv_mod.normalize_agent_base_url("http://127.0.0.1:10400/") == "http://127.0.0.1:10400"
-    assert conv_mod.normalize_agent_base_url("http://127.0.0.1:10400/v1") == "http://127.0.0.1:10400"
-    assert conv_mod.normalize_agent_base_url("http://127.0.0.1:10400/v1/") == "http://127.0.0.1:10400"
+    assert (
+        conv_mod.normalize_agent_base_url("http://127.0.0.1:10400/v1") == "http://127.0.0.1:10400"
+    )
+    assert (
+        conv_mod.normalize_agent_base_url("http://127.0.0.1:10400/v1/") == "http://127.0.0.1:10400"
+    )
     assert (
         conv_mod.normalize_agent_base_url("http://127.0.0.1:10400/v1/chat/completions")
         == "http://127.0.0.1:10400"
@@ -731,7 +745,9 @@ def test_wyoming_step_connection_error(monkeypatch: pytest.MonkeyPatch) -> None:
     cf_mod = importlib.import_module("custom_components.quickwah.config_flow")
 
     hass = _make_fake_hass(
-        wyoming_flow_results=[{"type": "form", "flow_id": "w_flow_1", "errors": {"base": "cannot_connect"}}]
+        wyoming_flow_results=[
+            {"type": "form", "flow_id": "w_flow_1", "errors": {"base": "cannot_connect"}}
+        ]
     )
     flow = cf_mod.QuickwahConfigFlow()
     flow.hass = hass
@@ -843,7 +859,9 @@ def test_conversation_entity_two_turn_tool_loop(monkeypatch: pytest.MonkeyPatch)
                                         "type": "function",
                                         "function": {
                                             "name": "set_lights",
-                                            "arguments": json.dumps({"area": "all", "color": "red"}),
+                                            "arguments": json.dumps(
+                                                {"area": "all", "color": "red"}
+                                            ),
                                         },
                                     }
                                 ],
@@ -1110,7 +1128,10 @@ def test_update_coordinator_and_entity_with_etag_and_offline_resilience(
     assert entity.latest_version == "0.12.0"
     assert entity.release_url == "https://github.com/emerconn/quickwah/releases/tag/v0.12.0"
     assert "Added update entity" in (entity.release_summary or "")
-    assert asyncio.run(entity.async_release_notes()) == "## Highlights\n- Added update entity\n- Improved voice labels"
+    assert (
+        asyncio.run(entity.async_release_notes())
+        == "## Highlights\n- Added update entity\n- Improved voice labels"
+    )
     assert entity.extra_state_attributes == {
         "integration_version": "0.11.0",
         "server_version": "0.10.0",

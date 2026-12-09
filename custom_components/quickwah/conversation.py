@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable
 import json
 import logging
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, Literal
 
 import aiohttp
-from probatio import to_openapi
-
 from homeassistant.components import conversation
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -21,10 +19,12 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr, llm
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.json import json_dumps
+from probatio import to_openapi
 
 from .const import (
     AGENT_REQUEST_TIMEOUT_SECONDS,
@@ -59,9 +59,7 @@ def _format_tool(
         custom_serializer=custom_serializer,
         openapi_version="3.1.0",
     )
-    filtered_schema = {
-        k: v for k, v in schema.items() if k not in _UNSUPPORTED_OPENAPI_TOP_KEYS
-    }
+    filtered_schema = {k: v for k, v in schema.items() if k not in _UNSUPPORTED_OPENAPI_TOP_KEYS}
     fn: dict[str, Any] = {
         "name": tool.name,
         "parameters": filtered_schema,
@@ -79,9 +77,7 @@ def _convert_content_to_chat_message(
         return {
             "role": "tool",
             "tool_call_id": content.tool_call_id,
-            "content": json_dumps(
-                {"data": content.result.data, "error": content.result.error}
-            ),
+            "content": json_dumps({"data": content.result.data, "error": content.result.error}),
         }
 
     role = getattr(content, "role", None)
@@ -194,9 +190,7 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
             entry_type=dr.DeviceEntryType.SERVICE,
         )
         if llm_apis:
-            self._attr_supported_features = (
-                conversation.ConversationEntityFeature.CONTROL
-            )
+            self._attr_supported_features = conversation.ConversationEntityFeature.CONTROL
 
     @property
     def supported_languages(self) -> list[str] | Literal["*"]:
@@ -289,9 +283,7 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
                 raise
             except (aiohttp.ClientError, TimeoutError) as err:
                 _LOGGER.error("Error talking to quickwah-agent at %s: %s", base_url, err)
-                raise HomeAssistantError(
-                    "Error communicating with quickwah-agent"
-                ) from err
+                raise HomeAssistantError("Error communicating with quickwah-agent") from err
 
             choices = result.get("choices") or []
             if not choices:
