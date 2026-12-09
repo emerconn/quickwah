@@ -23,10 +23,8 @@ import http.client
 import json
 import socket
 import statistics
-import sys
 import time
 import wave
-
 
 # Exact 6-tool HA Assist schema matching `crates/needle-engine/examples/bench_needle.rs`.
 SET_LIGHTS_TOOL = {
@@ -180,7 +178,7 @@ def wyoming_recv(stream):
 def wait_wyoming(port, timeout):
     t0 = time.perf_counter()
     deadline = time.monotonic() + timeout
-    last_err = None
+    last_err: str | OSError | None = None
     while time.monotonic() < deadline:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
@@ -193,15 +191,13 @@ def wait_wyoming(port, timeout):
         except OSError as exc:
             last_err = exc
         time.sleep(0.05)
-    raise SystemExit(
-        f"timed out waiting for Wyoming server on 127.0.0.1:{port} ({last_err})"
-    )
+    raise SystemExit(f"timed out waiting for Wyoming server on 127.0.0.1:{port} ({last_err})")
 
 
 def wait_http(port, path, timeout):
     t0 = time.perf_counter()
     deadline = time.monotonic() + timeout
-    last_err = None
+    last_err: str | OSError | None = None
     while time.monotonic() < deadline:
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
@@ -215,9 +211,7 @@ def wait_http(port, path, timeout):
         except OSError as exc:
             last_err = exc
         time.sleep(0.05)
-    raise SystemExit(
-        f"timed out waiting for HTTP server on 127.0.0.1:{port}{path} ({last_err})"
-    )
+    raise SystemExit(f"timed out waiting for HTTP server on 127.0.0.1:{port}{path} ({last_err})")
 
 
 # ---------------------------------------------------------------------------
@@ -277,9 +271,7 @@ def run_agent_once(port, prompt_name, max_tokens=128, system_override=None):
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     conn.close()
     if resp.status != 200:
-        raise RuntimeError(
-            f"agent returned HTTP {resp.status}: {raw.decode(errors='replace')}"
-        )
+        raise RuntimeError(f"agent returned HTTP {resp.status}: {raw.decode(errors='replace')}")
     data = json.loads(raw)
     usage = data.get("usage", {})
     prompt_tokens = usage.get("prompt_tokens", 0)
@@ -387,9 +379,7 @@ def cmd_agent(ns):
         cold_results.append(prime)
 
     # Cached-prefix runs: reuse the exact same system + tools prefix.
-    cached_results = [
-        run_agent_once(ns.port, ns.prompt, ns.max_tokens) for _ in range(ns.runs)
-    ]
+    cached_results = [run_agent_once(ns.port, ns.prompt, ns.max_tokens) for _ in range(ns.runs)]
 
     cold_ms = [r["ms"] for r in cold_results]
     cached_ms = [r["ms"] for r in cached_results]

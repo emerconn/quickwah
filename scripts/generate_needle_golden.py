@@ -33,9 +33,7 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 EXPECTED_MODEL_SIZE = 35_335_380
-EXPECTED_MODEL_SHA256 = (
-    "c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38"
-)
+EXPECTED_MODEL_SHA256 = "c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38"
 CACT_TAG = 0x05E12A84
 HDR_FMT = "<48If"
 REC_FMT = "<BBHIIIIQQII"
@@ -63,7 +61,26 @@ ENGRAM_SEED = 0x9E3779B9
 ENGRAM_PRIME = 0x01000193
 
 NEEDLE3_LADDER_ORDER = (
-    0, 19, 9, 14, 4, 6, 11, 16, 2, 7, 12, 17, 1, 3, 5, 8, 10, 13, 15, 18,
+    0,
+    19,
+    9,
+    14,
+    4,
+    6,
+    11,
+    16,
+    2,
+    7,
+    12,
+    17,
+    1,
+    3,
+    5,
+    8,
+    10,
+    13,
+    15,
+    18,
 )
 LADDER_DEPTHS = (8, 12, 16, 20)
 MAX_DECODE_TOKENS = 128
@@ -136,7 +153,8 @@ def load_cact(path: Path) -> tuple[dict[str, Any], list[Any]]:
     raw = path.read_bytes()
     hdr = struct.unpack_from(HDR_FMT, raw, 0)
     tag, num_tensors, cb_n, kv_window, kv_bits = hdr[:5]
-    assert tag == CACT_TAG, f"unexpected tag 0x{tag:08x}"
+    if tag != CACT_TAG:
+        raise ValueError(f"unexpected tag 0x{tag:08x}")
     geom_keys = (
         "vocab_size",
         "out_vocab",
@@ -160,11 +178,9 @@ def load_cact(path: Path) -> tuple[dict[str, Any], list[Any]]:
         "engram_conv_dilation",
         "engram_seed_heads",
     )
-    geom = dict(zip(geom_keys, hdr[5:26]))
+    geom = dict(zip(geom_keys, hdr[5:26], strict=True))
     gmask = geom.pop("global_mask_lo") | (geom.pop("global_mask_hi") << 32)
-    geom["global_layers"] = tuple(
-        i for i in range(geom["num_layers"]) if (gmask >> i) & 1
-    )
+    geom["global_layers"] = tuple(i for i in range(geom["num_layers"]) if (gmask >> i) & 1)
     num_orders, orders4 = hdr[26], hdr[27:31]
     num_sites, sites16 = hdr[31], hdr[32:48]
     geom["engram_orders"] = tuple(orders4[:num_orders])
@@ -186,9 +202,7 @@ def load_cact(path: Path) -> tuple[dict[str, Any], list[Any]]:
         offset, nbytes, group, bits = rec[7], rec[8], rec[9], rec[10]
         blob = raw[offset : offset + nbytes]
         if dtype == FP16:
-            tensors.append(
-                np.frombuffer(blob, dtype=np.float16).reshape(shape).astype(np.float32)
-            )
+            tensors.append(np.frombuffer(blob, dtype=np.float16).reshape(shape).astype(np.float32))
         elif dtype == FP32:
             tensors.append(np.frombuffer(blob, dtype=np.float32).reshape(shape).copy())
         elif dtype == CQ:
@@ -196,15 +210,11 @@ def load_cact(path: Path) -> tuple[dict[str, Any], list[Any]]:
             in_pad = (in_dim + group - 1) // group * group
             n_packed = out * (in_pad * bits // 8)
             packed = np.frombuffer(blob[:n_packed], dtype=np.uint8).reshape(out, -1)
-            norms = np.frombuffer(blob[n_packed:], dtype=np.float16).reshape(
-                out, in_pad // group
-            )
+            norms = np.frombuffer(blob[n_packed:], dtype=np.float16).reshape(out, in_pad // group)
             if group not in h_cache:
                 h_cache[group] = _walsh_hadamard(group)
             tensors.append(
-                _cq_unpack(
-                    packed, norms, out, in_dim, bits, group, cb_full, h_cache[group]
-                )
+                _cq_unpack(packed, norms, out, in_dim, bits, group, cb_full, h_cache[group])
             )
         elif dtype == RAW:
             tensors.append(blob)
@@ -228,9 +238,7 @@ def load_cact(path: Path) -> tuple[dict[str, Any], list[Any]]:
 class RefTokenizer:
     def __init__(self, blob: bytes) -> None:
         off = struct.calcsize(TK_HDR_FMT)
-        n, pad, eos, bos, unk, add_dummy, byte_fb, _ = struct.unpack_from(
-            TK_HDR_FMT, blob, 0
-        )
+        n, pad, eos, bos, unk, add_dummy, byte_fb, _ = struct.unpack_from(TK_HDR_FMT, blob, 0)
         rec_size = struct.calcsize(TK_REC_FMT)
         pieces: list[str] = []
         scores: list[float] = []
@@ -254,11 +262,11 @@ class RefTokenizer:
         self.p2id = {p: i for i, p in enumerate(pieces)}
         self.byte_id = {
             int(p[3:5], 16): i
-            for i, (p, t) in enumerate(zip(pieces, types))
+            for i, (p, t) in enumerate(zip(pieces, types, strict=True))
             if t == TK_BYTE
         }
         self.markers = sorted(
-            (p for p, t in zip(pieces, types) if t == TK_USER_DEFINED),
+            (p for p, t in zip(pieces, types, strict=True) if t == TK_USER_DEFINED),
             key=len,
             reverse=True,
         )
@@ -272,9 +280,7 @@ class RefTokenizer:
             best_j = -1
             for j in range(len(syms) - 1):
                 idx = self.p2id.get(syms[j] + syms[j + 1])
-                if idx is not None and (
-                    best_score is None or self.scores[idx] > best_score
-                ):
+                if idx is not None and (best_score is None or self.scores[idx] > best_score):
                     best_score = self.scores[idx]
                     best_j = j
             if best_j < 0:
@@ -418,8 +424,8 @@ class NeedleQuantF32Oracle:
 
         self.embedding = tensors[0]  # [8192, 768]
         self.blocks = []
-        for l in range(self.num_layers):
-            b = 1 + 27 * l
+        for layer_idx in range(self.num_layers):
+            b = 1 + 27 * layer_idx
             self.blocks.append(
                 {
                     "norm_in": tensors[b + 0],
@@ -458,12 +464,8 @@ class NeedleQuantF32Oracle:
         self.mhc_b_pre = tensors[mhc_base + 3]
         self.mhc_b_post = tensors[mhc_base + 4]
         self.mhc_b_res = tensors[mhc_base + 5]
-        self.mhc_phi_pre = tensors[mhc_base + 6].reshape(
-            self.num_layers, self.mhc_lanes, -1
-        )
-        self.mhc_phi_post = tensors[mhc_base + 7].reshape(
-            self.num_layers, self.mhc_lanes, -1
-        )
+        self.mhc_phi_pre = tensors[mhc_base + 6].reshape(self.num_layers, self.mhc_lanes, -1)
+        self.mhc_phi_post = tensors[mhc_base + 7].reshape(self.num_layers, self.mhc_lanes, -1)
         self.mhc_phi_res = tensors[mhc_base + 8].reshape(
             self.num_layers, self.mhc_lanes * self.mhc_lanes, -1
         )
@@ -487,8 +489,7 @@ class NeedleQuantF32Oracle:
 
         # Precompute RoPE tables up to 2048 tokens
         freqs = 1.0 / (
-            self.rope_theta
-            ** (np.arange(0, self.qk_hd, 2, dtype=np.float32) / self.qk_hd)
+            self.rope_theta ** (np.arange(0, self.qk_hd, 2, dtype=np.float32) / self.qk_hd)
         )
         t = np.arange(2048, dtype=np.float32)
         angles = np.outer(t, freqs)
@@ -557,9 +558,7 @@ class NeedleQuantF32Oracle:
             return y.reshape(t_len, 1024)
 
         z = kron(blk["d1"] * z, blk["w1a"], blk["w1b"])[:, self.hada_p1]
-        z = kron(silu(blk["d2"] * cond * z + blk["b2"]), blk["w2a"], blk["w2b"])[
-            :, self.hada_p2
-        ]
+        z = kron(silu(blk["d2"] * cond * z + blk["b2"]), blk["w2a"], blk["w2b"])[:, self.hada_p2]
         z = kron(blk["d3"] * z, blk["w3a"], blk["w3b"])
         return (blk["d4"] * z)[:, : self.d_model]
 
@@ -584,8 +583,8 @@ class NeedleQuantF32Oracle:
         inv_sqrt_d = 1.0 / math.sqrt(self.d_model)
         repeats = self.num_heads // self.num_kv_heads
 
-        for sub_pos, l in enumerate(active_layers):
-            blk = self.blocks[l]
+        for sub_pos, layer_idx in enumerate(active_layers):
+            blk = self.blocks[layer_idx]
             nx = fake_quant8(rms_unit(stream.reshape(t_len, self.mhc_lanes * self.d_model)))
 
             lane = sub_pos % self.mhc_lanes
@@ -595,19 +594,17 @@ class NeedleQuantF32Oracle:
             post_off = -4.0 * (1.0 - oh)
 
             hpre = sigmoid(
-                self.mhc_a_pre[l] * (nx @ self.mhc_phi_pre[l].T)
-                + self.mhc_b_pre[l]
+                self.mhc_a_pre[layer_idx] * (nx @ self.mhc_phi_pre[layer_idx].T)
+                + self.mhc_b_pre[layer_idx]
                 + pre_off
             )
             u = np.einsum("tn,tnc->tc", hpre, stream)
             u_in = u
 
             # Engram site if active
-            if l in self.engrams:
-                ek, ev = self._compute_engram_kv(l, tokens, indices)
-                alpha = sigmoid(
-                    np.sum(rms_unit(u) * rms_unit(ek), axis=-1) * inv_sqrt_d
-                )
+            if layer_idx in self.engrams:
+                ek, ev = self._compute_engram_kv(layer_idx, tokens, indices)
+                alpha = sigmoid(np.sum(rms_unit(u) * rms_unit(ek), axis=-1) * inv_sqrt_d)
                 u = u + alpha[:, None] * ev
 
             # Self-attention block
@@ -642,7 +639,7 @@ class NeedleQuantF32Oracle:
             v_rep = np.repeat(v, repeats, axis=0)
 
             scores = np.matmul(q, k_rep.transpose(0, 2, 1)) * inv_sqrt_qk
-            mask = causal_mask if l in self.global_layers else local_mask
+            mask = causal_mask if layer_idx in self.global_layers else local_mask
             scores = np.where(mask[None, :, :], scores, -1e30)
             attn = softmax(scores, axis=-1)
             out = np.matmul(attn, v_rep).transpose(1, 0, 2).reshape(t_len, -1)
@@ -659,18 +656,15 @@ class NeedleQuantF32Oracle:
             # mHC post + res
             y = u - u_in
             hpost = 2.0 * sigmoid(
-                self.mhc_a_post[l] * (nx @ self.mhc_phi_post[l].T)
-                + self.mhc_b_post[l]
+                self.mhc_a_post[layer_idx] * (nx @ self.mhc_phi_post[layer_idx].T)
+                + self.mhc_b_post[layer_idx]
                 + post_off
             )
-            res = (nx @ self.mhc_phi_res[l].T).reshape(
+            res = (nx @ self.mhc_phi_res[layer_idx].T).reshape(
                 t_len, self.mhc_lanes, self.mhc_lanes
             )
-            hres = sinkhorn(self.mhc_a_res[l] * res + self.mhc_b_res[l])
-            stream = (
-                np.einsum("tij,tjc->tic", hres, stream)
-                + hpost[:, :, None] * y[:, None, :]
-            )
+            hres = sinkhorn(self.mhc_a_res[layer_idx] * res + self.mhc_b_res[layer_idx])
+            stream = np.einsum("tij,tjc->tic", hres, stream) + hpost[:, :, None] * y[:, None, :]
 
         out_h = zc_rms_norm(np.mean(stream, axis=1), self.final_norm)
         return fake_quant8(out_h) @ self.embedding[: self.out_vocab].T
@@ -691,8 +685,8 @@ class NeedleQuantF32Oracle:
         q_hist: dict[int, np.ndarray] = {}
         k_hist: dict[int, np.ndarray] = {}
         v_hist: dict[int, np.ndarray] = {}
-        k_cache: dict[int, list[np.ndarray]] = {l: [] for l in active_layers}
-        v_cache: dict[int, list[np.ndarray]] = {l: [] for l in active_layers}
+        k_cache: dict[int, list[np.ndarray]] = {layer_idx: [] for layer_idx in active_layers}
+        v_cache: dict[int, list[np.ndarray]] = {layer_idx: [] for layer_idx in active_layers}
         # Per-engram-site raw v history for dilated conv (need last 3*dilation=9)
         eg_v_hist: dict[int, np.ndarray] = {}
         all_tokens: list[int] = list(prompt_ids)
@@ -701,9 +695,7 @@ class NeedleQuantF32Oracle:
             t_len = len(new_tokens)
             tok_arr = np.asarray(new_tokens, dtype=np.int64)
             x = self.embedding[tok_arr] * self.embed_scale
-            stream = np.broadcast_to(
-                x[:, None, :], (t_len, self.mhc_lanes, self.d_model)
-            ).copy()
+            stream = np.broadcast_to(x[:, None, :], (t_len, self.mhc_lanes, self.d_model)).copy()
 
             # Engram indices over full prefix up to pos_start + t_len
             full_toks = np.asarray(all_tokens, dtype=np.int64)
@@ -725,11 +717,9 @@ class NeedleQuantF32Oracle:
                         step_ok[dt, col] = 1.0 if pos_t >= (order - 1) else 0.0
                     col += 1
 
-            for sub_pos, l in enumerate(active_layers):
-                blk = self.blocks[l]
-                nx = fake_quant8(
-                    rms_unit(stream.reshape(t_len, self.mhc_lanes * self.d_model))
-                )
+            for sub_pos, layer_idx in enumerate(active_layers):
+                blk = self.blocks[layer_idx]
+                nx = fake_quant8(rms_unit(stream.reshape(t_len, self.mhc_lanes * self.d_model)))
                 lane = sub_pos % self.mhc_lanes
                 oh = np.zeros(self.mhc_lanes, dtype=np.float32)
                 oh[lane] = 1.0
@@ -737,30 +727,28 @@ class NeedleQuantF32Oracle:
                 post_off = -4.0 * (1.0 - oh)
 
                 hpre = sigmoid(
-                    self.mhc_a_pre[l] * (nx @ self.mhc_phi_pre[l].T)
-                    + self.mhc_b_pre[l]
+                    self.mhc_a_pre[layer_idx] * (nx @ self.mhc_phi_pre[layer_idx].T)
+                    + self.mhc_b_pre[layer_idx]
                     + pre_off
                 )
                 u = np.einsum("tn,tnc->tc", hpre, stream)
                 u_in = u
 
-                if l in self.engrams:
-                    eg = self.engrams[l]
-                    fetched = eg["tables"][
-                        np.arange(self.num_engram_tables)[None, :], step_indices
-                    ]
+                if layer_idx in self.engrams:
+                    eg = self.engrams[layer_idx]
+                    fetched = eg["tables"][np.arange(self.num_engram_tables)[None, :], step_indices]
                     fetched = fetched * step_ok[:, :, None]
                     e = fake_quant8(fetched.reshape(t_len, self.d_model))
                     ek = e @ eg["key_proj"].T
                     ev_raw = e @ eg["value_proj"].T
-                    prev_v = eg_v_hist.get(l)
+                    prev_v = eg_v_hist.get(layer_idx)
                     if prev_v is None:
                         v_cat = ev_raw
                         base_off = 0
                     else:
                         v_cat = np.concatenate([prev_v, ev_raw], axis=0)
                         base_off = prev_v.shape[0]
-                    eg_v_hist[l] = v_cat[-(3 * self.engram_conv_dilation) :]
+                    eg_v_hist[layer_idx] = v_cat[-(3 * self.engram_conv_dilation) :]
                     ev = np.zeros_like(ev_raw)
                     taps = eg["taps"]
                     for j in range(4):
@@ -769,9 +757,7 @@ class NeedleQuantF32Oracle:
                             src = base_off + dt - off
                             if src >= 0:
                                 ev[dt] += taps[j] * v_cat[src]
-                    alpha = sigmoid(
-                        np.sum(rms_unit(u) * rms_unit(ek), axis=-1) * inv_sqrt_d
-                    )
+                    alpha = sigmoid(np.sum(rms_unit(u) * rms_unit(ek), axis=-1) * inv_sqrt_d)
                     u = u + alpha[:, None] * ev
 
                 skip = u
@@ -781,15 +767,21 @@ class NeedleQuantF32Oracle:
                 v_raw = h @ blk["v_proj"].T
 
                 if self.qkv_conv_taps:
-                    def conv_step(raw: np.ndarray, taps: np.ndarray, hist: dict[int, np.ndarray]) -> np.ndarray:
-                        prev = hist.get(l)
+
+                    def conv_step(
+                        raw: np.ndarray,
+                        taps: np.ndarray,
+                        hist: dict[int, np.ndarray],
+                        layer: int = layer_idx,
+                    ) -> np.ndarray:
+                        prev = hist.get(layer)
                         if prev is None:
                             cat = raw
                             b_off = 0
                         else:
                             cat = np.concatenate([prev, raw], axis=0)
                             b_off = prev.shape[0]
-                        hist[l] = cat[-(self.qkv_conv_taps - 1) :]
+                        hist[layer] = cat[-(self.qkv_conv_taps - 1) :]
                         out_c = np.zeros_like(raw)
                         for j in range(self.qkv_conv_taps):
                             for dt in range(t_len):
@@ -813,10 +805,10 @@ class NeedleQuantF32Oracle:
                 k = fake_quant8(k)
                 v = fake_quant8(v)
 
-                k_cache[l].append(k)
-                v_cache[l].append(v)
-                k_all = np.concatenate(k_cache[l], axis=1)  # [KVH, total_T, qk_hd]
-                v_all = np.concatenate(v_cache[l], axis=1)  # [KVH, total_T, v_hd]
+                k_cache[layer_idx].append(k)
+                v_cache[layer_idx].append(v)
+                k_all = np.concatenate(k_cache[layer_idx], axis=1)  # [KVH, total_T, qk_hd]
+                v_all = np.concatenate(v_cache[layer_idx], axis=1)  # [KVH, total_T, v_hd]
                 total_t = k_all.shape[1]
 
                 k_rep = np.repeat(k_all, repeats, axis=0)
@@ -826,7 +818,7 @@ class NeedleQuantF32Oracle:
                 q_pos = np.arange(pos_start, pos_start + t_len)[:, None]
                 k_pos = np.arange(total_t)[None, :]
                 mask = q_pos >= k_pos
-                if l not in self.global_layers:
+                if layer_idx not in self.global_layers:
                     mask = mask & ((q_pos - k_pos) < self.sliding_window)
                 scores = np.where(mask[None, :, :], scores, -1e30)
                 attn = softmax(scores, axis=-1)
@@ -842,18 +834,15 @@ class NeedleQuantF32Oracle:
 
                 y = u - u_in
                 hpost = 2.0 * sigmoid(
-                    self.mhc_a_post[l] * (nx @ self.mhc_phi_post[l].T)
-                    + self.mhc_b_post[l]
+                    self.mhc_a_post[layer_idx] * (nx @ self.mhc_phi_post[layer_idx].T)
+                    + self.mhc_b_post[layer_idx]
                     + post_off
                 )
-                res = (nx @ self.mhc_phi_res[l].T).reshape(
+                res = (nx @ self.mhc_phi_res[layer_idx].T).reshape(
                     t_len, self.mhc_lanes, self.mhc_lanes
                 )
-                hres = sinkhorn(self.mhc_a_res[l] * res + self.mhc_b_res[l])
-                stream = (
-                    np.einsum("tij,tjc->tic", hres, stream)
-                    + hpost[:, :, None] * y[:, None, :]
-                )
+                hres = sinkhorn(self.mhc_a_res[layer_idx] * res + self.mhc_b_res[layer_idx])
+                stream = np.einsum("tij,tjc->tic", hres, stream) + hpost[:, :, None] * y[:, None, :]
 
             out_h = zc_rms_norm(np.mean(stream, axis=1), self.final_norm)
             return fake_quant8(out_h) @ self.embedding[: self.out_vocab].T
@@ -982,7 +971,7 @@ HA_ASSIST_TOOLS = [
 
 DEFAULT_SYSTEM = "date: 2026-09-18 Fri 09:41"
 
-PROMPT_SPECS = [
+PROMPT_SPECS: list[dict[str, Any]] = [
     {
         "name": "kitchen_lights",
         "system": DEFAULT_SYSTEM,
@@ -1035,7 +1024,7 @@ def build_tokenizer_cases(tok: RefTokenizer) -> list[dict[str, Any]]:
         ),
         (
             "context_and_tool_result",
-            "<context>area: kitchen</context>\n<tool_result>{\"ok\":true}</tool_result>",
+            '<context>area: kitchen</context>\n<tool_result>{"ok":true}</tool_result>',
         ),
     ]
     out = []
@@ -1080,12 +1069,12 @@ def main() -> None:
 
     size_bytes = model_path.stat().st_size
     model_sha256 = sha256_file(model_path)
-    assert size_bytes == EXPECTED_MODEL_SIZE, (
-        f"Unexpected needle3.cact size {size_bytes} != {EXPECTED_MODEL_SIZE}"
-    )
-    assert model_sha256 == EXPECTED_MODEL_SHA256, (
-        f"Unexpected needle3.cact sha256 {model_sha256} != {EXPECTED_MODEL_SHA256}"
-    )
+    if size_bytes != EXPECTED_MODEL_SIZE:
+        raise ValueError(f"Unexpected needle3.cact size {size_bytes} != {EXPECTED_MODEL_SIZE}")
+    if model_sha256 != EXPECTED_MODEL_SHA256:
+        raise ValueError(
+            f"Unexpected needle3.cact sha256 {model_sha256} != {EXPECTED_MODEL_SHA256}"
+        )
 
     t0 = time.perf_counter()
     meta, tensors = load_cact(model_path)
@@ -1098,11 +1087,12 @@ def main() -> None:
     check_prompt = format_wire_prompt(
         PROMPT_SPECS[0]["system"], PROMPT_SPECS[0]["tools"], PROMPT_SPECS[0]["utterance"]
     )
-    check_ids = [BOS_ID] + tok.encode(check_prompt)
+    check_ids = [BOS_ID, *tok.encode(check_prompt)]
     full_logits = oracle.forward_full(check_ids, depth=8)[-1]
     inc_logits, _ = oracle.greedy_decode(check_ids, depth=8, max_new_tokens=1)
     max_diff = float(np.max(np.abs(full_logits - inc_logits)))
-    assert max_diff < 1e-4, f"Incremental vs full prefill mismatch: {max_diff}"
+    if max_diff >= 1e-4:
+        raise ValueError(f"Incremental vs full prefill mismatch: {max_diff}")
     print(f"Verified incremental vs full prefill parity (max_abs_diff={max_diff:.2e})")
 
     tokenizer_cases = build_tokenizer_cases(tok)
@@ -1114,7 +1104,7 @@ def main() -> None:
     for spec in PROMPT_SPECS:
         name = spec["name"]
         wire = format_wire_prompt(spec["system"], spec["tools"], spec["utterance"])
-        prompt_ids = [BOS_ID] + tok.encode(wire)
+        prompt_ids = [BOS_ID, *tok.encode(wire)]
         depths_out: dict[str, Any] = {}
         for depth in LADDER_DEPTHS:
             td = time.perf_counter()
@@ -1157,7 +1147,7 @@ def main() -> None:
         }
 
         if args.cross_check_cactus:
-            import cactus  # type: ignore
+            import cactus
 
             agent = cactus.Cactus(
                 tools=spec["tools"],
@@ -1210,9 +1200,7 @@ def main() -> None:
     }
 
     out_path = fixtures_dir / "golden.json"
-    out_path.write_text(
-        json.dumps(golden, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    out_path.write_text(json.dumps(golden, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Wrote {out_path} and {len(PROMPT_SPECS) * len(LADDER_DEPTHS)} .logits.f32 files")
 
 

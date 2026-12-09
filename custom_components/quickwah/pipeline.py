@@ -22,7 +22,6 @@ from .const import (
     CONF_TTS_VOICE,
     DEFAULT_LANGUAGE,
     DEFAULT_PIPELINE_NAME,
-    PIPELINE_ACTION_CREATE,
     PIPELINE_ACTION_SKIP,
     PIPELINE_ACTION_UPDATE,
 )
@@ -56,10 +55,7 @@ def _list_domain_entities(hass: HomeAssistant, domain: str) -> list[tuple[str, s
     for _, label in raw_items:
         counts[label] = counts.get(label, 0) + 1
 
-    return [
-        (eid, f"{label} ({eid})" if counts[label] > 1 else label)
-        for eid, label in raw_items
-    ]
+    return [(eid, f"{label} ({eid})" if counts[label] > 1 else label) for eid, label in raw_items]
 
 
 def list_stt_entities(hass: HomeAssistant) -> list[tuple[str, str]]:
@@ -131,9 +127,7 @@ async def async_apply_pipeline_config(
 
     pipeline_data = hass.data.get(ASSIST_PIPELINE_DOMAIN)
     if pipeline_data is None:
-        _LOGGER.warning(
-            "assist_pipeline is not loaded; skipping automatic Quickwah pipeline setup"
-        )
+        _LOGGER.warning("assist_pipeline is not loaded; skipping automatic Quickwah pipeline setup")
         return None
 
     pipeline_store = pipeline_data.pipeline_store
@@ -174,7 +168,9 @@ async def async_apply_pipeline_config(
             return target.id
 
     # Create a new pipeline (also fallback if target pipeline for update no longer exists).
-    name = str(cfg.get(CONF_PIPELINE_NAME) or DEFAULT_PIPELINE_NAME).strip() or DEFAULT_PIPELINE_NAME
+    name = (
+        str(cfg.get(CONF_PIPELINE_NAME) or DEFAULT_PIPELINE_NAME).strip() or DEFAULT_PIPELINE_NAME
+    )
     created = await pipeline_store.async_create_item(
         {
             "name": name,

@@ -28,6 +28,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -133,9 +134,7 @@ def build_quickwah_tools(
     modes = (hvac_modes or list(DEFAULT_HVAC_MODES))[:MAX_ENUM_ITEMS]
 
     if query_targets is None:
-        query_targets = ["thermostat", "weather", "outside"] + [
-            a for a in areas if a != "all"
-        ]
+        query_targets = ["thermostat", "weather", "outside"] + [a for a in areas if a != "all"]
     q_targets = list(dict.fromkeys(query_targets))[:MAX_ENUM_ITEMS]
 
     thermostat_props: dict[str, Any] = {
@@ -239,7 +238,7 @@ def fetch_tools_from_ha(
 
     # Best-effort read-only area lookup via /api/template.
     light_area_set: set[str] = set()
-    try:
+    with contextlib.suppress(Exception):
         tmpl = (
             "{% set ns = namespace(names=[]) %}"
             "{% for s in states.light %}"
@@ -260,8 +259,6 @@ def fetch_tools_from_ha(
             for item in parsed:
                 if isinstance(item, str) and item.strip():
                     light_area_set.add(item.strip().lower())
-    except Exception:
-        pass
 
     light_entities: list[str] = []
     climate_names: list[str] = []
@@ -274,8 +271,11 @@ def fetch_tools_from_ha(
         if not isinstance(st, dict):
             continue
         eid = str(st.get("entity_id") or "")
-        attrs = st.get("attributes") if isinstance(st.get("attributes"), dict) else {}
-        friendly = str(attrs.get("friendly_name") or eid.split(".", 1)[-1].replace("_", " ")).strip()
+        raw_attrs = st.get("attributes")
+        attrs: dict[str, Any] = raw_attrs if isinstance(raw_attrs, dict) else {}
+        friendly = str(
+            attrs.get("friendly_name") or eid.split(".", 1)[-1].replace("_", " ")
+        ).strip()
         if eid.startswith("light."):
             light_entities.append(friendly.lower())
         elif eid.startswith("climate."):

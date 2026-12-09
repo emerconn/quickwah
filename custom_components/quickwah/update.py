@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import timedelta
 import json
 import logging
-from pathlib import Path
 import re
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import aiohttp
-
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_URL
@@ -146,7 +145,9 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
                     return None
                 payload = await resp.json()
         except Exception as err:
-            _LOGGER.debug("Could not read Quickwah server version from %s/healthz: %s", base_url, err)
+            _LOGGER.debug(
+                "Could not read Quickwah server version from %s/healthz: %s", base_url, err
+            )
             return None
         if not isinstance(payload, dict):
             return None
@@ -217,15 +218,16 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
         if raw_url:
             base_url = normalize_agent_base_url(raw_url)
             if base_url:
-                server_version = await self._async_fetch_server_version(
-                    session, base_url
-                )
+                server_version = await self._async_fetch_server_version(session, base_url)
 
-        latest, release_url, release_notes, release_summary = (
-            await self._async_fetch_latest_release(
-                session,
-                self._integration_version or "unknown",
-            )
+        (
+            latest,
+            release_url,
+            release_notes,
+            release_summary,
+        ) = await self._async_fetch_latest_release(
+            session,
+            self._integration_version or "unknown",
         )
 
         return QuickwahUpdateData(
