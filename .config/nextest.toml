@@ -1,8 +1,8 @@
 # Fast Miri profile targeting only tests that exercise `unsafe` code across the
 # four unsafe-code crates (cact-core, whistle-engine, needle-engine, tts-engine).
 #
-# Used on pull requests for affected crates; nightly scheduled runs and manual
-# `workflow_dispatch` runs omit `--profile miri` to execute the full Miri suite.
+# Available for fast local Miri runs (`cargo +nightly miri nextest run --profile miri ...`);
+# the nightly `.github/workflows/miri.yaml` workflow runs the full Miri suite.
 [profile.miri]
 default-filter = """
   (package(cact-core) & kind(lib) & (test(/^hada_1024::/) | test(/^kernels::/))) |
