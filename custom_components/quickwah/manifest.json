@@ -1,15 +1,22 @@
 {
   "domain": "quickwah",
   "name": "Quickwah",
-  "categories": ["ai_voice.voice_assistants", "ai_voice.ai_models"],
-  "codeowners": ["@emerconn"],
+  "categories": [
+    "ai_voice.voice_assistants",
+    "ai_voice.ai_models"
+  ],
+  "codeowners": [
+    "@emerconn"
+  ],
   "config_flow": true,
-  "connectivity": ["network"],
+  "connectivity": [
+    "network"
+  ],
   "dependencies": [],
   "documentation": "https://emerconn.github.io/quickwah/ha-llm-api.html",
   "integration_type": "service",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/emerconn/quickwah/issues",
   "requirements": [],
-  "version": "0.9.0"
+  "version": "0.10.0"
 }

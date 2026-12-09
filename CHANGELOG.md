@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.10.0](https://github.com/emerconn/quickwah/compare/v0.9.0...v0.10.0) (2026-12-09)
+
+
+### Features
+
+* **ha:** prepare custom integration for HA Marketplace and HACS ([#231](https://github.com/emerconn/quickwah/issues/231)) ([838d13d](https://github.com/emerconn/quickwah/commit/838d13d5aaa4c15beedafaf8ab3ddb7984c41dd1))
+
+
+### Documentation
+
+* update v0.9.0 benchmark numbers across markdown docs ([#228](https://github.com/emerconn/quickwah/issues/228)) ([1423b0e](https://github.com/emerconn/quickwah/commit/1423b0eefdefd7902c31dec6e4f9be0bad67fd21))
+
+
+### Chores
+
+* **deps:** update github actions ([#232](https://github.com/emerconn/quickwah/issues/232)) ([42d145d](https://github.com/emerconn/quickwah/commit/42d145dd70bc7ed530d08e751efd8b2ab0271a2b))
+* **docker:** standardize OCI image descriptions to match repo description ([#233](https://github.com/emerconn/quickwah/issues/233)) ([dc7becc](https://github.com/emerconn/quickwah/commit/dc7becc99b61761800c0a7d3957394ba29624dc3))
+* sync HA manifest.json version via release-please ([#230](https://github.com/emerconn/quickwah/issues/230)) ([42aa850](https://github.com/emerconn/quickwah/commit/42aa8504f0efdce85f2ce46ceb28517c71e52a90))
+
 ## [0.9.0](https://github.com/emerconn/quickwah/compare/v0.8.1...v0.9.0) (2026-12-09)
 
 
