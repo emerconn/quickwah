@@ -23,7 +23,7 @@ Pure-Rust local voice assistant suite for Home Assistant (`quickwah` all-in-one,
 - **Git**: Never commit directly to `main`. Branch from `main`, use Conventional Commits, push, open a PR with `gh pr create`, and watch PR checks to completion (`gh pr checks <num> --watch`) before reporting done. When squash-merging PRs, omit Conventional Commit headers from the commit body (Release Please parses them as duplicate changelog entries).
 
 ## Commands
-- Checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check`, `gitleaks git --redact -c .github/gitleaks.toml .`
+- Checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, `cargo test --doc --workspace`, `cargo deny check`, `gitleaks git --redact -c .github/gitleaks.toml .`
 - Static musl builds (`<x86_64|aarch64>-unknown-linux-musl`):
   - All-in-one (default): `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked -p quickwah --no-default-features --features all --bin quickwah --target <target>`
   - STT: `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked -p quickwah --no-default-features --features stt --bin quickwah-stt --target <target>`
