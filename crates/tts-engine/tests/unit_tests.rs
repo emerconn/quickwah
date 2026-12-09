@@ -29,7 +29,11 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn simd_dot_and_axpy_match_scalar() {
-    for len in [1, 3, 4, 7, 8, 15, 16, 17, 63, 129, 513] {
+    #[cfg(miri)]
+    let lengths: &[usize] = &[1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65];
+    #[cfg(not(miri))]
+    let lengths: &[usize] = &[1, 3, 4, 7, 8, 15, 16, 17, 63, 129, 513];
+    for &len in lengths {
         let a: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.13).sin()).collect();
         let b: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.27).cos()).collect();
         let expected: f32 = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
