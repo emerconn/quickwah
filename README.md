@@ -23,20 +23,20 @@
 
 ## Why Quickwah?
 
-- **No GPU required.** Built to fly on modest hardware like a fanless NAS or Raspberry Pi—**under 1 second** end-to-end on a Celeron J4125, and **~0.13s** on a desktop CPU.
+- **No GPU required.** Built to fly on modest hardware like a Raspberry Pi—**under 1 second** end-to-end.
 - **Ridiculously small.** All three AI models fit in a single **86 MB** pull using **~250 MB RAM** total—no multi-GB weights, no Python, no bloat.
 - **100% local & private.** No cloud APIs, no subscriptions, no audio ever leaving your network.
 - **Home Assistant aware.** Automatically syncs your devices and rooms so speech recognition hears your names right and the agent controls your home accurately.
 - **Minutes to set up.** Drop in one Docker Compose service and run the guided Home Assistant wizard—STT, TTS, Conversation Agent, and your Assist pipeline wire themselves up.
 
-## Speed & Size at a Glance
+## Speed & Size (matters)
 
 | Metric | Quickwah (All-in-One) |
 | --- | --- |
 | **Download size** *(all 3 models baked in)* | **85.8 MB** *(100 MB unpacked)* |
 | **Memory usage** | **~250 MB RAM** |
-| **End-to-end response** *(low-power Celeron J4125)* | **~0.9 s** *(speech → action → spoken reply)* |
-| **End-to-end response** *(desktop Ryzen 9 5950X)* | **~0.13 s** *(speech → action → spoken reply)* |
+| **End-to-end response** *(low-power Celeron J4125)* | **~0.9 s** |
+| **End-to-end response** *(desktop Ryzen 9 5950X)* | **~0.13 s** |
 | **Speech-to-Text vs `faster-whisper`** | **7–70× faster** (~0.1 s vs 1–8 s) |
 | **Voice reply generation** | **~0.05–0.4 s** *(24 kHz audio)* |
 
