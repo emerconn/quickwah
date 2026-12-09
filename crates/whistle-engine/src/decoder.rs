@@ -2,14 +2,18 @@
 
 use rayon::prelude::*;
 
+use crate::attn_simd::{
+    attn_scores_i8_1q, attn_scores_i8_4q, attn_weighted_sum_i8_1q, attn_weighted_sum_i8_4q,
+    quantize_symmetric_i8,
+};
 use crate::cact::{CactModel, TEXT_VOCAB_SIZE};
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::{
-    HadaMlpScratch, MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32,
-    engram_hash_row, fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin_fused,
-    mhc_finish, mhc_step_from_raw, mul_sigmoid_slice, qmat_mat, qmat_row_float, qmat_vec,
-    qmat_vec_slice, rms_norm_unscaled, rope_inplace_with_trig, sigmoid, softmax_inplace,
-    zc_rms_norm, zc_rms_norm_inplace,
+    HadaMlpScratch, MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, engram_hash_row,
+    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin_fused, mhc_finish,
+    mhc_step_from_raw, mul_sigmoid_slice, qmat_mat, qmat_row_float, qmat_vec, qmat_vec_slice,
+    rms_norm_unscaled, rope_inplace_with_trig, sigmoid, softmax_inplace, zc_rms_norm,
+    zc_rms_norm_inplace,
 };
 use crate::{MAX_DECODER_LAYERS, MIN_DECODER_LAYERS};
 
@@ -42,10 +46,14 @@ pub enum LogitMode {
 /// Per-layer KV cache and 3-tap causal Q/K/V conv ring buffers for one beam.
 #[derive(Debug, Clone, Default)]
 pub struct LayerBeamCache {
-    /// Cached post-RoPE, fake-quantized keys: `[max_seq_len, num_kv_heads * qk_head_dim]`.
-    pub k: Vec<f32>,
-    /// Cached fake-quantized values: `[max_seq_len, num_kv_heads * v_head_dim]`.
-    pub v: Vec<f32>,
+    /// Cached post-RoPE, symmetric int8 keys: `[max_seq_len, num_kv_heads * qk_head_dim]`.
+    pub k: Vec<i8>,
+    /// Per-head key quantization scales: `[max_seq_len, num_kv_heads]`.
+    pub k_scales: Vec<f32>,
+    /// Cached symmetric int8 values: `[max_seq_len, num_kv_heads * v_head_dim]`.
+    pub v: Vec<i8>,
+    /// Per-head value quantization scales: `[max_seq_len, num_kv_heads]`.
+    pub v_scales: Vec<f32>,
     /// Ring buffer of raw pre-conv Q projections: `[qkv_conv_taps, num_heads * qk_head_dim]`.
     pub raw_q: Vec<f32>,
     /// Ring buffer of raw pre-conv K projections: `[qkv_conv_taps, num_kv_heads * qk_head_dim]`.
@@ -58,16 +66,23 @@ impl LayerBeamCache {
     fn ensure_sized(
         &mut self,
         max_seq_len: usize,
+        num_kv_heads: usize,
         q_stride: usize,
         k_stride: usize,
         v_stride: usize,
         qkv_taps: usize,
     ) {
         if self.k.len() != max_seq_len * k_stride {
-            self.k.resize(max_seq_len * k_stride, 0.0);
+            self.k.resize(max_seq_len * k_stride, 0);
+        }
+        if self.k_scales.len() != max_seq_len * num_kv_heads {
+            self.k_scales.resize(max_seq_len * num_kv_heads, 0.0);
         }
         if self.v.len() != max_seq_len * v_stride {
-            self.v.resize(max_seq_len * v_stride, 0.0);
+            self.v.resize(max_seq_len * v_stride, 0);
+        }
+        if self.v_scales.len() != max_seq_len * num_kv_heads {
+            self.v_scales.resize(max_seq_len * num_kv_heads, 0.0);
         }
         if self.raw_q.len() != qkv_taps * q_stride {
             self.raw_q.resize(qkv_taps * q_stride, 0.0);
@@ -80,11 +95,21 @@ impl LayerBeamCache {
         }
     }
 
-    fn copy_prefix_from(&mut self, src: &Self, steps: usize, k_stride: usize, v_stride: usize) {
+    fn copy_prefix_from(
+        &mut self,
+        src: &Self,
+        steps: usize,
+        num_kv_heads: usize,
+        k_stride: usize,
+        v_stride: usize,
+    ) {
         let k_len = steps * k_stride;
         let v_len = steps * v_stride;
+        let s_len = steps * num_kv_heads;
         self.k[..k_len].copy_from_slice(&src.k[..k_len]);
+        self.k_scales[..s_len].copy_from_slice(&src.k_scales[..s_len]);
         self.v[..v_len].copy_from_slice(&src.v[..v_len]);
+        self.v_scales[..s_len].copy_from_slice(&src.v_scales[..s_len]);
         self.raw_q.copy_from_slice(&src.raw_q);
         self.raw_k.copy_from_slice(&src.raw_k);
         self.raw_v.copy_from_slice(&src.raw_v);
@@ -125,7 +150,14 @@ impl BeamCache {
                 .resize_with(h.num_layers, LayerBeamCache::default);
         }
         for layer in &mut self.layers {
-            layer.ensure_sized(h.max_seq_len, q_stride, k_stride, v_stride, h.qkv_conv_taps);
+            layer.ensure_sized(
+                h.max_seq_len,
+                h.num_kv_heads,
+                q_stride,
+                k_stride,
+                v_stride,
+                h.qkv_conv_taps,
+            );
         }
 
         let engram_ring_len = engram_ring_len(model);
@@ -154,7 +186,13 @@ impl BeamCache {
 
         self.tokens[..steps].copy_from_slice(&src.tokens[..steps]);
         for &l in active_layers {
-            self.layers[l].copy_prefix_from(&src.layers[l], steps, k_stride, v_stride);
+            self.layers[l].copy_prefix_from(
+                &src.layers[l],
+                steps,
+                h.num_kv_heads,
+                k_stride,
+                v_stride,
+            );
         }
         for (site_idx, site) in model.engrams.iter().enumerate() {
             if active_layers.contains(&site.layer) {
@@ -183,6 +221,8 @@ pub struct DecoderScratch {
     pub qv: Vec<f32>,
     pub kv: Vec<f32>,
     pub vv: Vec<f32>,
+    pub q_i8: Vec<i8>,
+    pub q_scales: Vec<f32>,
     pub gate: Vec<f32>,
     pub attn_out: Vec<f32>,
     pub proj_out: Vec<f32>,
@@ -224,6 +264,8 @@ impl DecoderScratch {
         self.qv.resize(q_stride, 0.0);
         self.kv.resize(k_stride, 0.0);
         self.vv.resize(v_stride, 0.0);
+        self.q_i8.resize(q_stride, 0);
+        self.q_scales.resize(h.num_heads, 0.0);
         self.gate.resize(d_model, 0.0);
         self.attn_out.resize(d_model, 0.0);
         self.proj_out.resize(d_model, 0.0);
@@ -273,6 +315,10 @@ pub(crate) struct BatchedDecoderScratch {
     qv: Vec<f32>,
     kv: Vec<f32>,
     vv: Vec<f32>,
+    self_q_i8: Vec<i8>,
+    self_q_scales: Vec<f32>,
+    cross_q_i8: Vec<i8>,
+    cross_q_scales: Vec<f32>,
     attn_out: Vec<f32>,
     proj_out: Vec<f32>,
     mlp_out: Vec<f32>,
@@ -318,6 +364,11 @@ impl BatchedDecoderScratch {
         self.qv.resize(b_cap * q_stride, 0.0);
         self.kv.resize(b_cap * k_stride, 0.0);
         self.vv.resize(b_cap * v_stride, 0.0);
+        self.self_q_i8.resize(q_stride, 0);
+        self.self_q_scales.resize(h.num_heads, 0.0);
+        self.cross_q_i8
+            .resize(h.num_heads * b_cap * h.qk_head_dim, 0);
+        self.cross_q_scales.resize(h.num_heads * b_cap, 0.0);
         self.attn_out.resize(b_cap * d_model, 0.0);
         self.proj_out.resize(b_cap * d_model, 0.0);
         self.mlp_out.resize(b_cap * d_model, 0.0);
@@ -505,9 +556,9 @@ pub(crate) fn decoder_step_batch_prepare_logits(
         batch.ensure_sized(model, b_len);
     }
 
-    let self_score_stride = pos + 1;
-    if batch.self_scores.len() < b_len * self_score_stride {
-        batch.self_scores.resize(b_len * self_score_stride, 0.0);
+    let self_score_stride = 4 * (pos + 1);
+    if batch.self_scores.len() < self_score_stride {
+        batch.self_scores.resize(self_score_stride, 0.0);
     }
     let cross_score_stride = b_len * t_enc;
     if batch.cross_scores.len() < num_heads * cross_score_stride {
@@ -759,42 +810,40 @@ pub(crate) fn decoder_step_batch_prepare_logits(
                 let slice = &mut qv_b[qh * qk_dim..(qh + 1) * qk_dim];
                 zc_rms_norm_inplace(slice, &blk.q_norm);
                 rope_inplace_with_trig(slice, &batch.rope_cos, &batch.rope_sin);
-                fake_quant8(slice);
+                batch.self_q_scales[qh] = quantize_symmetric_i8(
+                    slice,
+                    &mut batch.self_q_i8[qh * qk_dim..(qh + 1) * qk_dim],
+                );
             }
             for kh in 0..num_kv_heads {
                 let k_slice = &mut kv_b[kh * qk_dim..(kh + 1) * qk_dim];
                 zc_rms_norm_inplace(k_slice, &blk.k_norm);
                 rope_inplace_with_trig(k_slice, &batch.rope_cos, &batch.rope_sin);
-                fake_quant8(k_slice);
+                let k_off = pos * k_stride + kh * qk_dim;
+                lcache.k_scales[pos * num_kv_heads + kh] =
+                    quantize_symmetric_i8(k_slice, &mut lcache.k[k_off..k_off + qk_dim]);
 
                 let v_slice = &mut vv_b[kh * v_dim..(kh + 1) * v_dim];
-                fake_quant8(v_slice);
+                let v_off = pos * v_stride + kh * v_dim;
+                lcache.v_scales[pos * num_kv_heads + kh] =
+                    quantize_symmetric_i8(v_slice, &mut lcache.v[v_off..v_off + v_dim]);
             }
-
-            lcache.k[pos * k_stride..(pos + 1) * k_stride].copy_from_slice(kv_b);
-            lcache.v[pos * v_stride..(pos + 1) * v_stride].copy_from_slice(vv_b);
 
             let attn_b = &mut batch.attn_out[b * d_model..(b + 1) * d_model];
-            let scores_b =
-                &mut batch.self_scores[b * self_score_stride..(b + 1) * self_score_stride];
-            attn_b.fill(0.0);
-            for qh in 0..num_heads {
-                let kh = qh / group_rep;
-                let q_head = &qv_b[qh * qk_dim..(qh + 1) * qk_dim];
-                for t in 0..=pos {
-                    let k_head =
-                        &lcache.k[t * k_stride + kh * qk_dim..t * k_stride + (kh + 1) * qk_dim];
-                    scores_b[t] = dot_f32(q_head, k_head) * attn_scale;
-                }
-                softmax_inplace(&mut scores_b[..=pos]);
-                let out_head = &mut attn_b[qh * v_dim..(qh + 1) * v_dim];
-                for t in 0..=pos {
-                    let w = scores_b[t];
-                    let v_head =
-                        &lcache.v[t * v_stride + kh * v_dim..t * v_stride + (kh + 1) * v_dim];
-                    axpy_f32(out_head, v_head, w);
-                }
-            }
+            attend_self_causal(
+                lcache,
+                &batch.self_q_i8,
+                &batch.self_q_scales,
+                num_heads,
+                num_kv_heads,
+                group_rep,
+                qk_dim,
+                v_dim,
+                pos,
+                attn_scale,
+                &mut batch.self_scores[..self_score_stride],
+                attn_b,
+            );
 
             mul_sigmoid_slice(attn_b, &qkvg_b[g_off..g_off + d_model]);
             batch.acts[b].set(attn_b, blk.out_proj.group_size);
@@ -834,17 +883,25 @@ pub(crate) fn decoder_step_batch_prepare_logits(
             for head in 0..num_heads {
                 let slice = &mut qg_b[head * qk_dim..(head + 1) * qk_dim];
                 zc_rms_norm_inplace(slice, &ca.cross_q_norm);
-                fake_quant8(slice);
+                let q_dst_off = (head * b_len + b) * qk_dim;
+                batch.cross_q_scales[head * b_len + b] = quantize_symmetric_i8(
+                    slice,
+                    &mut batch.cross_q_i8[q_dst_off..q_dst_off + qk_dim],
+                );
             }
         }
 
         let cross_keys = &cross.k[l];
+        let cross_key_scales = &cross.k_scales[l];
         let cross_vals = &cross.v[l];
+        let cross_val_scales = &cross.v_scales[l];
         let head_key_stride = t_enc * qk_dim;
         let head_val_stride = t_enc * v_dim;
 
         if t_enc > 0 {
-            let cross_qg_ref = &batch.cross_qg[..b_len * cross_qg_stride];
+            let cross_q_i8_ref = &batch.cross_q_i8[..num_heads * b_len * qk_dim];
+            let cross_q_scales_ref = &batch.cross_q_scales[..num_heads * b_len];
+            let head_q_stride = b_len * qk_dim;
             if use_parallel && t_enc * b_len >= 64 {
                 batch.cross_scores[..num_heads * cross_score_stride]
                     .par_chunks_mut(cross_score_stride)
@@ -855,16 +912,17 @@ pub(crate) fn decoder_step_batch_prepare_logits(
                     .enumerate()
                     .for_each(|(head, (head_scores, head_out))| {
                         run_cross_attention_head_batch(
-                            head,
                             b_len,
                             t_enc,
                             qk_dim,
                             v_dim,
-                            cross_qg_stride,
                             attn_scale,
-                            cross_qg_ref,
+                            &cross_q_i8_ref[head * head_q_stride..(head + 1) * head_q_stride],
+                            &cross_q_scales_ref[head * b_len..(head + 1) * b_len],
                             &cross_keys[head * head_key_stride..(head + 1) * head_key_stride],
+                            &cross_key_scales[head * t_enc..(head + 1) * t_enc],
                             &cross_vals[head * head_val_stride..(head + 1) * head_val_stride],
+                            &cross_val_scales[head * t_enc..(head + 1) * t_enc],
                             head_scores,
                             head_out,
                         );
@@ -876,16 +934,17 @@ pub(crate) fn decoder_step_batch_prepare_logits(
                     let head_out = &mut batch.cross_attn_head_out
                         [head * cross_out_stride..(head + 1) * cross_out_stride];
                     run_cross_attention_head_batch(
-                        head,
                         b_len,
                         t_enc,
                         qk_dim,
                         v_dim,
-                        cross_qg_stride,
                         attn_scale,
-                        cross_qg_ref,
+                        &cross_q_i8_ref[head * head_q_stride..(head + 1) * head_q_stride],
+                        &cross_q_scales_ref[head * b_len..(head + 1) * b_len],
                         &cross_keys[head * head_key_stride..(head + 1) * head_key_stride],
+                        &cross_key_scales[head * t_enc..(head + 1) * t_enc],
                         &cross_vals[head * head_val_stride..(head + 1) * head_val_stride],
+                        &cross_val_scales[head * t_enc..(head + 1) * t_enc],
                         head_scores,
                         head_out,
                     );
@@ -995,42 +1054,209 @@ pub(crate) fn decoder_step_batch_prepare_logits(
     }
 }
 
-/// Sweeps `k_head_all` and `v_head_all` once across all `b_len` beams for a single cross-attention
-/// head, producing bit-exact results relative to `b_len` independent single-beam passes.
+/// Computes causal GQA self-attention (grouped 4:1 when `group_rep == 4`) over symmetric int8
+/// KV cache entries, producing bit-exact results across single-beam and batched-beam paths.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn attend_self_causal(
+    lcache: &LayerBeamCache,
+    q_i8: &[i8],
+    q_scales: &[f32],
+    num_heads: usize,
+    num_kv_heads: usize,
+    group_rep: usize,
+    qk_dim: usize,
+    v_dim: usize,
+    pos: usize,
+    attn_scale: f32,
+    scores: &mut [f32],
+    attn_out: &mut [f32],
+) {
+    let k_stride = num_kv_heads * qk_dim;
+    let v_stride = num_kv_heads * v_dim;
+    let seq_len = pos + 1;
+
+    if group_rep == 4 {
+        let q_group_stride = 4 * qk_dim;
+        let out_group_stride = 4 * v_dim;
+        let (s0, rest) = scores[..4 * seq_len].split_at_mut(seq_len);
+        let (s1, rest) = rest.split_at_mut(seq_len);
+        let (s2, s3) = rest.split_at_mut(seq_len);
+
+        for kh in 0..num_kv_heads {
+            let q4 = &q_i8[kh * q_group_stride..(kh + 1) * q_group_stride];
+            let qs_base = kh * 4;
+            let q_scale_attn = [
+                q_scales[qs_base] * attn_scale,
+                q_scales[qs_base + 1] * attn_scale,
+                q_scales[qs_base + 2] * attn_scale,
+                q_scales[qs_base + 3] * attn_scale,
+            ];
+
+            attn_scores_i8_4q(
+                q4,
+                q_scale_attn,
+                &lcache.k[kh * qk_dim..],
+                k_stride,
+                &lcache.k_scales[kh..],
+                num_kv_heads,
+                seq_len,
+                qk_dim,
+                s0,
+                s1,
+                s2,
+                s3,
+            );
+
+            softmax_inplace(s0);
+            softmax_inplace(s1);
+            softmax_inplace(s2);
+            softmax_inplace(s3);
+
+            let out_group = &mut attn_out[kh * out_group_stride..(kh + 1) * out_group_stride];
+            attn_weighted_sum_i8_4q(
+                out_group,
+                &lcache.v[kh * v_dim..],
+                v_stride,
+                &lcache.v_scales[kh..],
+                num_kv_heads,
+                s0,
+                s1,
+                s2,
+                s3,
+                seq_len,
+                v_dim,
+            );
+        }
+        return;
+    }
+
+    let sc = &mut scores[..seq_len];
+    for qh in 0..num_heads {
+        let kh = qh / group_rep;
+        let q_head = &q_i8[qh * qk_dim..(qh + 1) * qk_dim];
+        let q_scale_attn = q_scales[qh] * attn_scale;
+        attn_scores_i8_1q(
+            q_head,
+            q_scale_attn,
+            &lcache.k[kh * qk_dim..],
+            k_stride,
+            &lcache.k_scales[kh..],
+            num_kv_heads,
+            seq_len,
+            qk_dim,
+            sc,
+        );
+        softmax_inplace(sc);
+        let out_head = &mut attn_out[qh * v_dim..(qh + 1) * v_dim];
+        attn_weighted_sum_i8_1q(
+            out_head,
+            &lcache.v[kh * v_dim..],
+            v_stride,
+            &lcache.v_scales[kh..],
+            num_kv_heads,
+            sc,
+            seq_len,
+            v_dim,
+        );
+    }
+}
+
+/// Sweeps int8 `k_head_all` and `v_head_all` once across all `b_len` beams for a single
+/// cross-attention head (grouping 4 beams at a time via `dot_i8_i8_4q` / `axpy_f32_i8_4q`),
+/// producing bit-exact results relative to `b_len` independent single-beam passes.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn run_cross_attention_head_batch(
-    head: usize,
     b_len: usize,
     t_enc: usize,
     qk_dim: usize,
     v_dim: usize,
-    cross_qg_stride: usize,
     attn_scale: f32,
-    cross_qg: &[f32],
-    k_head_all: &[f32],
-    v_head_all: &[f32],
+    q_head_beams: &[i8],
+    q_scales_beams: &[f32],
+    k_head_all: &[i8],
+    k_scales_all: &[f32],
+    v_head_all: &[i8],
+    v_scales_all: &[f32],
     head_scores: &mut [f32],
     head_out: &mut [f32],
 ) {
-    let head_q_off = head * qk_dim;
-    for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
-        for b in 0..b_len {
-            let q_base = b * cross_qg_stride + head_q_off;
-            let q_head = &cross_qg[q_base..q_base + qk_dim];
-            head_scores[b * t_enc + t] = dot_f32(q_head, k_frame) * attn_scale;
-        }
+    let mut b_base = 0usize;
+    while b_base + 4 <= b_len {
+        let q4 = &q_head_beams[b_base * qk_dim..(b_base + 4) * qk_dim];
+        let q_scale_attn = [
+            q_scales_beams[b_base] * attn_scale,
+            q_scales_beams[b_base + 1] * attn_scale,
+            q_scales_beams[b_base + 2] * attn_scale,
+            q_scales_beams[b_base + 3] * attn_scale,
+        ];
+        let (s0, rest) = head_scores[b_base * t_enc..(b_base + 4) * t_enc].split_at_mut(t_enc);
+        let (s1, rest) = rest.split_at_mut(t_enc);
+        let (s2, s3) = rest.split_at_mut(t_enc);
+        attn_scores_i8_4q(
+            q4,
+            q_scale_attn,
+            k_head_all,
+            qk_dim,
+            k_scales_all,
+            1,
+            t_enc,
+            qk_dim,
+            s0,
+            s1,
+            s2,
+            s3,
+        );
+        b_base += 4;
     }
+    for b in b_base..b_len {
+        let q_head = &q_head_beams[b * qk_dim..(b + 1) * qk_dim];
+        let q_scale_attn = q_scales_beams[b] * attn_scale;
+        let sb = &mut head_scores[b * t_enc..(b + 1) * t_enc];
+        attn_scores_i8_1q(
+            q_head,
+            q_scale_attn,
+            k_head_all,
+            qk_dim,
+            k_scales_all,
+            1,
+            t_enc,
+            qk_dim,
+            sb,
+        );
+    }
+
     for b in 0..b_len {
         softmax_inplace(&mut head_scores[b * t_enc..(b + 1) * t_enc]);
     }
-    head_out.fill(0.0);
-    for (t, v_frame) in v_head_all.chunks_exact(v_dim).enumerate() {
-        for b in 0..b_len {
-            let w = head_scores[b * t_enc + t];
-            let out_b = &mut head_out[b * v_dim..(b + 1) * v_dim];
-            axpy_f32(out_b, v_frame, w);
-        }
+
+    let mut b_base = 0usize;
+    while b_base + 4 <= b_len {
+        let out4 = &mut head_out[b_base * v_dim..(b_base + 4) * v_dim];
+        let s0 = &head_scores[b_base * t_enc..(b_base + 1) * t_enc];
+        let s1 = &head_scores[(b_base + 1) * t_enc..(b_base + 2) * t_enc];
+        let s2 = &head_scores[(b_base + 2) * t_enc..(b_base + 3) * t_enc];
+        let s3 = &head_scores[(b_base + 3) * t_enc..(b_base + 4) * t_enc];
+        attn_weighted_sum_i8_4q(
+            out4,
+            v_head_all,
+            v_dim,
+            v_scales_all,
+            1,
+            s0,
+            s1,
+            s2,
+            s3,
+            t_enc,
+            v_dim,
+        );
+        b_base += 4;
+    }
+    for b in b_base..b_len {
+        let out_b = &mut head_out[b * v_dim..(b + 1) * v_dim];
+        let sb = &head_scores[b * t_enc..(b + 1) * t_enc];
+        attn_weighted_sum_i8_1q(out_b, v_head_all, v_dim, v_scales_all, 1, sb, t_enc, v_dim);
     }
 }
 
@@ -1093,7 +1319,7 @@ fn decoder_step_inner(
     debug_assert!(pos < h.max_seq_len);
     cache.tokens[pos] = token;
 
-    let min_scores = (pos + 1).max(t_enc);
+    let min_scores = (4 * (pos + 1)).max(t_enc);
     if ws.scores.len() < min_scores {
         ws.scores.resize(min_scores, 0.0);
     }
@@ -1281,38 +1507,37 @@ fn decoder_step_inner(
             let slice = &mut ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
             zc_rms_norm_inplace(slice, &blk.q_norm);
             rope_inplace_with_trig(slice, &ws.rope_cos, &ws.rope_sin);
-            fake_quant8(slice);
+            ws.q_scales[qh] =
+                quantize_symmetric_i8(slice, &mut ws.q_i8[qh * qk_dim..(qh + 1) * qk_dim]);
         }
         for kh in 0..num_kv_heads {
             let k_slice = &mut ws.kv[kh * qk_dim..(kh + 1) * qk_dim];
             zc_rms_norm_inplace(k_slice, &blk.k_norm);
             rope_inplace_with_trig(k_slice, &ws.rope_cos, &ws.rope_sin);
-            fake_quant8(k_slice);
+            let k_off = pos * k_stride + kh * qk_dim;
+            lcache.k_scales[pos * num_kv_heads + kh] =
+                quantize_symmetric_i8(k_slice, &mut lcache.k[k_off..k_off + qk_dim]);
 
             let v_slice = &mut ws.vv[kh * v_dim..(kh + 1) * v_dim];
-            fake_quant8(v_slice);
+            let v_off = pos * v_stride + kh * v_dim;
+            lcache.v_scales[pos * num_kv_heads + kh] =
+                quantize_symmetric_i8(v_slice, &mut lcache.v[v_off..v_off + v_dim]);
         }
 
-        lcache.k[pos * k_stride..(pos + 1) * k_stride].copy_from_slice(&ws.kv);
-        lcache.v[pos * v_stride..(pos + 1) * v_stride].copy_from_slice(&ws.vv);
-
-        ws.attn_out.fill(0.0);
-        for qh in 0..num_heads {
-            let kh = qh / group_rep;
-            let q_head = &ws.qv[qh * qk_dim..(qh + 1) * qk_dim];
-            for t in 0..=pos {
-                let k_head =
-                    &lcache.k[t * k_stride + kh * qk_dim..t * k_stride + (kh + 1) * qk_dim];
-                ws.scores[t] = dot_f32(q_head, k_head) * attn_scale;
-            }
-            softmax_inplace(&mut ws.scores[..=pos]);
-            let out_head = &mut ws.attn_out[qh * v_dim..(qh + 1) * v_dim];
-            for t in 0..=pos {
-                let w = ws.scores[t];
-                let v_head = &lcache.v[t * v_stride + kh * v_dim..t * v_stride + (kh + 1) * v_dim];
-                axpy_f32(out_head, v_head, w);
-            }
-        }
+        attend_self_causal(
+            lcache,
+            &ws.q_i8,
+            &ws.q_scales,
+            num_heads,
+            num_kv_heads,
+            group_rep,
+            qk_dim,
+            v_dim,
+            pos,
+            attn_scale,
+            &mut ws.scores,
+            &mut ws.attn_out,
+        );
 
         mul_sigmoid_slice(&mut ws.attn_out, &ws.qkvg[g_off..g_off + d_model]);
         ws.quant.set(&ws.attn_out, blk.out_proj.group_size);
@@ -1329,31 +1554,52 @@ fn decoder_step_inner(
         for head in 0..num_heads {
             let slice = &mut ws.cross_qg[head * qk_dim..(head + 1) * qk_dim];
             zc_rms_norm_inplace(slice, &ca.cross_q_norm);
-            fake_quant8(slice);
+            ws.q_scales[head] =
+                quantize_symmetric_i8(slice, &mut ws.q_i8[head * qk_dim..(head + 1) * qk_dim]);
         }
 
         let cross_keys = &cross.k[l];
+        let cross_key_scales = &cross.k_scales[l];
         let cross_vals = &cross.v[l];
+        let cross_val_scales = &cross.v_scales[l];
         let head_key_stride = t_enc * qk_dim;
         let head_val_stride = t_enc * v_dim;
 
-        ws.attn_out.fill(0.0);
-        for head in 0..num_heads {
-            let q_head = &ws.cross_qg[head * qk_dim..(head + 1) * qk_dim];
-            let k_base = head * head_key_stride;
-            let k_head_all = &cross_keys[k_base..k_base + head_key_stride];
-            for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
-                ws.scores[t] = dot_f32(q_head, k_frame) * attn_scale;
-            }
-            softmax_inplace(&mut ws.scores[..t_enc]);
-            let out_head = &mut ws.attn_out[head * v_dim..(head + 1) * v_dim];
-            let v_base = head * head_val_stride;
-            let v_head_all = &cross_vals[v_base..v_base + head_val_stride];
-            for (&w, v_frame) in ws.scores[..t_enc]
-                .iter()
-                .zip(v_head_all.chunks_exact(v_dim))
-            {
-                axpy_f32(out_head, v_frame, w);
+        if t_enc == 0 {
+            ws.attn_out.fill(0.0);
+        } else {
+            for head in 0..num_heads {
+                let q_head = &ws.q_i8[head * qk_dim..(head + 1) * qk_dim];
+                let q_scale_attn = ws.q_scales[head] * attn_scale;
+                let k_base = head * head_key_stride;
+                let k_head_all = &cross_keys[k_base..k_base + head_key_stride];
+                let k_scales_head = &cross_key_scales[head * t_enc..(head + 1) * t_enc];
+                attn_scores_i8_1q(
+                    q_head,
+                    q_scale_attn,
+                    k_head_all,
+                    qk_dim,
+                    k_scales_head,
+                    1,
+                    t_enc,
+                    qk_dim,
+                    &mut ws.scores[..t_enc],
+                );
+                softmax_inplace(&mut ws.scores[..t_enc]);
+                let out_head = &mut ws.attn_out[head * v_dim..(head + 1) * v_dim];
+                let v_base = head * head_val_stride;
+                let v_head_all = &cross_vals[v_base..v_base + head_val_stride];
+                let v_scales_head = &cross_val_scales[head * t_enc..(head + 1) * t_enc];
+                attn_weighted_sum_i8_1q(
+                    out_head,
+                    v_head_all,
+                    v_dim,
+                    v_scales_head,
+                    1,
+                    &ws.scores[..t_enc],
+                    t_enc,
+                    v_dim,
+                );
             }
         }
 
@@ -1446,6 +1692,7 @@ fn apply_ring_taps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::dot_f32;
 
     #[test]
     fn ladder_depth_selection_matches_spec() {
@@ -1542,27 +1789,51 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cross_attention_head_batch_matches_single_beam_bit_exact() {
         let num_heads = 8usize;
         let t_enc = 37usize;
         let qk_dim = 48usize;
         let v_dim = 64usize;
-        let d_model = num_heads * v_dim;
-        let q_stride = num_heads * qk_dim;
-        let cross_qg_stride = q_stride + d_model;
         let attn_scale = 1.0 / (qk_dim as f32).sqrt();
 
-        let k_head_major: Vec<f32> = (0..num_heads * t_enc * qk_dim)
-            .map(|i| ((i as f32) * 0.073).cos() * 0.4)
-            .collect();
-        let v_head_major: Vec<f32> = (0..num_heads * t_enc * v_dim)
-            .map(|i| ((i as f32) * 0.051).sin() * 0.6)
-            .collect();
+        let mut k_head_major = vec![0i8; num_heads * t_enc * qk_dim];
+        let mut k_scales_major = vec![0.0f32; num_heads * t_enc];
+        let mut v_head_major = vec![0i8; num_heads * t_enc * v_dim];
+        let mut v_scales_major = vec![0.0f32; num_heads * t_enc];
+        for h in 0..num_heads {
+            for t in 0..t_enc {
+                let k_f32: Vec<f32> = (0..qk_dim)
+                    .map(|i| (((h * t_enc + t) * qk_dim + i) as f32 * 0.073).cos() * 0.4)
+                    .collect();
+                let k_off = (h * t_enc + t) * qk_dim;
+                k_scales_major[h * t_enc + t] =
+                    quantize_symmetric_i8(&k_f32, &mut k_head_major[k_off..k_off + qk_dim]);
+
+                let v_f32: Vec<f32> = (0..v_dim)
+                    .map(|i| (((h * t_enc + t) * v_dim + i) as f32 * 0.051).sin() * 0.6)
+                    .collect();
+                let v_off = (h * t_enc + t) * v_dim;
+                v_scales_major[h * t_enc + t] =
+                    quantize_symmetric_i8(&v_f32, &mut v_head_major[v_off..v_off + v_dim]);
+            }
+        }
 
         for b_len in 1..=5 {
-            let cross_qg: Vec<f32> = (0..b_len * cross_qg_stride)
-                .map(|i| ((i as f32) * 0.137 + 0.25).sin() * 0.5)
-                .collect();
+            let mut q_head_major = vec![0i8; num_heads * b_len * qk_dim];
+            let mut q_scales_major = vec![0.0f32; num_heads * b_len];
+            for h in 0..num_heads {
+                for b in 0..b_len {
+                    let q_f32: Vec<f32> = (0..qk_dim)
+                        .map(|i| {
+                            (((b * num_heads + h) * qk_dim + i) as f32 * 0.137 + 0.25).sin() * 0.5
+                        })
+                        .collect();
+                    let q_off = (h * b_len + b) * qk_dim;
+                    q_scales_major[h * b_len + b] =
+                        quantize_symmetric_i8(&q_f32, &mut q_head_major[q_off..q_off + qk_dim]);
+                }
+            }
 
             let mut head_scores = vec![0.0f32; b_len * t_enc];
             let mut head_out = vec![0.0f32; b_len * v_dim];
@@ -1570,34 +1841,55 @@ mod tests {
             let mut ref_out = vec![0.0f32; v_dim];
 
             for head in 0..num_heads {
+                let q_head_beams =
+                    &q_head_major[head * b_len * qk_dim..(head + 1) * b_len * qk_dim];
+                let q_scales_beams = &q_scales_major[head * b_len..(head + 1) * b_len];
                 let k_head_all = &k_head_major[head * t_enc * qk_dim..(head + 1) * t_enc * qk_dim];
+                let k_scales_all = &k_scales_major[head * t_enc..(head + 1) * t_enc];
                 let v_head_all = &v_head_major[head * t_enc * v_dim..(head + 1) * t_enc * v_dim];
+                let v_scales_all = &v_scales_major[head * t_enc..(head + 1) * t_enc];
+
                 run_cross_attention_head_batch(
-                    head,
                     b_len,
                     t_enc,
                     qk_dim,
                     v_dim,
-                    cross_qg_stride,
                     attn_scale,
-                    &cross_qg,
+                    q_head_beams,
+                    q_scales_beams,
                     k_head_all,
+                    k_scales_all,
                     v_head_all,
+                    v_scales_all,
                     &mut head_scores,
                     &mut head_out,
                 );
 
                 for b in 0..b_len {
-                    let q_head = &cross_qg[b * cross_qg_stride + head * qk_dim
-                        ..b * cross_qg_stride + (head + 1) * qk_dim];
-                    for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
-                        ref_scores[t] = dot_f32(q_head, k_frame) * attn_scale;
-                    }
+                    let q_head = &q_head_beams[b * qk_dim..(b + 1) * qk_dim];
+                    let q_scale_attn = q_scales_beams[b] * attn_scale;
+                    attn_scores_i8_1q(
+                        q_head,
+                        q_scale_attn,
+                        k_head_all,
+                        qk_dim,
+                        k_scales_all,
+                        1,
+                        t_enc,
+                        qk_dim,
+                        &mut ref_scores,
+                    );
                     softmax_inplace(&mut ref_scores);
-                    ref_out.fill(0.0);
-                    for (&w, v_frame) in ref_scores.iter().zip(v_head_all.chunks_exact(v_dim)) {
-                        axpy_f32(&mut ref_out, v_frame, w);
-                    }
+                    attn_weighted_sum_i8_1q(
+                        &mut ref_out,
+                        v_head_all,
+                        v_dim,
+                        v_scales_all,
+                        1,
+                        &ref_scores,
+                        t_enc,
+                        v_dim,
+                    );
                     let got = &head_out[b * v_dim..(b + 1) * v_dim];
                     for (i, (&g, &r)) in got.iter().zip(ref_out.iter()).enumerate() {
                         assert_eq!(
@@ -1609,6 +1901,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn self_attention_4q_int8_matches_fake_quant8_f32_reference() {
+        let num_heads = 8usize;
+        let num_kv_heads = 2usize;
+        let group_rep = num_heads / num_kv_heads;
+        let qk_dim = 48usize;
+        let v_dim = 64usize;
+        let seq_len = 25usize;
+        let k_stride = num_kv_heads * qk_dim;
+        let v_stride = num_kv_heads * v_dim;
+        let attn_scale = 1.0 / (qk_dim as f32).sqrt();
+
+        let mut lcache = LayerBeamCache::default();
+        lcache.ensure_sized(
+            seq_len,
+            num_kv_heads,
+            num_heads * qk_dim,
+            k_stride,
+            v_stride,
+            3,
+        );
+
+        let mut k_f32 = vec![0.0f32; seq_len * k_stride];
+        let mut v_f32 = vec![0.0f32; seq_len * v_stride];
+        for t in 0..seq_len {
+            for kh in 0..num_kv_heads {
+                let k_off = t * k_stride + kh * qk_dim;
+                for i in 0..qk_dim {
+                    k_f32[k_off + i] = ((t * 19 + kh * 7 + i) as f32 * 0.113).sin() * 0.8;
+                }
+                lcache.k_scales[t * num_kv_heads + kh] = quantize_symmetric_i8(
+                    &k_f32[k_off..k_off + qk_dim],
+                    &mut lcache.k[k_off..k_off + qk_dim],
+                );
+                fake_quant8(&mut k_f32[k_off..k_off + qk_dim]);
+
+                let v_off = t * v_stride + kh * v_dim;
+                for i in 0..v_dim {
+                    v_f32[v_off + i] = ((t * 23 + kh * 11 + i) as f32 * 0.089).cos() * 0.9;
+                }
+                lcache.v_scales[t * num_kv_heads + kh] = quantize_symmetric_i8(
+                    &v_f32[v_off..v_off + v_dim],
+                    &mut lcache.v[v_off..v_off + v_dim],
+                );
+                fake_quant8(&mut v_f32[v_off..v_off + v_dim]);
+            }
+        }
+
+        let mut q_f32: Vec<f32> = (0..num_heads * qk_dim)
+            .map(|i| ((i as f32) * 0.173 + 0.4).sin() * 0.7)
+            .collect();
+        let mut q_i8 = vec![0i8; num_heads * qk_dim];
+        let mut q_scales = vec![0.0f32; num_heads];
+        for qh in 0..num_heads {
+            let sl = &mut q_f32[qh * qk_dim..(qh + 1) * qk_dim];
+            q_scales[qh] = quantize_symmetric_i8(sl, &mut q_i8[qh * qk_dim..(qh + 1) * qk_dim]);
+            fake_quant8(sl);
+        }
+
+        let mut scores_4q = vec![0.0f32; 4 * seq_len];
+        let mut out_4q = vec![0.0f32; num_heads * v_dim];
+        let mut out_ref = vec![0.0f32; num_heads * v_dim];
+        let mut scores_ref = vec![0.0f32; seq_len];
+
+        for pos in [0usize, 1, 7, 24] {
+            attend_self_causal(
+                &lcache,
+                &q_i8,
+                &q_scales,
+                num_heads,
+                num_kv_heads,
+                group_rep,
+                qk_dim,
+                v_dim,
+                pos,
+                attn_scale,
+                &mut scores_4q,
+                &mut out_4q,
+            );
+
+            // Reference fake_quant8 f32 attention.
+            out_ref.fill(0.0);
+            for qh in 0..num_heads {
+                let kh = qh / group_rep;
+                let qh_f = &q_f32[qh * qk_dim..(qh + 1) * qk_dim];
+                for t in 0..=pos {
+                    let kh_f = &k_f32[t * k_stride + kh * qk_dim..t * k_stride + (kh + 1) * qk_dim];
+                    scores_ref[t] = dot_f32(qh_f, kh_f) * attn_scale;
+                }
+                softmax_inplace(&mut scores_ref[..=pos]);
+                let oh = &mut out_ref[qh * v_dim..(qh + 1) * v_dim];
+                for t in 0..=pos {
+                    let vh_f = &v_f32[t * v_stride + kh * v_dim..t * v_stride + (kh + 1) * v_dim];
+                    axpy_f32(oh, vh_f, scores_ref[t]);
+                }
+            }
+
+            let max_diff = out_4q
+                .iter()
+                .zip(out_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "pos={pos}: 4:1 GQA int8 vs fake_quant8 f32 max_diff={max_diff}"
+            );
+        }
+
+        // Verify copy_prefix_from preserves int8 K/V and scales.
+        let mut cloned = LayerBeamCache::default();
+        cloned.ensure_sized(
+            seq_len,
+            num_kv_heads,
+            num_heads * qk_dim,
+            k_stride,
+            v_stride,
+            3,
+        );
+        cloned.copy_prefix_from(&lcache, 10, num_kv_heads, k_stride, v_stride);
+        assert_eq!(cloned.k[..10 * k_stride], lcache.k[..10 * k_stride]);
+        assert_eq!(
+            cloned.k_scales[..10 * num_kv_heads],
+            lcache.k_scales[..10 * num_kv_heads]
+        );
+        assert_eq!(cloned.v[..10 * v_stride], lcache.v[..10 * v_stride]);
+        assert_eq!(
+            cloned.v_scales[..10 * num_kv_heads],
+            lcache.v_scales[..10 * num_kv_heads]
+        );
     }
 
     #[test]
@@ -1629,19 +2053,34 @@ mod tests {
         let t_enc = 37usize;
         let k_len = h.num_heads * t_enc * h.qk_head_dim;
         let v_len = h.num_heads * t_enc * h.v_head_dim;
+        let scale_len = h.num_heads * t_enc;
         let cross = CrossAttentionCache {
             frames: t_enc,
             k: (0..h.num_layers)
                 .map(|l| {
                     (0..k_len)
-                        .map(|i| (((l * 997 + i) as f32) * 0.031).sin() * 0.25)
+                        .map(|i| (i32::try_from((l * 997 + i) % 255).unwrap() - 127) as i8)
+                        .collect()
+                })
+                .collect(),
+            k_scales: (0..h.num_layers)
+                .map(|l| {
+                    (0..scale_len)
+                        .map(|i| 0.002 + (((l * 31 + i) % 17) as f32) * 0.0005)
                         .collect()
                 })
                 .collect(),
             v: (0..h.num_layers)
                 .map(|l| {
                     (0..v_len)
-                        .map(|i| (((l * 613 + i) as f32) * 0.029).cos() * 0.25)
+                        .map(|i| (i32::try_from((l * 613 + i) % 255).unwrap() - 127) as i8)
+                        .collect()
+                })
+                .collect(),
+            v_scales: (0..h.num_layers)
+                .map(|l| {
+                    (0..scale_len)
+                        .map(|i| 0.002 + (((l * 29 + i) % 19) as f32) * 0.0004)
                         .collect()
                 })
                 .collect(),
@@ -1733,8 +2172,18 @@ mod tests {
                                 "depth={depth} b_len={b_len} pos={pos} beam={b} layer={l} k mismatch"
                             );
                             assert_eq!(
+                                batch_caches[b].layers[l].k_scales,
+                                ref_caches[b].layers[l].k_scales,
+                                "depth={depth} b_len={b_len} pos={pos} beam={b} layer={l} k_scales mismatch"
+                            );
+                            assert_eq!(
                                 batch_caches[b].layers[l].v, ref_caches[b].layers[l].v,
                                 "depth={depth} b_len={b_len} pos={pos} beam={b} layer={l} v mismatch"
+                            );
+                            assert_eq!(
+                                batch_caches[b].layers[l].v_scales,
+                                ref_caches[b].layers[l].v_scales,
+                                "depth={depth} b_len={b_len} pos={pos} beam={b} layer={l} v_scales mismatch"
                             );
                         }
                     }

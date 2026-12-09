@@ -2,6 +2,7 @@
 //!
 //! This crate intentionally has no async runtime, no networking, and no C/C++ FFI.
 
+pub(crate) mod attn_simd;
 pub mod audio;
 pub mod beam;
 pub mod cact;

@@ -189,9 +189,11 @@ fn encoder_embed_parity_against_golden_fixtures() {
     assert_eq!(cache.k.len(), 8);
     assert_eq!(cache.v.len(), 8);
     assert_eq!(cache.k[0].len(), 47 * 384);
+    assert_eq!(cache.k_scales[0].len(), 47 * 8);
     assert_eq!(cache.v[0].len(), 47 * 512);
-    assert!(cache.k[0].iter().all(|v| v.is_finite()));
-    assert!(cache.v[0].iter().all(|v| v.is_finite()));
+    assert_eq!(cache.v_scales[0].len(), 47 * 8);
+    assert!(cache.k_scales[0].iter().all(|v| v.is_finite()));
+    assert!(cache.v_scales[0].iter().all(|v| v.is_finite()));
 }
 
 #[test]
@@ -254,18 +256,34 @@ fn encoder_and_cross_attention_serial_vs_parallel_bit_exact_parity() {
 
         assert_eq!(cross_1t.frames, cross_8t.frames);
         for l in 0..cross_1t.k.len() {
-            for (i, (&a, &b)) in cross_1t.k[l].iter().zip(cross_8t.k[l].iter()).enumerate() {
+            assert_eq!(
+                cross_1t.k[l], cross_8t.k[l],
+                "{wav_name}: cross K int8 mismatch layer={l}"
+            );
+            for (i, (&a, &b)) in cross_1t.k_scales[l]
+                .iter()
+                .zip(cross_8t.k_scales[l].iter())
+                .enumerate()
+            {
                 assert_eq!(
                     a.to_bits(),
                     b.to_bits(),
-                    "{wav_name}: cross K bit mismatch layer={l} idx={i}: 1T={a}, 8T={b}"
+                    "{wav_name}: cross K scale mismatch layer={l} idx={i}: 1T={a}, 8T={b}"
                 );
             }
-            for (i, (&a, &b)) in cross_1t.v[l].iter().zip(cross_8t.v[l].iter()).enumerate() {
+            assert_eq!(
+                cross_1t.v[l], cross_8t.v[l],
+                "{wav_name}: cross V int8 mismatch layer={l}"
+            );
+            for (i, (&a, &b)) in cross_1t.v_scales[l]
+                .iter()
+                .zip(cross_8t.v_scales[l].iter())
+                .enumerate()
+            {
                 assert_eq!(
                     a.to_bits(),
                     b.to_bits(),
-                    "{wav_name}: cross V bit mismatch layer={l} idx={i}: 1T={a}, 8T={b}"
+                    "{wav_name}: cross V scale mismatch layer={l} idx={i}: 1T={a}, 8T={b}"
                 );
             }
         }

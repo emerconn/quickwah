@@ -422,11 +422,7 @@ impl StreamSession {
                 .max_window_samples
                 .saturating_sub(self.window_buf.len());
             let take = (samples.len() - offset).min(space);
-            self.window_buf.extend(
-                samples[offset..offset + take]
-                    .iter()
-                    .map(|&s| f32::from(s) / 32768.0),
-            );
+            audio::extend_pcm_i16_as_f32(&samples[offset..offset + take], &mut self.window_buf);
             self.record_appended_samples(take);
             offset += take;
         }
@@ -504,8 +500,7 @@ impl StreamSession {
         let mut deltas = Vec::new();
         if let Err(err) = self.flush_overflow_into_window(Some(&mut deltas), cancel) {
             if matches!(err, WhistleError::Cancelled) {
-                self.overflow_buf
-                    .extend(samples.iter().map(|&s| f32::from(s) / 32768.0));
+                audio::extend_pcm_i16_as_f32(samples, &mut self.overflow_buf);
             }
             return Err(err);
         }
@@ -516,11 +511,7 @@ impl StreamSession {
                 .max_window_samples
                 .saturating_sub(self.window_buf.len());
             let take = (samples.len() - offset).min(space);
-            self.window_buf.extend(
-                samples[offset..offset + take]
-                    .iter()
-                    .map(|&s| f32::from(s) / 32768.0),
-            );
+            audio::extend_pcm_i16_as_f32(&samples[offset..offset + take], &mut self.window_buf);
             self.record_appended_samples(take);
             offset += take;
 
@@ -531,8 +522,7 @@ impl StreamSession {
             };
             if let Err(err) = self.maybe_step_or_roll(&mut deltas, cancel, pass_upgrade) {
                 if matches!(err, WhistleError::Cancelled) && offset < samples.len() {
-                    self.overflow_buf
-                        .extend(samples[offset..].iter().map(|&s| f32::from(s) / 32768.0));
+                    audio::extend_pcm_i16_as_f32(&samples[offset..], &mut self.overflow_buf);
                 }
                 return Err(err);
             }

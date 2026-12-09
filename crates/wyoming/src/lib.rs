@@ -13,6 +13,6 @@ pub use protocol::{
 };
 pub use server::{run_tcp_server, wait_for_shutdown_signal};
 pub use wire::{
-    MAX_DATA_LENGTH, MAX_HEADER_LINE_BYTES, MAX_PAYLOAD_LENGTH, WyomingEvent, parse_wyoming_uri,
-    read_event, write_event,
+    MAX_DATA_LENGTH, MAX_HEADER_LINE_BYTES, MAX_PAYLOAD_LENGTH, WyomingEvent, WyomingEventHeader,
+    parse_wyoming_uri, read_event, read_event_into, write_event,
 };

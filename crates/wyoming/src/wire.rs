@@ -1,4 +1,4 @@
-//! Wyoming wire framing (`read_event` / `write_event`) and `tcp://` URI parsing.
+//! Wyoming wire framing (`read_event` / `read_event_into` / `write_event`) and `tcp://` URI parsing.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,33 @@ pub const MAX_DATA_LENGTH: usize = 1024 * 1024;
 
 /// Maximum allowed `payload_length` for a single Wyoming event (16 MiB).
 pub const MAX_PAYLOAD_LENGTH: usize = 16 * 1024 * 1024;
+
+/// Wyoming protocol event metadata without an owned binary payload.
+///
+/// Returned by [`read_event_into`] so callers can reuse a single scratch `Vec<u8>`
+/// payload buffer across events without per-packet heap allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WyomingEventHeader {
+    /// Event type name (e.g. `"describe"`, `"info"`, `"audio-chunk"`, `"transcript"`, `"synthesize"`).
+    pub event_type: String,
+    /// Optional protocol version string.
+    pub version: Option<String>,
+    /// Merged JSON metadata object (inline `data` + `data_length` payload).
+    pub data: Map<String, Value>,
+}
+
+impl WyomingEventHeader {
+    /// Combines this header with a binary payload into an owned [`WyomingEvent`].
+    #[must_use]
+    pub fn into_event(self, payload: Vec<u8>) -> WyomingEvent {
+        WyomingEvent {
+            event_type: self.event_type,
+            version: self.version,
+            data: self.data,
+            payload,
+        }
+    }
+}
 
 /// Wyoming protocol event consisting of a type, JSON data map, and optional binary payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,10 +119,25 @@ struct WireHeaderOut<'a> {
     payload_length: Option<usize>,
 }
 
-/// Reads a single Wyoming event from an async buffered reader.
+/// Reads a single Wyoming event from an async buffered reader, writing any binary
+/// payload into the caller-supplied `payload_buf` so its allocation can be reused
+/// across events.
 ///
-/// Returns `Ok(None)` on clean EOF before the next event header.
-pub async fn read_event<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<WyomingEvent>> {
+/// `payload_buf` is always cleared first (retaining its allocated capacity). On
+/// clean EOF before the next event header, returns `Ok(None)` with `payload_buf`
+/// empty. When the event has no payload (`payload_length` omitted or `0`),
+/// `payload_buf` is left empty with its existing capacity intact.
+///
+/// # Errors
+///
+/// Returns an error if reading from `reader` fails, if header/data/payload limits
+/// are exceeded, or if the header or additional data JSON is malformed.
+pub async fn read_event_into<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    payload_buf: &mut Vec<u8>,
+) -> Result<Option<WyomingEventHeader>> {
+    payload_buf.clear();
+
     let mut line = String::new();
     loop {
         line.clear();
@@ -147,28 +189,40 @@ pub async fn read_event<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Optio
         }
     }
 
-    let payload = if let Some(payload_len) = header.payload_length.filter(|&len| len > 0) {
+    if let Some(payload_len) = header.payload_length.filter(|&len| len > 0) {
         if payload_len > MAX_PAYLOAD_LENGTH {
             bail!(
                 "Wyoming payload_length exceeds limit ({payload_len} > {MAX_PAYLOAD_LENGTH} bytes)"
             );
         }
-        let mut buf = vec![0u8; payload_len];
-        reader
-            .read_exact(&mut buf)
-            .await
-            .context("failed to read Wyoming payload bytes")?;
-        buf
-    } else {
-        Vec::new()
-    };
+        payload_buf.resize(payload_len, 0);
+        if let Err(err) = reader.read_exact(payload_buf).await {
+            payload_buf.clear();
+            return Err(err).context("failed to read Wyoming payload bytes");
+        }
+    }
 
-    Ok(Some(WyomingEvent {
+    Ok(Some(WyomingEventHeader {
         event_type: header.event_type,
         version: header.version,
         data,
-        payload,
     }))
+}
+
+/// Reads a single Wyoming event from an async buffered reader.
+///
+/// Returns `Ok(None)` on clean EOF before the next event header.
+///
+/// # Errors
+///
+/// Returns an error if reading from `reader` fails, if header/data/payload limits
+/// are exceeded, or if the header or additional data JSON is malformed.
+pub async fn read_event<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<WyomingEvent>> {
+    let mut payload = Vec::new();
+    let Some(header) = read_event_into(reader, &mut payload).await? else {
+        return Ok(None);
+    };
+    Ok(Some(header.into_event(payload)))
 }
 
 /// Writes a single Wyoming event to an async writer and flushes it.
@@ -334,5 +388,219 @@ mod tests {
         let wire = b"{\"type\":\"describe\",\"data\":[1,2,3]}\n";
         let mut reader = BufReader::new(wire.as_slice());
         assert!(read_event(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_event_into_reuses_buffer_without_reallocating() {
+        let chunk_a = vec![0xAAu8; 2048];
+        let chunk_b = vec![0xBBu8; 2048];
+        let chunk_c = vec![0xCCu8; 512];
+        let chunk_d = vec![0xDDu8; 2048];
+
+        let mut wire = Vec::new();
+        for payload in [&chunk_a, &chunk_b, &chunk_c, &chunk_d] {
+            let ev =
+                WyomingEvent::with_data_and_payload("audio-chunk", Map::new(), payload.clone());
+            write_event(&mut wire, &ev).await.unwrap();
+        }
+
+        let mut reader = BufReader::new(wire.as_slice());
+        let mut payload_buf = Vec::new();
+
+        // First chunk allocates the scratch buffer.
+        let h1 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h1.event_type, "audio-chunk");
+        assert_eq!(payload_buf, chunk_a);
+        let stable_ptr = payload_buf.as_ptr();
+        let stable_cap = payload_buf.capacity();
+        assert!(stable_cap >= 2048);
+
+        // Equal-sized chunk reuses the exact same allocation.
+        let h2 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h2.event_type, "audio-chunk");
+        assert_eq!(payload_buf, chunk_b);
+        assert_eq!(payload_buf.as_ptr(), stable_ptr);
+        assert_eq!(payload_buf.capacity(), stable_cap);
+
+        // Smaller chunk reuses the exact same allocation and shrinks len cleanly.
+        let h3 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h3.event_type, "audio-chunk");
+        assert_eq!(payload_buf, chunk_c);
+        assert_eq!(payload_buf.as_ptr(), stable_ptr);
+        assert_eq!(payload_buf.capacity(), stable_cap);
+
+        // Back to full 2048-byte chunk still reuses the exact same allocation.
+        let h4 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h4.event_type, "audio-chunk");
+        assert_eq!(payload_buf, chunk_d);
+        assert_eq!(payload_buf.as_ptr(), stable_ptr);
+        assert_eq!(payload_buf.capacity(), stable_cap);
+
+        // Clean EOF clears payload_buf while keeping capacity.
+        assert!(
+            read_event_into(&mut reader, &mut payload_buf)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(payload_buf, [0u8; 0]);
+        assert_eq!(payload_buf.as_ptr(), stable_ptr);
+        assert_eq!(payload_buf.capacity(), stable_cap);
+    }
+
+    #[tokio::test]
+    async fn read_event_into_handles_empty_and_growing_payloads() {
+        let mut wire = Vec::new();
+        // 1. Omitted payload_length
+        wire.extend_from_slice(b"{\"type\":\"audio-start\"}\n");
+        // 2. Small payload (64 bytes)
+        let small = vec![0x11u8; 64];
+        write_event(
+            &mut wire,
+            &WyomingEvent::with_data_and_payload("audio-chunk", Map::new(), small.clone()),
+        )
+        .await
+        .unwrap();
+        // 3. Explicit payload_length: 0
+        wire.extend_from_slice(b"{\"type\":\"audio-chunk\",\"payload_length\":0}\n");
+        // 4. Growing payload (8192 bytes)
+        let large = vec![0x22u8; 8192];
+        write_event(
+            &mut wire,
+            &WyomingEvent::with_data_and_payload("audio-chunk", Map::new(), large.clone()),
+        )
+        .await
+        .unwrap();
+        // 5. Subsequent payload within grown capacity
+        let medium = vec![0x33u8; 4096];
+        write_event(
+            &mut wire,
+            &WyomingEvent::with_data_and_payload("audio-chunk", Map::new(), medium.clone()),
+        )
+        .await
+        .unwrap();
+        // 6. Trailing event with no payload
+        wire.extend_from_slice(b"{\"type\":\"audio-stop\"}\n");
+
+        let mut reader = BufReader::new(wire.as_slice());
+        let mut payload_buf = Vec::new();
+
+        let h1 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h1.event_type, "audio-start");
+        assert_eq!(payload_buf, [0u8; 0]);
+        assert_eq!(payload_buf.capacity(), 0);
+
+        let h2 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h2.event_type, "audio-chunk");
+        assert_eq!(payload_buf, small);
+        let small_ptr = payload_buf.as_ptr();
+        let small_cap = payload_buf.capacity();
+
+        // Explicit payload_length: 0 clears len but keeps buffer allocation intact.
+        let h3 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h3.event_type, "audio-chunk");
+        assert_eq!(payload_buf, [0u8; 0]);
+        assert_eq!(payload_buf.as_ptr(), small_ptr);
+        assert_eq!(payload_buf.capacity(), small_cap);
+
+        // Larger payload grows the buffer.
+        let h4 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h4.event_type, "audio-chunk");
+        assert_eq!(payload_buf, large);
+        let grown_ptr = payload_buf.as_ptr();
+        let grown_cap = payload_buf.capacity();
+        assert!(grown_cap >= 8192);
+
+        // Next chunk fits in grown capacity without reallocating.
+        let h5 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h5.event_type, "audio-chunk");
+        assert_eq!(payload_buf, medium);
+        assert_eq!(payload_buf.as_ptr(), grown_ptr);
+        assert_eq!(payload_buf.capacity(), grown_cap);
+
+        // Event with omitted payload_length clears len and keeps grown capacity.
+        let h6 = read_event_into(&mut reader, &mut payload_buf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(h6.event_type, "audio-stop");
+        assert_eq!(payload_buf, [0u8; 0]);
+        assert_eq!(payload_buf.as_ptr(), grown_ptr);
+        assert_eq!(payload_buf.capacity(), grown_cap);
+
+        assert!(
+            read_event_into(&mut reader, &mut payload_buf)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_event_into_matches_read_event_wire_compat_and_clears_on_eof_error() {
+        let extra_data = br#"{"language":"en","channels":1}"#;
+        let payload = vec![9u8, 8, 7, 6, 5, 4, 3, 2, 1];
+        let header = format!(
+            "{{\"type\":\"audio-chunk\",\"version\":\"1.5.2\",\"data\":{{\"rate\":16000}},\"data_length\":{},\"payload_length\":{}}}\n",
+            extra_data.len(),
+            payload.len()
+        );
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"\n  \n");
+        wire.extend_from_slice(header.as_bytes());
+        wire.extend_from_slice(extra_data);
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(b"{\"type\":\"audio-stop\"}\n");
+
+        let mut r_alloc = BufReader::new(wire.as_slice());
+        let mut r_reuse = BufReader::new(wire.as_slice());
+        let mut buf = Vec::new();
+
+        loop {
+            let expected = read_event(&mut r_alloc).await.unwrap();
+            let actual = read_event_into(&mut r_reuse, &mut buf)
+                .await
+                .unwrap()
+                .map(|h| h.into_event(buf.clone()));
+            assert_eq!(actual, expected);
+            if expected.is_none() {
+                break;
+            }
+        }
+
+        // Truncated payload returns an error and clears any partial bytes from buf.
+        let truncated = b"{\"type\":\"audio-chunk\",\"payload_length\":16}\nshort";
+        let mut r_trunc = BufReader::new(truncated.as_slice());
+        buf.extend_from_slice(&[0xFFu8; 8]);
+        assert!(read_event_into(&mut r_trunc, &mut buf).await.is_err());
+        assert_eq!(buf, [0u8; 0]);
     }
 }
