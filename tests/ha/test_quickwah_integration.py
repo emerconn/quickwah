@@ -331,16 +331,20 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     ha_ar = types.ModuleType("homeassistant.helpers.area_registry")
     ha_ar.AreaRegistry = object  # type: ignore[attr-defined]
+    ha_ar.async_get = lambda hass: types.SimpleNamespace(async_get_area=lambda area_id: None)  # type: ignore[attr-defined]
 
     ha_dr = types.ModuleType("homeassistant.helpers.device_registry")
     ha_dr.DeviceRegistry = object  # type: ignore[attr-defined]
     ha_dr.DeviceEntryType = types.SimpleNamespace(SERVICE="service")  # type: ignore[attr-defined]
     ha_dr.DeviceInfo = lambda **kw: kw  # type: ignore[attr-defined]
+    ha_dr.async_get = lambda hass: types.SimpleNamespace(async_get=lambda dev_id: None)  # type: ignore[attr-defined]
 
     ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
     ha_er.RegistryEntry = object  # type: ignore[attr-defined]
     ha_er.async_get = lambda hass: getattr(  # type: ignore[attr-defined]
-        hass, "_entity_registry", types.SimpleNamespace(entities={})
+        hass,
+        "_entity_registry",
+        types.SimpleNamespace(entities={}, async_get=lambda eid: None),
     )
     ha_er.async_entries_for_config_entry = lambda reg, entry_id: [  # type: ignore[attr-defined]
         e for e in reg.entities.values() if getattr(e, "config_entry_id", None) == entry_id
@@ -1109,6 +1113,111 @@ def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) 
         "turn_on",
         {"entity_id": ["light.lamp_1", "light.lamp_2"], "rgb_color": [255, 0, 0]},
     )
+
+    # Contradictory `action: "off"` paired with explicit color or positive brightness turns on.
+    res_color_contradict = asyncio.run(
+        tool.async_call(
+            hass,
+            stubs["ToolInput"](tool_args={"action": "off", "color": "blue"}),
+            ctx,
+        )
+    )
+    assert res_color_contradict.data["result"] == "Set all lights to blue."
+    assert calls[-1] == (
+        "light",
+        "turn_on",
+        {"entity_id": ["light.lamp_1", "light.lamp_2"], "rgb_color": [0, 0, 255]},
+    )
+
+    res_bright_contradict = asyncio.run(
+        tool.async_call(
+            hass,
+            stubs["ToolInput"](tool_args={"action": "off", "brightness": 40}),
+            ctx,
+        )
+    )
+    assert res_bright_contradict.data["result"] == "Set all lights to 40%."
+    assert calls[-1] == (
+        "light",
+        "turn_on",
+        {"entity_id": ["light.lamp_1", "light.lamp_2"], "brightness_pct": 40},
+    )
+
+    res_zero = asyncio.run(
+        tool.async_call(
+            hass,
+            stubs["ToolInput"](tool_args={"action": "on", "brightness": 0}),
+            ctx,
+        )
+    )
+    assert res_zero.data["result"] == "Turned all lights off."
+    assert calls[-1] == ("light", "turn_off", {"entity_id": ["light.lamp_1", "light.lamp_2"]})
+
+
+def test_select_tool_name_strips_colliding_domain_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify select helpers drop colliding domain prefixes like `thermostat_`."""
+    stubs = _install_ha_stubs(monkeypatch)
+    llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
+
+    used = {"set_lights", "set_thermostat", "get_state"}
+    prefixes = ("lights_", "light_", "thermostat_")
+    assert llm_mod._select_tool_name("thermostat_sensor", prefixes, used) == "set_sensor"
+    assert llm_mod._select_tool_name("light_scene", prefixes, used) == "set_scene"
+    assert llm_mod._select_tool_name("house_mode", prefixes, used) == "set_house_mode"
+    assert llm_mod._select_tool_name("thermostat", prefixes, used) == "select_thermostat"
+    # Second helper with same stripped suffix falls back to its full name instead of colliding.
+    used_with_sensor = used | {"set_sensor"}
+    assert (
+        llm_mod._select_tool_name("light_sensor", prefixes, used_with_sensor) == "set_light_sensor"
+    )
+
+    # End-to-end API registration: `input_select.thermostat_sensor` alongside `climate.thermostat`
+    # registers `set_sensor` (not `set_thermostat_sensor`) before `set_thermostat`.
+    all_states = [
+        types.SimpleNamespace(
+            entity_id="climate.thermostat",
+            state="heat",
+            attributes={
+                "friendly_name": "Thermostat",
+                "hvac_modes": ["off", "heat", "cool", "heat_cool"],
+                "min_temp": 50,
+                "max_temp": 90,
+            },
+        ),
+        types.SimpleNamespace(
+            entity_id="input_select.thermostat_sensor",
+            state="Living room",
+            attributes={
+                "friendly_name": "Thermostat sensor",
+                "options": ["Living room", "Bedroom"],
+            },
+        ),
+        types.SimpleNamespace(
+            entity_id="input_select.house_mode",
+            state="Home",
+            attributes={
+                "friendly_name": "House mode",
+                "options": ["Home", "Away"],
+            },
+        ),
+    ]
+    by_id = {st.entity_id: st for st in all_states}
+    hass = _make_fake_hass()
+    hass._entity_registry = types.SimpleNamespace(entities={}, async_get=lambda eid: None)
+    hass.states = types.SimpleNamespace(
+        async_all=lambda domain=None: all_states,
+        get=lambda eid: by_id.get(eid),
+    )
+
+    api = llm_mod.QuickwahAssistAPI(hass=hass, id="quickwah", name="Quickwah")
+    ctx = types.SimpleNamespace(assistant="conversation", device_id=None)
+    inst = asyncio.run(api.async_get_api_instance(ctx))
+    tool_names = [t.name for t in inst.tools]
+    assert "set_sensor" in tool_names
+    assert "set_thermostat_sensor" not in tool_names
+    assert "set_house_mode" in tool_names
+    assert "set_thermostat" in tool_names
+    assert tool_names.index("set_sensor") < tool_names.index("set_thermostat")
 
 
 def test_pipeline_entity_labels_deduplicated_and_clean(monkeypatch: pytest.MonkeyPatch) -> None:
