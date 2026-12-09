@@ -16,7 +16,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use ha_client::HaRegistry;
 
-use needle_engine::prompt::format_tool_result_turn_raw;
+use needle_engine::prompt::{NormalizedTools, format_tool_result_turn_raw, to_snake_case};
 use needle_engine::{format_first_user_turn, format_prefix, normalize_openai_tools};
 use serde_json::Value;
 use tracing::{debug, info};
@@ -250,6 +250,7 @@ impl ConversationAgent {
         // 5. Normalize OpenAI tools: unwrap `function`, `snake_case` + alias table, strip `triggers`/untrained keys,
         //    and compact verbose HA parameter schemas to stay well inside Needle 3's 1,024-token sliding window.
         let mut normalized = normalize_openai_tools(&shortlisted_tools)?;
+        simplify_ha_tool_names(&mut normalized);
         compact_normalized_tools(&mut normalized.tools);
         let tools_used = normalized.tools.len();
         let shortlisted_names: Vec<&str> = normalized
@@ -354,16 +355,16 @@ impl ConversationAgent {
             ));
         }
 
-        // 8. Restore original Home Assistant tool & argument property names, sanitize any
-        //    hallucinated `area`/`floor` values against the live HA registry, and deduplicate
-        //    redundant calls to the same `(tool, target)`.
+        // 8. Restore original Home Assistant tool & argument property names, sanitize HA
+        //    domain/device_class/placeholder arguments and hallucinated `area`/`floor` values
+        //    against the live HA registry, and deduplicate redundant calls.
         let mut restored_calls = result.parsed.tool_calls;
         normalized.aliases.restore_calls(&mut restored_calls);
-        if let Some(ref reg) = live_registry {
-            if !reg.entities.is_empty() || !reg.areas.is_empty() {
-                sanitize_calls_against_registry(&mut restored_calls, reg);
-            }
-        }
+        sanitize_ha_tool_arguments(
+            &mut restored_calls,
+            live_registry.as_deref().map(Arc::as_ref),
+            &utterance,
+        );
         dedupe_tool_calls(&mut restored_calls);
 
         // 9. Apply confidence_head sigmoid gating (act / confirm / refuse).
@@ -471,12 +472,27 @@ impl ConversationAgent {
             .and_then(|ns| ns.dynamic_context.as_deref());
         let raw_tools = req.tools.as_deref().unwrap_or(&[]);
         let utterance = extract_latest_user_utterance(&req.messages);
-        let active_tools = if let Some(ref utt) = utterance {
-            self.shortlist_request_tools(raw_tools, utt)?
-        } else {
-            raw_tools.to_vec()
-        };
+        // Keep only the executed tool schema(s) in the follow-up summarization prompt so large
+        // query results (e.g. `GetLiveContext` across 30+ entities) stay well inside Needle 3's
+        // 1,024-token sliding window instead of spending ~600 tokens on unrelated tool schemas.
+        let executed_names: Vec<&str> = executed.iter().map(|c| c.name.as_str()).collect();
+        let active_tools: Vec<Value> = raw_tools
+            .iter()
+            .filter(|t| {
+                let inner = if t.get("type").and_then(Value::as_str) == Some("function") {
+                    t.get("function").unwrap_or(t)
+                } else {
+                    t
+                };
+                inner
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| executed_names.contains(&n))
+            })
+            .cloned()
+            .collect();
         let mut normalized = normalize_openai_tools(&active_tools)?;
+        simplify_ha_tool_names(&mut normalized);
         compact_normalized_tools(&mut normalized.tools);
         let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
@@ -596,7 +612,7 @@ fn extract_system_prompt(messages: &[ChatMessage]) -> Option<String> {
 const COMPACT_HA_SYSTEM_PROMPT: &str = "You are a Home Assistant voice assistant. Call the matching tool to control devices or query state.";
 
 /// Maximum characters kept for a tool's top-level `description` after compaction.
-const MAX_TOOL_DESCRIPTION_CHARS: usize = 120;
+const MAX_TOOL_DESCRIPTION_CHARS: usize = 160;
 
 /// Maximum `enum` entries retained on a parameter schema before dropping the list to a plain type.
 const MAX_ENUM_ITEMS: usize = 12;
@@ -619,6 +635,56 @@ const COMPACT_STRIP_SCHEMA_KEYS: &[&str] = &[
     "readOnly",
     "writeOnly",
 ];
+
+/// Strips redundant Home Assistant `<domain>__` prefixes from standard `Hass*` intent tools
+/// (e.g. `intent__HassTurnOff` -> `hass_turn_off`, `climate__HassClimateSetTemperature` ->
+/// `hass_climate_set_temperature`) whenever the shortened name is unique among the active tools,
+/// recording the original HA name in `aliases` so `restore_calls` returns the exact name Home
+/// Assistant expects. Non-intent tools (e.g. `homeassistant__GetLiveContext`, `todo__get_items`)
+/// keep their domain prefix intact.
+fn simplify_ha_tool_names(normalized: &mut NormalizedTools) {
+    let mut candidates: Vec<Option<(String, String, String)>> =
+        Vec::with_capacity(normalized.tools.len());
+    let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(normalized.tools.len());
+
+    for tool in &normalized.tools {
+        let Some(current_snake) = tool.get("name").and_then(Value::as_str) else {
+            candidates.push(None);
+            continue;
+        };
+        let orig = normalized.aliases.restore_tool_name(current_snake);
+        let candidate = orig
+            .split_once("__")
+            .and_then(|(_, suffix)| {
+                let snake = to_snake_case(suffix);
+                snake.starts_with("hass_").then_some(snake)
+            })
+            .filter(|s| !s.is_empty() && s != current_snake);
+        let final_name = candidate.as_deref().unwrap_or(current_snake);
+        *name_counts.entry(final_name.to_owned()).or_insert(0) += 1;
+        candidates.push(candidate.map(|short| (current_snake.to_owned(), orig.to_owned(), short)));
+    }
+
+    for (tool, cand) in normalized.tools.iter_mut().zip(candidates) {
+        let Some((old_snake, orig_name, short_snake)) = cand else {
+            continue;
+        };
+        if name_counts.get(&short_snake).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        if let Some(obj) = tool.as_object_mut() {
+            obj.insert("name".to_owned(), Value::String(short_snake.clone()));
+        }
+        normalized.aliases.tool_names.remove(&old_snake);
+        normalized
+            .aliases
+            .tool_names
+            .insert(short_snake.clone(), orig_name);
+        if let Some(props) = normalized.aliases.property_names.remove(&old_snake) {
+            normalized.aliases.property_names.insert(short_snake, props);
+        }
+    }
+}
 
 /// Compacts normalized Needle 3 tool schemas so verbose Home Assistant parameter descriptions
 /// and huge `enum` lists (e.g. 40+ `device_class` values) do not overflow Needle 3's
@@ -985,6 +1051,286 @@ fn format_entity_context(entities: &[EntitySummary], config: &AgentConfig) -> Op
     format_compact_context(&areas, &devices)
 }
 
+/// Normalizes Home Assistant domain names mistakenly emitted in `device_class`, drops
+/// hallucinated `area`/`floor` values (including areas never mentioned in the utterance),
+/// drops generic whole-home/domain/tool-name placeholder `name` arguments that HA cannot match,
+/// and fills in `domain` from the utterance if a `HassTurnOn`/`HassTurnOff` call ends up empty.
+#[allow(clippy::too_many_lines)]
+fn sanitize_ha_tool_arguments(
+    calls: &mut [needle_engine::ToolCall],
+    registry: Option<&HaRegistry>,
+    utterance: &str,
+) {
+    if let Some(reg) = registry {
+        if !reg.entities.is_empty() || !reg.areas.is_empty() {
+            sanitize_calls_against_registry(calls, reg);
+        }
+    }
+
+    let utt_lower = utterance.to_ascii_lowercase();
+    let mut valid_entity_names: Vec<String> = Vec::new();
+    if let Some(reg) = registry {
+        for ent in reg.entity_summaries_slice() {
+            let lower = ent.name.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                valid_entity_names.push(lower);
+            }
+            for alias in &ent.aliases {
+                let a = alias.trim().to_ascii_lowercase();
+                if !a.is_empty() {
+                    valid_entity_names.push(a);
+                }
+            }
+        }
+    }
+
+    for call in calls.iter_mut() {
+        let Some(map) = call.arguments.as_object_mut() else {
+            continue;
+        };
+
+        // 1. Drop hallucinated `area` values that were never mentioned in the user utterance
+        //    (e.g. Needle 3 copying `"Living Room"` from `<context>` onto `"Turn all lights off."`
+        //    or `"Set thermostat to 70 degrees."`). HA's IntentTool already injects satellite
+        //    `preferred_area_id` when the user omits an area.
+        if !utt_lower.is_empty() {
+            for area_key in ["area", "area_name", "areaName"] {
+                let unmentioned = map
+                    .get(area_key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|val| {
+                        !val.is_empty() && !area_mentioned_in_utterance(val, &utt_lower, registry)
+                    });
+                if unmentioned {
+                    map.remove(area_key);
+                }
+            }
+        }
+
+        // 2. Promote HA domain names mistakenly placed in `device_class` into `domain`,
+        //    and drop bogus state/action words (`"on"`, `"off"`, `"turn_off"`, etc.).
+        //    In Home Assistant, `light`, `switch`, `fan`, `climate`, etc. are entity domains,
+        //    not `device_class` values; passing `device_class: ["light"]` fails matching.
+        let mut promoted_domains: Vec<String> = Vec::new();
+        if let Some(dc_val) = map.get_mut("device_class") {
+            match dc_val {
+                Value::Array(items) => {
+                    items.retain(|item| {
+                        if let Some(s) = item.as_str() {
+                            if is_bogus_device_class(s) {
+                                return false;
+                            }
+                            if let Some(dom) = ha_domain_from_misplaced_device_class(s) {
+                                if !promoted_domains.iter().any(|d| d == dom) {
+                                    promoted_domains.push(dom.to_owned());
+                                }
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    if items.is_empty() {
+                        map.remove("device_class");
+                    }
+                }
+                Value::String(s) => {
+                    if is_bogus_device_class(s) {
+                        map.remove("device_class");
+                    } else if let Some(dom) = ha_domain_from_misplaced_device_class(s) {
+                        promoted_domains.push(dom.to_owned());
+                        map.remove("device_class");
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !promoted_domains.is_empty() {
+            merge_domains(map, promoted_domains);
+        }
+
+        // 3. Drop placeholder `name` values that HA cannot match:
+        //    - echoes of the tool name (`"hass_turn_off"`, `"HassTurnOff"`, etc.)
+        //    - generic whole-home placeholders (`"home"`, `"house"`, `"all"`, `"everywhere"`)
+        //    - bare domain nouns (`"light"`, `"lights"`, `"lamp"`, `"lamps"`, etc.) — promoting
+        //      them into `domain` instead
+        //    - `"<area> <domain>"` composites (e.g. `"kitchen lights"`) when `area` + `domain`
+        //      are already present and no synced entity has that name.
+        if let Some(name_val) = map.get("name").and_then(Value::as_str).map(str::to_owned) {
+            let lower = name_val.trim().to_ascii_lowercase();
+            let tool_lower = call.name.to_ascii_lowercase();
+            let tool_short = call
+                .name
+                .split_once("__")
+                .map_or(call.name.as_str(), |(_, s)| s);
+            let tool_snake = to_snake_case(tool_short);
+            let is_tool_echo = lower == tool_lower
+                || lower == tool_short.to_ascii_lowercase()
+                || lower == tool_snake;
+            let is_generic_placeholder = matches!(
+                lower.as_str(),
+                "home" | "house" | "all" | "everywhere" | "everything"
+            );
+            let bare_domain = ha_domain_from_misplaced_device_class(&lower);
+            let has_other_target = map.contains_key("domain") || map.contains_key("area");
+            let matches_real_entity = valid_entity_names.iter().any(|n| n == &lower);
+            let is_redundant_area_domain = !matches_real_entity
+                && !valid_entity_names.is_empty()
+                && map.contains_key("domain")
+                && map.get("area").and_then(Value::as_str).is_some_and(|area| {
+                    let a_lower = area.trim().to_ascii_lowercase();
+                    !a_lower.is_empty()
+                        && lower
+                            .strip_prefix(&a_lower)
+                            .map(str::trim)
+                            .is_some_and(|rest| {
+                                rest.is_empty()
+                                    || ha_domain_from_misplaced_device_class(rest).is_some()
+                            })
+                });
+
+            if is_tool_echo || is_redundant_area_domain {
+                map.remove("name");
+            } else if let Some(dom) = bare_domain {
+                if !matches_real_entity {
+                    map.remove("name");
+                    merge_domains(map, vec![dom.to_owned()]);
+                }
+            } else if is_generic_placeholder && has_other_target && !matches_real_entity {
+                map.remove("name");
+            }
+        }
+
+        // 4. If a HassTurnOn/HassTurnOff call ended up with no target (`name`, `area`, `floor`,
+        //    or `domain` — e.g. `"Turn all lights off."` after dropping a bogus `"home"` area),
+        //    infer `domain` from the user utterance so HA can execute the whole-domain command.
+        let canonical = call
+            .name
+            .split_once("__")
+            .map_or(call.name.as_str(), |(_, s)| s)
+            .to_ascii_lowercase();
+        let has_any_target = ["name", "area", "floor", "domain"]
+            .iter()
+            .any(|k| map.contains_key(*k));
+        if !has_any_target && matches!(canonical.as_str(), "hassturnon" | "hassturnoff") {
+            if let Some(dom) = infer_domain_from_utterance(utterance) {
+                merge_domains(map, vec![dom.to_owned()]);
+            }
+        }
+    }
+}
+
+fn merge_domains(map: &mut serde_json::Map<String, Value>, domains: Vec<String>) {
+    match map.get_mut("domain") {
+        Some(Value::Array(existing)) => {
+            for dom in domains {
+                if !existing
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&dom)))
+                {
+                    existing.push(Value::String(dom));
+                }
+            }
+        }
+        Some(Value::String(existing_s)) => {
+            let mut arr = vec![Value::String(existing_s.clone())];
+            for dom in domains {
+                if !existing_s.eq_ignore_ascii_case(&dom) {
+                    arr.push(Value::String(dom));
+                }
+            }
+            map.insert("domain".to_owned(), Value::Array(arr));
+        }
+        _ => {
+            map.insert(
+                "domain".to_owned(),
+                Value::Array(domains.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+}
+
+fn area_mentioned_in_utterance(
+    area_val: &str,
+    utt_lower: &str,
+    registry: Option<&HaRegistry>,
+) -> bool {
+    let area_lower = area_val.trim().to_ascii_lowercase();
+    if utt_lower.contains(&area_lower) || utt_lower.contains(&area_lower.replace('_', " ")) {
+        return true;
+    }
+    if let Some(reg) = registry {
+        for area in &reg.areas {
+            let name_l = area.name.to_ascii_lowercase();
+            let id_l = area.area_id.to_ascii_lowercase();
+            let matches_entry = name_l == area_lower
+                || id_l == area_lower
+                || area
+                    .aliases
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase() == area_lower);
+            if matches_entry
+                && (utt_lower.contains(&name_l)
+                    || utt_lower.contains(&id_l.replace('_', " "))
+                    || area
+                        .aliases
+                        .iter()
+                        .any(|a| utt_lower.contains(&a.to_ascii_lowercase())))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn infer_domain_from_utterance(utterance: &str) -> Option<&'static str> {
+    let lower = utterance.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_alphanumeric()) {
+        match token {
+            "light" | "lights" | "lamp" | "lamps" | "bulb" | "bulbs" => return Some("light"),
+            "fan" | "fans" => return Some("fan"),
+            "switch" | "switches" | "plug" | "plugs" | "outlet" | "outlets" => {
+                return Some("switch");
+            }
+            "blind" | "blinds" | "curtain" | "curtains" | "shade" | "shades" | "cover"
+            | "covers" => return Some("cover"),
+            "lock" | "locks" => return Some("lock"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_bogus_device_class(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "on" | "off" | "all" | "turn_on" | "turn_off" | ""
+    )
+}
+
+fn ha_domain_from_misplaced_device_class(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" | "lights" => Some("light"),
+        "switch" | "switches" => Some("switch"),
+        "fan" | "fans" => Some("fan"),
+        "climate" | "thermostat" => Some("climate"),
+        "cover" | "covers" => Some("cover"),
+        "lock" | "locks" => Some("lock"),
+        "media_player" | "media_players" => Some("media_player"),
+        "vacuum" | "vacuums" => Some("vacuum"),
+        "scene" | "scenes" => Some("scene"),
+        "script" | "scripts" => Some("script"),
+        "input_boolean" => Some("input_boolean"),
+        "valve" | "valves" => Some("valve"),
+        "humidifier" | "humidifiers" => Some("humidifier"),
+        "water_heater" => Some("water_heater"),
+        "siren" | "sirens" => Some("siren"),
+        "button" | "buttons" => Some("button"),
+        _ => None,
+    }
+}
+
 /// Removes hallucinated `area`/`floor` arguments that do not exist in the synced Home Assistant
 /// registry so HA can match entities cleanly by `name` instead of failing with `MatchFailedError`.
 fn sanitize_calls_against_registry(calls: &mut [needle_engine::ToolCall], registry: &HaRegistry) {
@@ -1287,5 +1633,130 @@ Always answer concisely.";
         assert!(calls[0].arguments.get("floor").is_none());
         // Valid area is preserved.
         assert_eq!(calls[1].arguments["area"], "Living Room");
+    }
+
+    #[test]
+    fn simplify_ha_tool_names_strips_domain_prefix_from_hass_intents_and_restores() {
+        let raw_tools = vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "intent__HassTurnOff",
+                    "description": "Turns off a device",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "climate__HassClimateSetTemperature",
+                    "description": "Sets target temperature",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "homeassistant__GetLiveContext",
+                    "description": "Gets live context",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }),
+        ];
+        let mut normalized = normalize_openai_tools(&raw_tools).unwrap();
+        simplify_ha_tool_names(&mut normalized);
+
+        assert_eq!(normalized.tools[0]["name"], "hass_turn_off");
+        assert_eq!(normalized.tools[1]["name"], "hass_climate_set_temperature");
+        // Non-Hass tools keep their domain prefix intact.
+        assert_eq!(
+            normalized.tools[2]["name"],
+            "homeassistant_get_live_context"
+        );
+
+        let mut calls = vec![
+            needle_engine::ToolCall {
+                name: "hass_turn_off".to_owned(),
+                arguments: serde_json::json!({"area": "kitchen"}),
+            },
+            needle_engine::ToolCall {
+                name: "hass_climate_set_temperature".to_owned(),
+                arguments: serde_json::json!({"temperature": 70}),
+            },
+            needle_engine::ToolCall {
+                name: "homeassistant_get_live_context".to_owned(),
+                arguments: serde_json::json!({}),
+            },
+        ];
+        normalized.aliases.restore_calls(&mut calls);
+        assert_eq!(calls[0].name, "intent__HassTurnOff");
+        assert_eq!(calls[1].name, "climate__HassClimateSetTemperature");
+        assert_eq!(calls[2].name, "homeassistant__GetLiveContext");
+    }
+
+    #[test]
+    fn sanitize_ha_tool_arguments_promotes_domain_and_drops_hallucinations() {
+        let registry = HaRegistry::new(
+            vec![ha_client::HaEntity {
+                entity_id: "light.kitchen_ceiling".to_owned(),
+                domain: "light".to_owned(),
+                name: Some("Kitchen Ceiling".to_owned()),
+                original_name: None,
+                friendly_name: Some("Kitchen Ceiling".to_owned()),
+                area_id: Some("kitchen".to_owned()),
+                aliases: Vec::new(),
+                state: Some("on".to_owned()),
+            }],
+            vec![
+                ha_client::HaArea {
+                    area_id: "kitchen".to_owned(),
+                    name: "Kitchen".to_owned(),
+                    floor_id: None,
+                    aliases: Vec::new(),
+                },
+                ha_client::HaArea {
+                    area_id: "living_room".to_owned(),
+                    name: "Living Room".to_owned(),
+                    floor_id: None,
+                    aliases: Vec::new(),
+                },
+            ],
+            Vec::new(),
+        );
+
+        // 1. Misplaced `device_class: ["light"]` + unmentioned `area: "living room"` + bare `name: "lights"`.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "intent__HassTurnOff".to_owned(),
+            arguments: serde_json::json!({
+                "area": "living room",
+                "device_class": ["light"],
+                "name": "lights"
+            }),
+        }];
+        sanitize_ha_tool_arguments(&mut calls, Some(&registry), "Turn all lights off.");
+        assert_eq!(calls[0].arguments, serde_json::json!({"domain": ["light"]}));
+
+        // 2. Mentioned area is preserved, redundant `"kitchen lights"` name is dropped when not an entity.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "intent__HassTurnOn".to_owned(),
+            arguments: serde_json::json!({
+                "area": "kitchen",
+                "device_class": ["light"],
+                "name": "kitchen lights"
+            }),
+        }];
+        sanitize_ha_tool_arguments(&mut calls, Some(&registry), "Turn kitchen lights on.");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"area": "kitchen", "domain": ["light"]})
+        );
+
+        // 3. Empty HassTurnOff target infers `domain: ["light"]` from utterance.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "intent__HassTurnOff".to_owned(),
+            arguments: serde_json::json!({}),
+        }];
+        sanitize_ha_tool_arguments(&mut calls, Some(&registry), "Turn all lights off.");
+        assert_eq!(calls[0].arguments, serde_json::json!({"domain": ["light"]}));
     }
 }
