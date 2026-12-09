@@ -16,7 +16,10 @@ use whistle_engine::{
     TranscribeOptions, Transcript, WhistleError, WhistleModel,
 };
 use wyoming::{AsrModel, AsrProgram, Attribution, Info};
-pub use wyoming::{AudioFormat, WyomingEvent, parse_wyoming_uri, read_event, write_event};
+pub use wyoming::{
+    AudioFormat, WyomingEvent, WyomingEventHeader, parse_wyoming_uri, read_event, read_event_into,
+    write_event,
+};
 
 /// Target audio sample rate expected by Cactus Whistle (16 kHz).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -1099,15 +1102,42 @@ fn append_batch_audio_chunk(
     }
 }
 
+/// Upper bound on recycled payload buffer capacity (256 KiB) so an anomalous
+/// oversized packet does not remain pinned in the per-connection buffer pool.
+const MAX_RECYCLED_PAYLOAD_CAPACITY: usize = 256 * 1024;
+
+fn recycle_payload(recycle_tx: &mpsc::Sender<Vec<u8>>, mut payload: Vec<u8>) {
+    let cap = payload.capacity();
+    if cap > 0 && cap <= MAX_RECYCLED_PAYLOAD_CAPACITY {
+        payload.clear();
+        let _ = recycle_tx.try_send(payload);
+    }
+}
+
+type EventRx = mpsc::Receiver<Result<Option<WyomingEvent>>>;
+
 fn spawn_event_reader(
     read_half: tokio::net::tcp::OwnedReadHalf,
-) -> (mpsc::Receiver<Result<Option<WyomingEvent>>>, AbortOnDrop) {
+) -> (EventRx, mpsc::Sender<Vec<u8>>, AbortOnDrop) {
     let (ev_tx, ev_rx) = mpsc::channel(32);
+    let (recycle_tx, mut recycle_rx) = mpsc::channel::<Vec<u8>>(32);
     let handle = tokio::spawn(async move {
         let mut reader = BufReader::new(read_half);
+        let mut payload_buf = Vec::new();
         loop {
-            match read_event(&mut reader).await {
-                Ok(Some(ev)) => {
+            if payload_buf.capacity() == 0
+                && let Ok(buf) = recycle_rx.try_recv()
+            {
+                payload_buf = buf;
+            }
+            match read_event_into(&mut reader, &mut payload_buf).await {
+                Ok(Some(header)) => {
+                    let payload = if payload_buf.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut payload_buf)
+                    };
+                    let ev = header.into_event(payload);
                     if ev_tx.send(Ok(Some(ev))).await.is_err() {
                         break;
                     }
@@ -1123,7 +1153,7 @@ fn spawn_event_reader(
             }
         }
     });
-    (ev_rx, AbortOnDrop(handle))
+    (ev_rx, recycle_tx, AbortOnDrop(handle))
 }
 
 fn parse_request_language(data: &Map<String, Value>) -> Option<Language> {
@@ -1170,7 +1200,7 @@ impl ConnectionSession {
 
     async fn handle_event<T: Transcriber, W: AsyncWrite + Unpin>(
         &mut self,
-        event: WyomingEvent,
+        event: &WyomingEvent,
         state: &ServerState<T>,
         writer: &mut W,
     ) -> Result<()> {
@@ -1273,7 +1303,8 @@ impl ConnectionSession {
 ///
 /// Returns `Ok(true)` when EOF or channel disconnect is observed.
 async fn drain_queued_events<T: Transcriber, W: AsyncWrite + Unpin>(
-    ev_rx: &mut mpsc::Receiver<Result<Option<WyomingEvent>>>,
+    ev_rx: &mut EventRx,
+    recycle_tx: Option<&mpsc::Sender<Vec<u8>>>,
     conn: &mut ConnectionSession,
     state: &ServerState<T>,
     writer: &mut W,
@@ -1281,7 +1312,10 @@ async fn drain_queued_events<T: Transcriber, W: AsyncWrite + Unpin>(
     loop {
         match ev_rx.try_recv() {
             Ok(Ok(Some(ev))) => {
-                conn.handle_event(ev, state, writer).await?;
+                conn.handle_event(&ev, state, writer).await?;
+                if let Some(tx) = recycle_tx {
+                    recycle_payload(tx, ev.payload);
+                }
             }
             Ok(Ok(None)) | Err(mpsc::error::TryRecvError::Disconnected) => return Ok(true),
             Ok(Err(err)) => return Err(err),
@@ -1299,7 +1333,7 @@ pub async fn handle_connection<T: Transcriber>(
     let _ = stream.set_nodelay(true);
     let (read_half, write_half) = stream.into_split();
     let mut writer = BufWriter::new(write_half);
-    let (mut ev_rx, _reader_guard) = spawn_event_reader(read_half);
+    let (mut ev_rx, recycle_tx, _reader_guard) = spawn_event_reader(read_half);
     let mut conn = ConnectionSession::default();
 
     loop {
@@ -1314,7 +1348,7 @@ pub async fn handle_connection<T: Transcriber>(
                     if let Some(active) = conn.active_stream.as_mut() {
                         active.handle_interim_result(res, &mut writer).await?;
                     }
-                    if drain_queued_events(&mut ev_rx, &mut conn, &state, &mut writer).await? {
+                    if drain_queued_events(&mut ev_rx, Some(&recycle_tx), &mut conn, &state, &mut writer).await? {
                         break;
                     }
                     if let Some(active) = conn.active_stream.as_mut() {
@@ -1334,8 +1368,17 @@ pub async fn handle_connection<T: Transcriber>(
             Some(Err(err)) => return Err(err),
         };
 
-        conn.handle_event(event, &state, &mut writer).await?;
-        if drain_queued_events(&mut ev_rx, &mut conn, &state, &mut writer).await? {
+        conn.handle_event(&event, &state, &mut writer).await?;
+        recycle_payload(&recycle_tx, event.payload);
+        if drain_queued_events(
+            &mut ev_rx,
+            Some(&recycle_tx),
+            &mut conn,
+            &state,
+            &mut writer,
+        )
+        .await?
+        {
             break;
         }
         if let Some(active) = conn.active_stream.as_mut() {
@@ -1897,7 +1940,7 @@ mod tests {
 
         // Start utterance and backdate `audio_started_at` so min_audio_ms is already met.
         conn.handle_event(
-            WyomingEvent::with_data("audio-start", fmt_data.clone()),
+            &WyomingEvent::with_data("audio-start", fmt_data.clone()),
             &state,
             &mut wire,
         )
@@ -1915,10 +1958,10 @@ mod tests {
 
         let final_chunk =
             WyomingEvent::with_data_and_payload("audio-chunk", fmt_data, vec![0u8; 32_000]);
-        conn.handle_event(final_chunk, &state, &mut wire)
+        conn.handle_event(&final_chunk, &state, &mut wire)
             .await
             .unwrap();
-        let eof = drain_queued_events(&mut ev_rx, &mut conn, &state, &mut wire)
+        let eof = drain_queued_events(&mut ev_rx, None, &mut conn, &state, &mut wire)
             .await
             .unwrap();
         assert!(!eof);
@@ -1934,9 +1977,57 @@ mod tests {
 
         // Queued EOF returns true from drain_queued_events.
         ev_tx.send(Ok(None)).await.unwrap();
-        let eof = drain_queued_events(&mut ev_rx, &mut conn, &state, &mut wire)
+        let eof = drain_queued_events(&mut ev_rx, None, &mut conn, &state, &mut wire)
             .await
             .unwrap();
         assert!(eof);
+    }
+
+    #[tokio::test]
+    async fn spawn_event_reader_recycles_payload_buffers_across_audio_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            for i in 0u8..8 {
+                let ev =
+                    WyomingEvent::with_data_and_payload("audio-chunk", Map::new(), vec![i; 2048]);
+                write_event(&mut stream, &ev).await.unwrap();
+                // Yield briefly so the reader/consumer ping-pong simulates live streaming.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            write_event(&mut stream, &WyomingEvent::new("audio-stop"))
+                .await
+                .unwrap();
+        });
+
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let (read_half, _write_half) = server_stream.into_split();
+        let (mut ev_rx, recycle_tx, _guard) = spawn_event_reader(read_half);
+
+        let mut seen_ptrs = std::collections::HashSet::new();
+        for i in 0u8..8 {
+            let ev = ev_rx.recv().await.unwrap().unwrap().unwrap();
+            assert_eq!(ev.event_type, "audio-chunk");
+            assert_eq!(ev.payload.len(), 2048);
+            assert!(ev.payload.iter().all(|&b| b == i));
+            seen_ptrs.insert(ev.payload.as_ptr() as usize);
+            recycle_payload(&recycle_tx, ev.payload);
+        }
+
+        // At most 2 allocations should ever occur in steady-state streaming (1 in-flight + 1 recycled).
+        assert!(
+            seen_ptrs.len() <= 2,
+            "expected payload buffer reuse across 8 chunks, saw {} distinct allocations",
+            seen_ptrs.len()
+        );
+
+        let stop = ev_rx.recv().await.unwrap().unwrap().unwrap();
+        assert_eq!(stop.event_type, "audio-stop");
+        assert_eq!(stop.payload, [0u8; 0]);
+
+        assert!(ev_rx.recv().await.unwrap().unwrap().is_none());
+        client.await.unwrap();
     }
 }
