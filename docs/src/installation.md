@@ -4,10 +4,10 @@
 
 | Variant | Container Image | Entrypoint | Default Port(s) | Baked-in Model(s) | Size (Unpacked / Pull) |
 | --- | --- | --- | --- | --- | ---: |
-| **All-in-One** *(default build target)* | `ghcr.io/emerconn/quickwah` | `/quickwah` | `10300` (STT), `8080` (Agent), `10200` (TTS) | `whistle.cact`, `needle3.cact`, `kitten-tts-2-pico` | **99.4 / 85.4 MB** |
-| **STT** | `ghcr.io/emerconn/quickwah-stt` | `/quickwah-stt` | `10300` (Wyoming TCP) | `/models/whistle.cact` | **20.1 / 17.5 MB** |
-| **Conversation Agent** | `ghcr.io/emerconn/quickwah-agent` | `/quickwah-agent` | `8080` (HTTP `/v1/chat/completions`) | `/models/needle3.cact` | **38.4 / 35.1 MB** |
-| **TTS** | `ghcr.io/emerconn/quickwah-tts` | `/quickwah-tts` | `10200` (Wyoming TCP) | `/models/kitten-tts` (`kitten-tts-2-pico`) | **45.1 / 34.9 MB** |
+| **All-in-One** *(default build target)* | `ghcr.io/emerconn/quickwah` | `/quickwah` | `10300` (STT), `8080` (Agent), `10200` (TTS) | `whistle.cact`, `needle3.cact`, `kitten-tts-2-pico` | **100.4 / 85.8 MB** |
+| **STT** | `ghcr.io/emerconn/quickwah-stt` | `/quickwah-stt` | `10300` (Wyoming TCP) | `/models/whistle.cact` | **20.4 / 17.6 MB** |
+| **Conversation Agent** | `ghcr.io/emerconn/quickwah-agent` | `/quickwah-agent` | `8080` (HTTP `/v1/chat/completions`) | `/models/needle3.cact` | **38.8 / 35.2 MB** |
+| **TTS** | `ghcr.io/emerconn/quickwah-tts` | `/quickwah-tts` | `10200` (Wyoming TCP) | `/models/kitten-tts` (`kitten-tts-2-pico`) | **45.5 / 35.1 MB** |
 
 Each package publishes standard version tags (`:latest`, `:vX.Y.Z`, `:vX.Y`, `:sha-<short>`), alongside static Linux musl tarballs (`quickwah-vX.Y.Z-linux-{amd64,arm64}.tar.gz` and `quickwah-{stt,agent,tts}-vX.Y.Z-linux-{amd64,arm64}.tar.gz`) on GitHub Releases.
 

@@ -170,30 +170,30 @@ Measured with `crates/tts-engine/examples/bench_tts.rs` (release build, `--warmu
 
 | Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 272.7 | `short_confirm` | 0.75 | **41.1** | **0.055** | 149.4 |
-| | | | `light_on` | 1.67 | **65.8** | **0.039** | |
-| | | | `thermostat` | 3.25 | **113.4** | **0.035** | |
-| | | | `timer_multi` | 3.65 | **128.4** | **0.035** | |
-| | | | *Overall median* | — | **89.6** | **0.037** | **149.4** |
-| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 317.5 | `short_confirm` | 1.00 | **61.6** | **0.062** | 224.4 |
-| | | | `light_on` | 2.00 | **120.8** | **0.060** | |
-| | | | `thermostat` | 4.12 | **229.0** | **0.056** | |
-| | | | `timer_multi` | 4.55 | **250.7** | **0.055** | |
-| | | | *Overall median* | — | **174.9** | **0.058** | **224.4** |
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 193.4 | `short_confirm` | 0.75 | **23.2** | **0.031** | 151.6 |
+| | | | `light_on` | 1.68 | **39.2** | **0.023** | |
+| | | | `thermostat` | 3.25 | **57.5** | **0.018** | |
+| | | | `timer_multi` | 3.80 | **80.1** | **0.021** | |
+| | | | *Overall median* | — | **48.4** | **0.022** | **151.6** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 203.7 | `short_confirm` | 1.00 | **43.4** | **0.043** | 215.0 |
+| | | | `light_on` | 2.00 | **72.2** | **0.036** | |
+| | | | `thermostat` | 4.12 | **113.2** | **0.027** | |
+| | | | `timer_multi` | 4.95 | **159.0** | **0.032** | |
+| | | | *Overall median* | — | **92.7** | **0.034** | **215.0** |
 
 ### 8.3 NAS — Intel Celeron J4125 (4c, SSE4.1, no AVX)
 
 | Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 764.5 | `short_confirm` | 0.75 | **206.2** | **0.275** | 140.9 |
-| | | | `light_on` | 1.67 | **433.0** | **0.258** | |
-| | | | `thermostat` | 3.25 | **836.4** | **0.257** | |
-| | | | `timer_multi` | 3.65 | **961.9** | **0.264** | |
-| | | | *Overall median* | — | **634.7** | **0.261** | **140.9** |
-| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 817.1 | `short_confirm` | 1.00 | **434.9** | **0.435** | 219.2 |
-| | | | `light_on` | 2.00 | **1055.2** | **0.528** | |
-| | | | `thermostat` | 4.12 | **2525.1** | **0.612** | |
-| | | | `timer_multi` | 4.55 | **2900.6** | **0.637** | |
-| | | | *Overall median* | — | **1790.1** | **0.570** | **219.2** |
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 603.1 | `short_confirm` | 0.75 | **139.5** | **0.186** | 134.3 |
+| | | | `light_on` | 1.68 | **240.9** | **0.144** | |
+| | | | `thermostat` | 3.25 | **420.0** | **0.129** | |
+| | | | `timer_multi` | 3.80 | **551.2** | **0.145** | |
+| | | | *Overall median* | — | **330.4** | **0.144** | **134.3** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 611.1 | `short_confirm` | 1.00 | **379.5** | **0.380** | 191.6 |
+| | | | `light_on` | 2.00 | **564.1** | **0.282** | |
+| | | | `thermostat` | 4.12 | **1070.9** | **0.260** | |
+| | | | `timer_multi` | 4.95 | **1543.5** | **0.312** | |
+| | | | *Overall median* | — | **817.5** | **0.297** | **191.6** |
 
-> **Notes**: Both models run well faster than real time (`RTF < 1.0`) even in FP32 on a non-AVX Celeron J4125 (`0.261` median RTF for Pico / ~3.8× realtime; `0.570` median RTF for Nano / ~1.8× realtime). Peak RSS reflects FP32 weights + G2P lexicon/BART assets + inference scratch buffers; weight-only INT8/INT4 quantization is tracked as a follow-up optimization to further reduce memory footprint and bandwidth on low-end CPUs.
+> **Notes**: Both models run well faster than real time (`RTF < 1.0`) even in FP32 on a non-AVX Celeron J4125 (`0.144` median RTF for Pico / ~6.9× realtime; `0.297` median RTF for Nano / ~3.4× realtime). Peak RSS reflects FP32 weights + G2P lexicon/BART assets + inference scratch buffers; weight-only INT8/INT4 quantization is tracked as a follow-up optimization to further reduce memory footprint and bandwidth on low-end CPUs.
