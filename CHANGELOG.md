@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.15.0](https://github.com/emerconn/quickwah/compare/v0.14.0...v0.15.0) (2026-12-09)
+
+
+### Features
+
+* **ha:** ship quickwah-ha-integration.zip release asset and install from it ([#257](https://github.com/emerconn/quickwah/issues/257)) ([26f325f](https://github.com/emerconn/quickwah/commit/26f325f2b3dd53fdcc455c433926f0805f89fab3))
+
+
+### Bug Fixes
+
+* **ha:** use has_entity_name=True with name=None to avoid doubled entity names ([#261](https://github.com/emerconn/quickwah/issues/261)) ([f96abfb](https://github.com/emerconn/quickwah/commit/f96abfb14a2352b5697982b3fa318618a0511262))
+
+
+### Documentation
+
+* **agents:** stop watching PR checks and retain worktrees until no longer needed ([#258](https://github.com/emerconn/quickwah/issues/258)) ([97e53f7](https://github.com/emerconn/quickwah/commit/97e53f74fb6c418287462a6abe9406c86c2e7a7b))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#256](https://github.com/emerconn/quickwah/issues/256)) ([6316173](https://github.com/emerconn/quickwah/commit/6316173498272c6a417990f26867636e1c1f2240))
+* **deps:** update github actions ([#260](https://github.com/emerconn/quickwah/issues/260)) ([c97be80](https://github.com/emerconn/quickwah/commit/c97be8081bfaf33e87ec84822012e714c3908af0))
+
 ## [0.14.0](https://github.com/emerconn/quickwah/compare/v0.13.0...v0.14.0) (2026-12-09)
 
 
