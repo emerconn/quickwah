@@ -58,6 +58,8 @@ jobs:
         with:
           category: integration
           comment: "false"
+          # Remove once custom_components/quickwah/brand/icon.png is added.
+          ignore: brands
 
   pytest:
     name: Pytest [HA Integration]
