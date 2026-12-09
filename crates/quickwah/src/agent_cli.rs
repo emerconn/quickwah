@@ -1,4 +1,5 @@
-//! Standalone OpenAI-compatible Home Assistant Conversation Agent CLI (`quickwah-agent`).
+//! Standalone OpenAI-compatible Home Assistant Conversation Agent CLI
+//! (`quickwah-agent`) and shared Agent CLI options.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -6,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
-use clap::Parser;
+use clap::{Args, Parser};
 use ha_client::{HaClientConfig, HaRegistry, run_registry_sync_loop};
 use needle_engine::{MAX_LAYERS, MIN_LAYERS, NeedleModel};
 use quickwah_agent::{
@@ -18,15 +19,17 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::runtime::{init_rayon, init_tracing, wait_for_shutdown_signal};
+use crate::runtime::{HaArgs, ThreadArgs, init_rayon, init_tracing, wait_for_shutdown_signal};
 
-/// Pure-Rust Home Assistant Conversation Agent powered by Cactus Needle 3.
-#[derive(Parser, Debug)]
-#[command(name = "quickwah-agent", version, about)]
-pub struct AgentArgs {
-    /// HTTP bind address (e.g. `0.0.0.0:8080`).
-    #[arg(long, env = "QUICKWAH_AGENT_BIND", default_value = "0.0.0.0:8080")]
-    pub bind: String,
+/// Default Conversation Agent HTTP bind address.
+pub const DEFAULT_AGENT_BIND: &str = "0.0.0.0:8080";
+
+/// Shared Conversation Agent CLI options used by both `quickwah-agent` and `quickwah`.
+#[derive(Args, Debug, Clone)]
+pub struct AgentOptions {
+    /// Conversation Agent HTTP bind address (e.g. `0.0.0.0:8080`).
+    #[arg(long, env = "QUICKWAH_AGENT_BIND", default_value = DEFAULT_AGENT_BIND)]
+    pub agent_bind: String,
 
     /// Path to the `needle3.cact` model weights file.
     #[arg(
@@ -34,7 +37,7 @@ pub struct AgentArgs {
         env = "QUICKWAH_AGENT_MODEL_PATH",
         default_value = "/models/needle3.cact"
     )]
-    pub model_path: PathBuf,
+    pub agent_model_path: PathBuf,
 
     /// Active Needle 3 ladder depth (`2..=20`).
     #[arg(
@@ -43,15 +46,11 @@ pub struct AgentArgs {
         default_value_t = MAX_LAYERS as u8,
         value_parser = clap::value_parser!(u8).range(MIN_LAYERS as i64..=MAX_LAYERS as i64)
     )]
-    pub depth: u8,
+    pub agent_depth: u8,
 
-    /// Optional Rayon worker thread count (defaults to available CPUs, capped at 8).
-    #[arg(long, env = "QUICKWAH_THREADS")]
-    pub threads: Option<NonZeroUsize>,
-
-    /// Maximum concurrent inference requests (defaults to 1 for low-power CPUs).
+    /// Maximum concurrent Agent inference requests (defaults to 1 for low-power CPUs).
     #[arg(long, env = "QUICKWAH_AGENT_MAX_CONCURRENT", default_value = "1")]
-    pub max_concurrent: NonZeroUsize,
+    pub agent_max_concurrent: NonZeroUsize,
 
     /// Confidence threshold to execute tool calls automatically (`0.0..=1.0`).
     #[arg(
@@ -59,7 +58,7 @@ pub struct AgentArgs {
         env = "QUICKWAH_AGENT_ACT_THRESHOLD",
         default_value_t = DEFAULT_ACT_THRESHOLD
     )]
-    pub act_threshold: f32,
+    pub agent_act_threshold: f32,
 
     /// Confidence threshold to ask for confirmation (`0.0..=act_threshold`); lower refuses.
     #[arg(
@@ -67,7 +66,7 @@ pub struct AgentArgs {
         env = "QUICKWAH_AGENT_CONFIRM_THRESHOLD",
         default_value_t = DEFAULT_CONFIRM_THRESHOLD
     )]
-    pub confirm_threshold: f32,
+    pub agent_confirm_threshold: f32,
 
     /// Maximum active tools retained after shortlisting (`1..=24`).
     #[arg(
@@ -76,35 +75,55 @@ pub struct AgentArgs {
         default_value_t = DEFAULT_MAX_TOOLS as u8,
         value_parser = clap::value_parser!(u8).range(1..=HARD_MAX_TOOLS as i64)
     )]
-    pub max_tools: u8,
+    pub agent_max_tools: u8,
 
-    /// Maximum number of prefilled tool prefixes retained in the KV cache.
+    /// Maximum number of prefilled tool prefixes retained in the Agent KV cache.
     #[arg(
         long,
         env = "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
         default_value_t = DEFAULT_PREFIX_CACHE_CAPACITY
     )]
-    pub prefix_cache_capacity: usize,
+    pub agent_prefix_cache_capacity: usize,
 
-    /// Optional cap on `<think>` reasoning tokens (`None` = unlimited, `0` = immediate `</think>`).
+    /// Optional cap on Agent `<think>` reasoning tokens (`None` = unlimited, `0` = immediate `</think>`).
     #[arg(long, env = "QUICKWAH_AGENT_MAX_THINK_TOKENS")]
-    pub max_think_tokens: Option<usize>,
+    pub agent_max_think_tokens: Option<usize>,
 
-    /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
-    #[arg(long, env = "QUICKWAH_HA_URL")]
-    pub ha_url: Option<String>,
-
-    /// Optional Home Assistant long-lived access token (never logged).
-    #[arg(long, env = "QUICKWAH_HA_TOKEN", hide_env_values = true)]
-    pub ha_token: Option<String>,
-
-    /// Interval in seconds between Home Assistant registry refreshes.
-    #[arg(long, env = "QUICKWAH_HA_REFRESH_SECS", default_value_t = 3600)]
-    pub ha_refresh_secs: u64,
-
-    /// Optional bearer API key required on incoming `/v1/*` requests (never logged).
+    /// Optional bearer API key required on incoming Agent `/v1/*` requests (never logged).
     #[arg(long, env = "QUICKWAH_AGENT_API_KEY", hide_env_values = true)]
-    pub api_key: Option<String>,
+    pub agent_api_key: Option<String>,
+}
+
+impl AgentOptions {
+    /// Builds an [`AgentConfig`] from these CLI options and shared Home Assistant settings.
+    #[must_use]
+    pub fn to_agent_config(&self, ha_url: Option<String>, ha_token: Option<String>) -> AgentConfig {
+        let mut config = AgentConfig::default()
+            .with_ha_token(ha_token)
+            .with_api_key(self.agent_api_key.clone());
+        config.depth = usize::from(self.agent_depth);
+        config.confidence =
+            ConfidenceThresholds::new(self.agent_act_threshold, self.agent_confirm_threshold);
+        config.max_tools = usize::from(self.agent_max_tools);
+        config.prefix_cache_capacity = self.agent_prefix_cache_capacity;
+        config.max_think_tokens = self.agent_max_think_tokens;
+        config.ha_url = ha_url;
+        config
+    }
+}
+
+/// Pure-Rust Home Assistant Conversation Agent powered by Cactus Needle 3.
+#[derive(Parser, Debug)]
+#[command(name = "quickwah-agent", version, about)]
+pub struct AgentArgs {
+    #[command(flatten)]
+    pub threads: ThreadArgs,
+
+    #[command(flatten)]
+    pub ha: HaArgs,
+
+    #[command(flatten)]
+    pub agent: AgentOptions,
 }
 
 /// Runs the standalone Home Assistant Conversation Agent server (`quickwah-agent`).
@@ -112,39 +131,35 @@ pub async fn run() -> Result<()> {
     let args = AgentArgs::parse();
 
     init_tracing();
-    let num_threads = init_rayon(args.threads)?;
+    let num_threads = init_rayon(args.threads.threads)?;
 
-    let mut config = AgentConfig::default()
-        .with_ha_token(args.ha_token)
-        .with_api_key(args.api_key);
-    config.depth = usize::from(args.depth);
-    config.confidence = ConfidenceThresholds::new(args.act_threshold, args.confirm_threshold);
-    config.max_tools = usize::from(args.max_tools);
-    config.prefix_cache_capacity = args.prefix_cache_capacity;
-    config.max_think_tokens = args.max_think_tokens;
-    config.ha_url = args.ha_url;
+    let config = args.agent.to_agent_config(args.ha.ha_url, args.ha.ha_token);
 
     info!(
-        bind = %args.bind,
-        model_path = %args.model_path.display(),
-        depth = config.depth,
+        agent_bind = %args.agent.agent_bind,
+        agent_model_path = %args.agent.agent_model_path.display(),
+        agent_depth = config.depth,
         threads = num_threads,
-        max_concurrent = args.max_concurrent,
-        act_threshold = config.confidence.act,
-        confirm_threshold = config.confidence.confirm,
-        max_tools = config.effective_max_tools(),
-        prefix_cache_capacity = config.prefix_cache_capacity,
-        max_think_tokens = ?config.max_think_tokens,
+        agent_max_concurrent = args.agent.agent_max_concurrent,
+        agent_act_threshold = config.confidence.act,
+        agent_confirm_threshold = config.confidence.confirm,
+        agent_max_tools = config.effective_max_tools(),
+        agent_prefix_cache_capacity = config.prefix_cache_capacity,
+        agent_max_think_tokens = ?config.max_think_tokens,
         ha_configured = config.ha_url.is_some() && config.has_ha_token(),
-        ha_refresh_secs = args.ha_refresh_secs,
+        ha_refresh_secs = args.ha.ha_refresh_secs,
         "starting quickwah-agent"
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let model = Arc::new(
-        NeedleModel::from_file(&args.model_path)
-            .with_context(|| format!("failed to load model from {}", args.model_path.display()))?,
+        NeedleModel::from_file(&args.agent.agent_model_path).with_context(|| {
+            format!(
+                "failed to load model from {}",
+                args.agent.agent_model_path.display()
+            )
+        })?,
     );
     let backend = Arc::new(NeedleBackend::new(model, config.prefix_cache_capacity));
 
@@ -154,7 +169,7 @@ pub async fn run() -> Result<()> {
         match HaClientConfig::new(
             ha_url,
             ha_token.to_owned(),
-            args.ha_refresh_secs,
+            args.ha.ha_refresh_secs,
             Vec::new(),
         ) {
             Ok(ha_cfg) => {
@@ -180,11 +195,14 @@ pub async fn run() -> Result<()> {
         agent = agent.with_ha_registry(registry);
     }
     let agent = Arc::new(agent);
-    let state = Arc::new(HttpServerState::new(agent, args.max_concurrent.get()));
+    let state = Arc::new(HttpServerState::new(
+        agent,
+        args.agent.agent_max_concurrent.get(),
+    ));
 
-    let listener = TcpListener::bind(&args.bind)
+    let listener = TcpListener::bind(&args.agent.agent_bind)
         .await
-        .with_context(|| format!("failed to bind HTTP listener on {}", args.bind))?;
+        .with_context(|| format!("failed to bind HTTP listener on {}", args.agent.agent_bind))?;
     let local_addr = listener.local_addr()?;
     info!(address = %local_addr, "OpenAI-compatible conversation agent listening");
 
@@ -213,55 +231,99 @@ mod tests {
     #[test]
     fn cli_defaults_and_bounds() {
         let defaults = AgentArgs::try_parse_from(["quickwah-agent"]).unwrap();
-        assert_eq!(defaults.bind, "0.0.0.0:8080");
-        assert_eq!(defaults.model_path, PathBuf::from("/models/needle3.cact"));
-        assert_eq!(defaults.depth, 20);
-        assert_eq!(defaults.max_tools, DEFAULT_MAX_TOOLS as u8);
-        assert_eq!(defaults.max_think_tokens, None);
-        assert_eq!(defaults.ha_refresh_secs, 3600);
-        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--depth", "1"]).is_err());
-        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--max-tools", "25"]).is_err());
+        assert_eq!(defaults.agent.agent_bind, DEFAULT_AGENT_BIND);
         assert_eq!(
-            AgentArgs::try_parse_from(["quickwah-agent", "--max-think-tokens", "0"])
+            defaults.agent.agent_model_path,
+            PathBuf::from("/models/needle3.cact")
+        );
+        assert_eq!(defaults.agent.agent_depth, 20);
+        assert_eq!(defaults.agent.agent_max_tools, DEFAULT_MAX_TOOLS as u8);
+        assert_eq!(defaults.agent.agent_max_think_tokens, None);
+        assert_eq!(defaults.ha.ha_refresh_secs, 3600);
+        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--agent-depth", "1"]).is_err());
+        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--agent-max-tools", "25"]).is_err());
+        assert_eq!(
+            AgentArgs::try_parse_from(["quickwah-agent", "--agent-max-think-tokens", "0"])
                 .unwrap()
-                .max_think_tokens,
+                .agent
+                .agent_max_think_tokens,
             Some(0)
         );
         assert_eq!(
-            AgentArgs::try_parse_from(["quickwah-agent", "--max-think-tokens", "8"])
+            AgentArgs::try_parse_from(["quickwah-agent", "--agent-max-think-tokens", "8"])
                 .unwrap()
-                .max_think_tokens,
+                .agent
+                .agent_max_think_tokens,
             Some(8)
         );
         assert!(
-            AgentArgs::try_parse_from(["quickwah-agent", "--max-think-tokens", "invalid"]).is_err()
+            AgentArgs::try_parse_from(["quickwah-agent", "--agent-max-think-tokens", "invalid"])
+                .is_err()
         );
 
+        // Legacy unprefixed flags are rejected in favor of unified --agent-* flags.
+        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--bind", "127.0.0.1:8080"]).is_err());
+        assert!(AgentArgs::try_parse_from(["quickwah-agent", "--depth", "12"]).is_err());
+
         let cmd = <AgentArgs as clap::CommandFactory>::command();
-        let expected_envs = [
-            ("bind", "QUICKWAH_AGENT_BIND"),
-            ("model_path", "QUICKWAH_AGENT_MODEL_PATH"),
-            ("depth", "QUICKWAH_AGENT_DEPTH"),
-            ("threads", "QUICKWAH_THREADS"),
-            ("max_concurrent", "QUICKWAH_AGENT_MAX_CONCURRENT"),
-            ("act_threshold", "QUICKWAH_AGENT_ACT_THRESHOLD"),
-            ("confirm_threshold", "QUICKWAH_AGENT_CONFIRM_THRESHOLD"),
-            ("max_tools", "QUICKWAH_AGENT_MAX_TOOLS"),
+        let expected_args = [
+            ("agent_bind", "agent-bind", "QUICKWAH_AGENT_BIND"),
             (
-                "prefix_cache_capacity",
+                "agent_model_path",
+                "agent-model-path",
+                "QUICKWAH_AGENT_MODEL_PATH",
+            ),
+            ("agent_depth", "agent-depth", "QUICKWAH_AGENT_DEPTH"),
+            ("threads", "threads", "QUICKWAH_THREADS"),
+            (
+                "agent_max_concurrent",
+                "agent-max-concurrent",
+                "QUICKWAH_AGENT_MAX_CONCURRENT",
+            ),
+            (
+                "agent_act_threshold",
+                "agent-act-threshold",
+                "QUICKWAH_AGENT_ACT_THRESHOLD",
+            ),
+            (
+                "agent_confirm_threshold",
+                "agent-confirm-threshold",
+                "QUICKWAH_AGENT_CONFIRM_THRESHOLD",
+            ),
+            (
+                "agent_max_tools",
+                "agent-max-tools",
+                "QUICKWAH_AGENT_MAX_TOOLS",
+            ),
+            (
+                "agent_prefix_cache_capacity",
+                "agent-prefix-cache-capacity",
                 "QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY",
             ),
-            ("max_think_tokens", "QUICKWAH_AGENT_MAX_THINK_TOKENS"),
-            ("ha_url", "QUICKWAH_HA_URL"),
-            ("ha_token", "QUICKWAH_HA_TOKEN"),
-            ("ha_refresh_secs", "QUICKWAH_HA_REFRESH_SECS"),
-            ("api_key", "QUICKWAH_AGENT_API_KEY"),
+            (
+                "agent_max_think_tokens",
+                "agent-max-think-tokens",
+                "QUICKWAH_AGENT_MAX_THINK_TOKENS",
+            ),
+            ("ha_url", "ha-url", "QUICKWAH_HA_URL"),
+            ("ha_token", "ha-token", "QUICKWAH_HA_TOKEN"),
+            (
+                "ha_refresh_secs",
+                "ha-refresh-secs",
+                "QUICKWAH_HA_REFRESH_SECS",
+            ),
+            ("agent_api_key", "agent-api-key", "QUICKWAH_AGENT_API_KEY"),
         ];
-        for (id, env_name) in expected_envs {
+        for (id, long_flag, env_name) in expected_args {
             let arg = cmd
                 .get_arguments()
                 .find(|a| a.get_id() == id)
                 .unwrap_or_else(|| panic!("missing CLI arg '{id}'"));
+            assert_eq!(
+                arg.get_long(),
+                Some(long_flag),
+                "unexpected long flag for '{id}'"
+            );
             assert_eq!(
                 arg.get_env().and_then(|s| s.to_str()),
                 Some(env_name),

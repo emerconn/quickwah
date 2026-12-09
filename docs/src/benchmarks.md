@@ -89,7 +89,7 @@ Full `STT (L=8) → Agent (L=4..20) → TTS (Pico)` turn measured against the si
 | `jfk_short.wav` (3.75s, burst) | **112 ms** (33.6× RT) | **10.2 ms** (368× RT) |
 | `jfk.wav` (11s, burst) | **394 ms** (27.9× RT) | **38.1 ms** (289× RT) |
 | Live-stream tail (3.75s / 11s) | **115 ms / 353 ms** (`≤ burst` on 11s) | **10.4 ms / 35.7 ms** |
-| Live-stream tail + 1.0s VAD silence (`--reuse-encoder-on-silence`) | **136 ms / 241 ms** | **9.6 ms / 20.7 ms** |
+| Live-stream tail + 1.0s VAD silence (`--stt-reuse-encoder-on-silence`) | **136 ms / 241 ms** | **9.6 ms / 20.7 ms** |
 
 ### Decoder Layer Scaling (`QUICKWAH_STT_LAYERS`)
 
