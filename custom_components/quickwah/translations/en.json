@@ -62,12 +62,11 @@
     "step": {
       "init": {
         "title": "Quickwah Agent options",
-        "description": "Update the Quickwah Agent connection, model, instructions, and enabled LLM APIs.",
+        "description": "Update the Quickwah Agent connection, model, and enabled LLM APIs.",
         "data": {
           "url": "Quickwah Agent URL",
           "api_key": "API key (optional)",
           "model": "Model",
-          "prompt": "Instructions",
           "llm_hass_api": "Control Home Assistant (LLM APIs)"
         }
       }

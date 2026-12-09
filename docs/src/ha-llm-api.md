@@ -47,7 +47,7 @@ When adding **Quickwah**, the 3-step Config Flow handles setup end-to-end:
 2. **Wyoming STT & TTS *(optional)*:** Automatically registers Home Assistant's built-in **Wyoming** integrations for `quickwah-stt` (`:10300`) and `quickwah-tts` (`:10200`) so HA Core continues to maintain STT/TTS. Existing Wyoming entries for the same host and port are reused automatically; set a port to `0` to skip.
 3. **Assist Voice Pipeline *(optional)*:** Creates a new **Quickwah** Assist pipeline (or updates an existing pipeline) wired to `conversation.quickwah_agent`, your STT/TTS entities, voice, *"Prefer handling commands locally"*, and optional preferred-pipeline selection.
 
-After setup, click **Configure** (gear icon) on the **Quickwah** integration anytime to adjust the agent URL, API key, model, system instructions, or enabled Assist LLM APIs.
+After setup, click **Configure** (gear icon) on the **Quickwah** integration anytime to adjust the Quickwah Agent URL, API key, model, or enabled LLM APIs.
 
 *(Optional)* To control helpers such as `input_select.*` (which Home Assistant does not expose to Assist by default), go to **Settings → Voice assistants → Expose**, click **Expose entities**, and expose the helper. Keep `QUICKWAH_AGENT_DEPTH` at its default (`20`) for full Needle 3 reasoning capacity.
 

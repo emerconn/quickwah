@@ -22,7 +22,6 @@ from homeassistant.const import (
     CONF_LLM_HASS_API,
     CONF_MODEL,
     CONF_PORT,
-    CONF_PROMPT,
     CONF_URL,
 )
 from homeassistant.core import HomeAssistant, callback
@@ -34,7 +33,6 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
-    TemplateSelector,
 )
 
 from .const import (
@@ -59,7 +57,6 @@ from .const import (
     DEFAULT_LANGUAGE,
     DEFAULT_MODEL,
     DEFAULT_PIPELINE_NAME,
-    DEFAULT_PROMPT,
     DEFAULT_STT_PORT,
     DEFAULT_TTS_PORT,
     DOMAIN,
@@ -201,7 +198,6 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
                     self._data = {
                         CONF_URL: base_url,
                         CONF_MODEL: model,
-                        CONF_PROMPT: DEFAULT_PROMPT,
                         CONF_LLM_HASS_API: [DOMAIN],
                     }
                     if api_key:
@@ -445,7 +441,7 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class QuickwahOptionsFlow(OptionsFlowWithReload):
-    """Options flow for tuning Quickwah agent URL, model, prompt, and LLM APIs."""
+    """Options flow for tuning Quickwah Agent URL, model, and enabled LLM APIs."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -463,7 +459,6 @@ class QuickwahOptionsFlow(OptionsFlowWithReload):
                 else str(current.get(CONF_API_KEY) or "").strip()
             )
             model = str(user_input.get(CONF_MODEL) or DEFAULT_MODEL).strip() or DEFAULT_MODEL
-            prompt = str(user_input.get(CONF_PROMPT) or DEFAULT_PROMPT).strip() or DEFAULT_PROMPT
             llm_apis = user_input.get(CONF_LLM_HASS_API)
             if not isinstance(llm_apis, list):
                 llm_apis = [DOMAIN]
@@ -476,7 +471,6 @@ class QuickwahOptionsFlow(OptionsFlowWithReload):
                 options: dict[str, Any] = {
                     CONF_URL: base_url,
                     CONF_MODEL: model,
-                    CONF_PROMPT: prompt,
                     CONF_LLM_HASS_API: llm_apis,
                 }
                 if api_key:
@@ -505,10 +499,6 @@ class QuickwahOptionsFlow(OptionsFlowWithReload):
                     CONF_MODEL,
                     default=str(current.get(CONF_MODEL) or DEFAULT_MODEL),
                 ): str,
-                probatio.Optional(
-                    CONF_PROMPT,
-                    default=str(current.get(CONF_PROMPT) or DEFAULT_PROMPT),
-                ): TemplateSelector(),
                 probatio.Optional(
                     CONF_LLM_HASS_API,
                     default=list(current_apis),

@@ -886,14 +886,13 @@ def test_options_flow_updates_agent_options(monkeypatch: pytest.MonkeyPatch) -> 
             {
                 "url": "http://127.0.0.1:10400/v1",
                 "model": "quickwah-agent",
-                "prompt": "Custom prompt.",
                 "llm_hass_api": ["quickwah"],
             }
         )
     )
     assert res["type"] == "create_entry"
     assert res["data"]["url"] == "http://127.0.0.1:10400"
-    assert res["data"]["prompt"] == "Custom prompt."
+    assert "prompt" not in res["data"]
     assert res["data"]["llm_hass_api"] == ["quickwah"]
 
 
