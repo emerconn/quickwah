@@ -2643,6 +2643,244 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn albert_fused_qkv_and_mmap_layers_int8_zero_copy() {
+        use crate::config::{AlbertConfig, DecoderConfig};
+
+        let e = 16usize;
+        let h = 16usize;
+        let inter = 32usize;
+        let vocab = 8usize;
+        let max_pos = 12usize;
+        let p = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+
+        let make_vals = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 31 + seed * 17 + 7) % 89) as f32 - 44.0) * 0.015)
+                .collect()
+        };
+
+        let mut fp32_builder = TestStBuilder::new();
+        let add_plain = |b: &mut TestStBuilder, name: &str, shape: &[usize], seed: usize| {
+            let len: usize = shape.iter().product();
+            b.add_f32(name, shape, &make_vals(len, seed));
+        };
+        add_plain(
+            &mut fp32_builder,
+            "bert.embeddings.word_embeddings.weight",
+            &[vocab, e],
+            1,
+        );
+        add_plain(
+            &mut fp32_builder,
+            "bert.embeddings.position_embeddings.weight",
+            &[max_pos, e],
+            2,
+        );
+        add_plain(
+            &mut fp32_builder,
+            "bert.embeddings.token_type_embeddings.weight",
+            &[2, e],
+            3,
+        );
+        fp32_builder.add_f32("bert.embeddings.LayerNorm.weight", &[e], &vec![1.0; e]);
+        fp32_builder.add_f32("bert.embeddings.LayerNorm.bias", &[e], &vec![0.0; e]);
+        fp32_builder.add_f32(
+            &format!("{p}.attention.LayerNorm.weight"),
+            &[h],
+            &vec![1.0; h],
+        );
+        fp32_builder.add_f32(
+            &format!("{p}.attention.LayerNorm.bias"),
+            &[h],
+            &vec![0.0; h],
+        );
+        fp32_builder.add_f32(
+            &format!("{p}.full_layer_layer_norm.weight"),
+            &[h],
+            &vec![1.0; h],
+        );
+        fp32_builder.add_f32(
+            &format!("{p}.full_layer_layer_norm.bias"),
+            &[h],
+            &vec![0.0; h],
+        );
+
+        let linear_specs: &[(&str, usize, usize, usize)] = &[
+            ("bert.encoder.embedding_hidden_mapping_in", h, e, 10),
+            (&format!("{p}.attention.query"), h, h, 11),
+            (&format!("{p}.attention.key"), h, h, 12),
+            (&format!("{p}.attention.value"), h, h, 13),
+            (&format!("{p}.attention.dense"), h, h, 14),
+            (&format!("{p}.ffn"), inter, h, 15),
+            (&format!("{p}.ffn_output"), h, inter, 16),
+        ];
+
+        // Build INT8 safetensors (all F32 first, then I8, 64-byte aligned header) and dequantized FP32.
+        let mut int8_f32_entries: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        let mut int8_i8_entries: Vec<(String, Vec<usize>, Vec<i8>)> = Vec::new();
+
+        // Copy non-linear tensors into int8 builder too.
+        for (name, shape, seed) in [
+            ("bert.embeddings.word_embeddings.weight", vec![vocab, e], 1),
+            (
+                "bert.embeddings.position_embeddings.weight",
+                vec![max_pos, e],
+                2,
+            ),
+            (
+                "bert.embeddings.token_type_embeddings.weight",
+                vec![2, e],
+                3,
+            ),
+        ] {
+            let len: usize = shape.iter().product();
+            int8_f32_entries.push((name.to_owned(), shape, make_vals(len, seed)));
+        }
+        for (name, len, val) in [
+            ("bert.embeddings.LayerNorm.weight", e, 1.0f32),
+            ("bert.embeddings.LayerNorm.bias", e, 0.0f32),
+            (&format!("{p}.attention.LayerNorm.weight"), h, 1.0f32),
+            (&format!("{p}.attention.LayerNorm.bias"), h, 0.0f32),
+            (&format!("{p}.full_layer_layer_norm.weight"), h, 1.0f32),
+            (&format!("{p}.full_layer_layer_norm.bias"), h, 0.0f32),
+        ] {
+            int8_f32_entries.push((name.to_owned(), vec![len], vec![val; len]));
+        }
+
+        for &(prefix, out_dim, in_dim, seed) in linear_specs {
+            let w_raw = make_vals(out_dim * in_dim, seed);
+            let b_raw = make_vals(out_dim, seed + 100);
+            let (w_q, scales) = quantize_per_channel_i8(&w_raw, out_dim);
+            let w_deq: Vec<f32> = (0..out_dim)
+                .flat_map(|o| {
+                    let s = scales[o];
+                    w_q[o * in_dim..(o + 1) * in_dim]
+                        .iter()
+                        .map(move |&q| f32::from(q) * s)
+                })
+                .collect();
+            fp32_builder.add_f32(&format!("{prefix}.weight"), &[out_dim, in_dim], &w_deq);
+            fp32_builder.add_f32(&format!("{prefix}.bias"), &[out_dim], &b_raw);
+
+            int8_f32_entries.push((format!("{prefix}.weight_scale"), vec![out_dim], scales));
+            int8_f32_entries.push((format!("{prefix}.bias"), vec![out_dim], b_raw));
+            int8_i8_entries.push((format!("{prefix}.weight"), vec![out_dim, in_dim], w_q));
+        }
+
+        // Also add a Conv1d INT8 tensor to verify zero-copy mmap on Conv1dLayer.
+        let cw_raw = make_vals(16 * 16 * 3, 77);
+        let (cw_q, c_scales) = quantize_per_channel_i8(&cw_raw, 16);
+        int8_f32_entries.push(("test_conv.weight_scale".to_owned(), vec![16], c_scales));
+        int8_f32_entries.push(("test_conv.bias".to_owned(), vec![16], vec![0.0; 16]));
+        int8_i8_entries.push(("test_conv.weight".to_owned(), vec![16, 16, 3], cw_q));
+
+        let mut int8_builder = TestStBuilder::new();
+        for (name, shape, vals) in int8_f32_entries {
+            int8_builder.add_f32(&name, &shape, &vals);
+        }
+        for (name, shape, vals) in int8_i8_entries {
+            int8_builder.add_i8(&name, &shape, &vals);
+        }
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "tts_engine_albert_int8_mmap_{}.safetensors",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, int8_builder.finish_bytes()).expect("write temp int8");
+        let st_i8 = SafeTensors::load(&tmp_path).expect("mmap load int8");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let st_f32 = SafeTensors::from_bytes(fp32_builder.finish_bytes()).expect("parse f32");
+
+        // Verify zero-copy mmap on individual LinearLayer and Conv1dLayer.
+        let dense_i8 =
+            LinearLayer::load(&st_i8, &format!("{p}.attention.dense"), h, h, true).expect("dense");
+        match &dense_i8.weight {
+            LinearWeight::Int8 { weight, scales } => {
+                assert!(
+                    weight.is_mapped(),
+                    "mmap LinearLayer I8 weight must be zero-copy"
+                );
+                if cfg!(target_endian = "little") {
+                    assert!(
+                        scales.is_mapped(),
+                        "mmap LinearLayer F32 scales must be zero-copy"
+                    );
+                }
+            }
+            LinearWeight::Fp32(_) => panic!("expected LinearWeight::Int8"),
+        }
+        let conv_i8 =
+            Conv1dLayer::load_plain(&st_i8, "test_conv", 16, 16, 3, 1, 1, 1, true).expect("conv");
+        match &conv_i8.weight {
+            Conv1dWeight::Int8 { weight, scales } => {
+                assert!(
+                    weight.is_mapped(),
+                    "mmap Conv1dLayer I8 weight must be zero-copy"
+                );
+                if cfg!(target_endian = "little") {
+                    assert!(
+                        scales.is_mapped(),
+                        "mmap Conv1dLayer F32 scales must be zero-copy"
+                    );
+                }
+            }
+            Conv1dWeight::Fp32(_) => panic!("expected Conv1dWeight::Int8"),
+        }
+
+        let arch = ArchitectureConfig {
+            hidden_dim: h,
+            n_layer: 1,
+            n_token: vocab,
+            n_mels: 16,
+            style_dim: 16,
+            max_dur: 16,
+            text_encoder_kernel_size: 3,
+            decoder: DecoderConfig {
+                decoder_type: "istftnet".to_owned(),
+                resblock_kernel_sizes: vec![3],
+                upsample_rates: vec![2],
+                upsample_initial_channel: 16,
+                resblock_dilation_sizes: vec![vec![1, 3]],
+                upsample_kernel_sizes: vec![4],
+                gen_istft_n_fft: 20,
+                gen_istft_hop_size: 5,
+            },
+            albert: AlbertConfig {
+                vocab_size: vocab,
+                embedding_size: e,
+                hidden_size: h,
+                num_hidden_layers: 2,
+                num_hidden_groups: 1,
+                num_attention_heads: 2,
+                intermediate_size: inter,
+                max_position_embeddings: max_pos,
+                type_vocab_size: 2,
+                layer_norm_eps: 1e-12,
+            },
+        };
+
+        let albert_i8 = Albert::load(&st_i8, &arch).expect("load albert i8");
+        assert!(
+            matches!(albert_i8.qkv_proj.weight, LinearWeight::Int8 { .. }),
+            "Albert::load must fuse INT8 Q/K/V into LinearWeight::Int8"
+        );
+        let albert_f32 = Albert::load(&st_f32, &arch).expect("load albert f32");
+
+        let tokens = [0usize, 3, 5, 2, 7, 1];
+        let y_i8 = albert_i8.forward(&tokens);
+        let y_f32 = albert_f32.forward(&tokens);
+        assert_eq!(y_i8.len(), y_f32.len());
+        for (idx, (&a, &b)) in y_i8.iter().zip(y_f32.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "Albert INT8 vs dequantized FP32 mismatch at {idx}: i8={a} f32={b}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires local FP32 KittenTTS 2 checkpoints in /tmp/kitten_ref/{pico,nano}"]
     fn real_pico_and_nano_mmap_and_int8_roundtrip() {
         use std::path::Path;
