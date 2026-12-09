@@ -111,12 +111,18 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: nextest
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo nextest run --workspace
       - name: Run quickwah all-features tests
-        run: cargo test -p quickwah --all-features
+        run: cargo nextest run -p quickwah --all-features
+      - name: Run workspace doctests
+        run: cargo test --doc --workspace
 
   test-arm64:
     name: Test [ARM64]
@@ -130,12 +136,18 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: nextest
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo nextest run --workspace
       - name: Run quickwah all-features tests
-        run: cargo test -p quickwah --all-features
+        run: cargo nextest run -p quickwah --all-features
+      - name: Run workspace doctests
+        run: cargo test --doc --workspace
 
   gitleaks:
     name: Gitleaks
