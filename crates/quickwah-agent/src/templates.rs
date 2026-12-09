@@ -460,7 +460,23 @@ pub fn safe_query_followup_fallback(calls: &[ExecutedToolCall]) -> String {
 }
 
 fn format_light_set(args: &Value, target: Option<&str>) -> String {
-    let subject = target.unwrap_or("the lights");
+    let area_lights = if args
+        .get("name")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+        && args.get("domain").is_none()
+    {
+        args.get("area")
+            .or_else(|| args.get("area_name"))
+            .or_else(|| args.get("room"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|a| format!("the {a} lights"))
+    } else {
+        None
+    };
+    let subject = area_lights.as_deref().or(target).unwrap_or("all lights");
     let brightness = args.get("brightness").and_then(value_as_display);
     let color = args.get("color").and_then(Value::as_str);
     let color_temp = args
@@ -594,6 +610,17 @@ fn extract_target(args: &Value, result_json: Option<&Value>) -> Option<String> {
         });
     }
 
+    if let Some(d) = domain {
+        return Some(match d {
+            "light" => "all lights".to_owned(),
+            "fan" => "all fans".to_owned(),
+            "cover" => "all blinds".to_owned(),
+            "switch" => "all switches".to_owned(),
+            "lock" => "all locks".to_owned(),
+            other => format!("all {other}s"),
+        });
+    }
+
     // Fallback: inspect HA `data.success[0].name` if present.
     if let Some(name) = result_json
         .and_then(|j| j.get("data"))
@@ -613,7 +640,14 @@ fn extract_target(args: &Value, result_json: Option<&Value>) -> Option<String> {
 }
 
 fn with_the(name: &str) -> String {
-    if name.to_ascii_lowercase().starts_with("the ") {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("the ")
+        || lower.starts_with("all ")
+        || lower.starts_with("every ")
+        || lower.starts_with("my ")
+        || lower.starts_with("our ")
+        || lower.starts_with("your ")
+    {
         name.to_owned()
     } else {
         format!("the {name}")
@@ -671,6 +705,50 @@ mod tests {
         assert_eq!(
             resolve_tool_followup(&[dim]),
             FollowupResolution::FastConfirmation("Set the living room lamp to 40%.".to_owned())
+        );
+
+        let all_off = ExecutedToolCall {
+            name: "intent__HassTurnOff".to_owned(),
+            arguments: json!({"domain": ["light"]}),
+            result_raw: r#"{"success":true}"#.to_owned(),
+            result_json: Some(json!({"success": true})),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[all_off]),
+            FollowupResolution::FastConfirmation("Turned off all lights.".to_owned())
+        );
+
+        let all_on = ExecutedToolCall {
+            name: "intent__HassTurnOn".to_owned(),
+            arguments: json!({"name": "all lights"}),
+            result_raw: r#"{"success":true}"#.to_owned(),
+            result_json: Some(json!({"success": true})),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[all_on]),
+            FollowupResolution::FastConfirmation("Turned on all lights.".to_owned())
+        );
+
+        let all_green = ExecutedToolCall {
+            name: "light__HassLightSet".to_owned(),
+            arguments: json!({"color": "green"}),
+            result_raw: r#"{"success":true}"#.to_owned(),
+            result_json: Some(json!({"success": true})),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[all_green]),
+            FollowupResolution::FastConfirmation("Set all lights to green.".to_owned())
+        );
+
+        let kitchen_green = ExecutedToolCall {
+            name: "light__HassLightSet".to_owned(),
+            arguments: json!({"area": "kitchen", "color": "green"}),
+            result_raw: r#"{"success":true}"#.to_owned(),
+            result_json: Some(json!({"success": true})),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[kitchen_green]),
+            FollowupResolution::FastConfirmation("Set the kitchen lights to green.".to_owned())
         );
     }
 

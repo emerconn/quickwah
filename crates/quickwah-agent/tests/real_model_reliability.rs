@@ -841,6 +841,10 @@ fn ha_2026_12_prefixed_24_tools_repro() {
         ("Turn all lights on.", "intent__HassTurnOn"),
         ("Turn kitchen lights on.", "intent__HassTurnOn"),
         ("All lights on.", "intent__HassTurnOn"),
+        ("Turn all lights green.", "light__HassLightSet"),
+        ("Turn all lights blue.", "light__HassLightSet"),
+        ("Turn kitchen lights green.", "light__HassLightSet"),
+        ("Turn kitchen lights white.", "light__HassLightSet"),
         (
             "Set thermostat to 70 degrees.",
             "climate__HassClimateSetTemperature",
