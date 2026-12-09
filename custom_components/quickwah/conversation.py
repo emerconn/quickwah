@@ -19,7 +19,6 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -171,8 +170,8 @@ async def async_setup_entry(
 class QuickwahConversationEntity(conversation.ConversationEntity):
     """Native Home Assistant conversation agent powered by quickwah-agent."""
 
-    _attr_has_entity_name = True
-    _attr_name = None
+    _attr_has_entity_name = False
+    _attr_name = DEFAULT_MODEL
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the Quickwah conversation agent entity."""
@@ -181,12 +180,6 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
         llm_apis = merged.get(CONF_LLM_HASS_API, [DOMAIN])
 
         self._attr_unique_id = f"{entry.entry_id}_conversation"
-        self._attr_device_info = dr.DeviceInfo(
-            identifiers={(DOMAIN, f"{entry.entry_id}_agent")},
-            name="Agent",
-            manufacturer="Quickwah",
-            entry_type=dr.DeviceEntryType.SERVICE,
-        )
         if llm_apis:
             self._attr_supported_features = conversation.ConversationEntityFeature.CONTROL
 
