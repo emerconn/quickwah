@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.12.0](https://github.com/emerconn/quickwah/compare/v0.11.0...v0.12.0) (2026-12-09)
+
+
+### Features
+
+* **ha:** add Quickwah UpdateEntity and expose version on /healthz ([#239](https://github.com/emerconn/quickwah/issues/239)) ([2ca4086](https://github.com/emerconn/quickwah/commit/2ca40864c45ff50f727ba5253fa4a402f521b63c))
+
+
+### Bug Fixes
+
+* **ha:** define CONFIG_SCHEMA to resolve hassfest warning ([#240](https://github.com/emerconn/quickwah/issues/240)) ([6ad9159](https://github.com/emerconn/quickwah/commit/6ad9159809fdf727cb65c16589d9603bd861a9ff))
+* **ha:** polish setup UI, voice names, transparent brand marks, and ToolResult ([#237](https://github.com/emerconn/quickwah/issues/237)) ([187de9d](https://github.com/emerconn/quickwah/commit/187de9d39a30527bc89e41e5495c3bfcbb411044))
+* **py:** resolve Ruff formatting, lint, and Mypy findings ([#243](https://github.com/emerconn/quickwah/issues/243)) ([fb027cc](https://github.com/emerconn/quickwah/commit/fb027cce79ff208688102dbd13d3e91599b8b2b1))
+
+
+### CI
+
+* add Python lint/typecheck/SAST gates and standardize CI workflows ([#241](https://github.com/emerconn/quickwah/issues/241)) ([22910f6](https://github.com/emerconn/quickwah/commit/22910f6a6ba0a33fe63ff109072be9c157dad9cf))
+* consolidate Rust and Python lint jobs to reduce runner contention ([#246](https://github.com/emerconn/quickwah/issues/246)) ([d02ae04](https://github.com/emerconn/quickwah/commit/d02ae04d406762a1f099e6c4a05b2564c4ef4614))
+* move container image builds to dedicated container.yaml workflow ([#245](https://github.com/emerconn/quickwah/issues/245)) ([1082789](https://github.com/emerconn/quickwah/commit/1082789ff7a2ae59b2cc74898e9c834e9c9c0093))
+* skip redundant non-caching checks on push to main ([#244](https://github.com/emerconn/quickwah/issues/244)) ([8e5f922](https://github.com/emerconn/quickwah/commit/8e5f9227914306fb2752f87310f049d6330fe9c9))
+
+
+### Chores
+
+* **deps:** update github actions ([#242](https://github.com/emerconn/quickwah/issues/242)) ([0cd20fe](https://github.com/emerconn/quickwah/commit/0cd20fe36682b83e9ed2b82c32240699e72a5f62))
+
 ## [0.11.0](https://github.com/emerconn/quickwah/compare/v0.10.0...v0.11.0) (2026-12-09)
 
 
