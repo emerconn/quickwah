@@ -4,6 +4,7 @@
 //! (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`, scalar fallback).
 
 pub mod config;
+pub(crate) mod conv1d_simd;
 pub(crate) mod convt_adain_simd;
 pub mod frontend;
 pub mod kernels;

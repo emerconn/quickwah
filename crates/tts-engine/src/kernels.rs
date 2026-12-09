@@ -612,9 +612,9 @@ pub const fn conv_transpose1d_out_len(
 
 /// 1D convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`, writing into `output[..c_out * t_out]`.
 ///
-/// Uses zero-copy, 4-channel-unrolled SIMD AXPY for `stride == 1` (covering >95% of
-/// generator & decoder FLOPs) and direct SIMD loops for `stride > 1`.
-/// Returns `t_out`.
+/// Uses L1-time-tiled (`T_tile = 256`) 4-output-channel × 8/16-frame runtime-dispatched SIMD
+/// microkernels (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`, scalar fallback) so `[C_in, T_tile]` stays
+/// hot in L1d cache across output channels. Returns `t_out`.
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d_into(
     input: &[f32],
@@ -629,84 +629,19 @@ pub fn conv1d_into(
     dilation: usize,
     output: &mut [f32],
 ) -> usize {
-    let t_out = conv1d_out_len(t_in, kernel_size, stride, padding, dilation);
-    let output = &mut output[..c_out * t_out];
-
-    let work = c_out * c_in * kernel_size * t_out;
-    let use_par = work >= 32_768 && c_out >= 8;
-
-    let compute_channel = |co: usize, out_ch: &mut [f32]| {
-        if let Some(b) = bias {
-            out_ch.fill(b[co]);
-        } else {
-            out_ch.fill(0.0);
-        }
-        let w_co = &weight[co * c_in * kernel_size..(co + 1) * c_in * kernel_size];
-
-        if stride == 1 {
-            for k in 0..kernel_size {
-                let k_off = k * dilation;
-                // Valid t_out satisfies: 0 <= t_out + k_off - padding < t_in
-                let t_start = padding.saturating_sub(k_off);
-                let t_end = (t_in + padding).saturating_sub(k_off).min(t_out);
-                if t_start >= t_end {
-                    continue;
-                }
-                let in_start = t_start + k_off - padding;
-                let span = t_end - t_start;
-                let dst = &mut out_ch[t_start..t_end];
-
-                let mut ci = 0usize;
-                while ci + 4 <= c_in {
-                    let w0 = w_co[ci * kernel_size + k];
-                    let w1 = w_co[(ci + 1) * kernel_size + k];
-                    let w2 = w_co[(ci + 2) * kernel_size + k];
-                    let w3 = w_co[(ci + 3) * kernel_size + k];
-                    let s0 = &input[ci * t_in + in_start..ci * t_in + in_start + span];
-                    let s1 = &input[(ci + 1) * t_in + in_start..(ci + 1) * t_in + in_start + span];
-                    let s2 = &input[(ci + 2) * t_in + in_start..(ci + 2) * t_in + in_start + span];
-                    let s3 = &input[(ci + 3) * t_in + in_start..(ci + 3) * t_in + in_start + span];
-                    axpy4_f32(dst, s0, w0, s1, w1, s2, w2, s3, w3);
-                    ci += 4;
-                }
-                while ci < c_in {
-                    let w = w_co[ci * kernel_size + k];
-                    let src = &input[ci * t_in + in_start..ci * t_in + in_start + span];
-                    axpy_f32(dst, src, w);
-                    ci += 1;
-                }
-            }
-        } else {
-            for ci in 0..c_in {
-                let in_ch = &input[ci * t_in..(ci + 1) * t_in];
-                let w_ci = &w_co[ci * kernel_size..(ci + 1) * kernel_size];
-                for (t, out_val) in out_ch.iter_mut().enumerate() {
-                    let base = (t * stride) as isize - padding as isize;
-                    let mut sum = 0.0f32;
-                    for (k, &wk) in w_ci.iter().enumerate() {
-                        let idx = base + (k * dilation) as isize;
-                        if idx >= 0 && (idx as usize) < t_in {
-                            sum += wk * in_ch[idx as usize];
-                        }
-                    }
-                    *out_val += sum;
-                }
-            }
-        }
-    };
-
-    if use_par {
-        output
-            .par_chunks_mut(t_out)
-            .enumerate()
-            .for_each(|(co, out_ch)| compute_channel(co, out_ch));
-    } else {
-        for (co, out_ch) in output.chunks_mut(t_out).enumerate() {
-            compute_channel(co, out_ch);
-        }
-    }
-
-    t_out
+    crate::conv1d_simd::conv1d_into(
+        input,
+        c_in,
+        t_in,
+        weight,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        output,
+    )
 }
 
 /// 1D convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`.
