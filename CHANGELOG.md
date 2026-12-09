@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.0](https://github.com/emerconn/quickwah/compare/v0.10.0...v0.11.0) (2026-12-09)
+
+
+### Features
+
+* **ha:** add native conversation agent, Wyoming setup, and Assist pipeline config flow ([#236](https://github.com/emerconn/quickwah/issues/236)) ([6b0ed07](https://github.com/emerconn/quickwah/commit/6b0ed07ba1b3c5793a562e32a0adbd72eccbc71d))
+* **scripts:** add --dry-run mode and read-only default to test_ha_assist.py ([#234](https://github.com/emerconn/quickwah/issues/234)) ([45947bc](https://github.com/emerconn/quickwah/commit/45947bcba2b1eb99048740a628c262f3cbcc7045))
+
 ## [0.10.0](https://github.com/emerconn/quickwah/compare/v0.9.0...v0.10.0) (2026-12-09)
 
 
