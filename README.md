@@ -99,6 +99,7 @@ Full documentation is published at **[emerconn.github.io/quickwah](https://emerc
 
 - [Installation](https://emerconn.github.io/quickwah/installation.html) — Deploy all-in-one `quickwah` or standalone `quickwah-stt` / `quickwah-agent` / `quickwah-tts` containers with Docker Compose, Docker CLI, Kubernetes, or build from source.
 - [Usage & Configuration](https://emerconn.github.io/quickwah/usage.html) — Connect STT, Conversation Agent, and TTS to Home Assistant and tune flags and environment variables.
+- [Home Assistant LLM API](https://emerconn.github.io/quickwah/ha-llm-api.html) — Install and configure the optional `custom_components/quickwah` HA integration for compact, enum-constrained tool calling.
 - [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Detailed container-to-container, latency, CPU, memory, and layer-scaling results on Desktop and Celeron J4125 NAS.
 - [Architecture & Roadmap](https://emerconn.github.io/quickwah/architecture.html) — End-to-end voice pipeline, workspace layout, and multi-target packaging.
 - [Specifications](https://emerconn.github.io/quickwah/whistle-spec.html) — [Whistle STT](https://emerconn.github.io/quickwah/whistle-spec.html), [Needle 3 Agent](https://emerconn.github.io/quickwah/needle-spec.html), and [KittenTTS 2](https://emerconn.github.io/quickwah/tts-spec.html).

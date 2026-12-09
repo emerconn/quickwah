@@ -3,6 +3,7 @@
 - [Overview](index.md)
 - [Installation](installation.md)
 - [Usage & Configuration](usage.md)
+- [Home Assistant LLM API](ha-llm-api.md)
 - [Benchmarks](benchmarks.md)
 - [Architecture & Roadmap](architecture.md)
 
