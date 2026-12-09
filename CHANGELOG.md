@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.9.0](https://github.com/emerconn/quickwah/compare/v0.8.1...v0.9.0) (2026-12-09)
+
+
+### Features
+
+* **ha:** add Quickwah Home Assistant LLM API custom component ([#225](https://github.com/emerconn/quickwah/issues/225)) ([7998c6e](https://github.com/emerconn/quickwah/commit/7998c6eee8cac2dcbdf3c2e510f29983ec8b61ce))
+
+
+### Bug Fixes
+
+* **agent:** improve light tool shortlisting, schema filtering, and confirmations ([#216](https://github.com/emerconn/quickwah/issues/216)) ([63aa58c](https://github.com/emerconn/quickwah/commit/63aa58c11a29f813e16e1b26790d0c603a6c0afe))
+* **agent:** normalize HA 2026.12 prefixed intent tools and sanitize arguments ([#213](https://github.com/emerconn/quickwah/issues/213)) ([86e0299](https://github.com/emerconn/quickwah/commit/86e0299a82a3c0d1bdebd5caf585f66b2c01a1af))
+* **agent:** support HA LiteLLM tool replies, compact enum tools, and tool-call logging ([#224](https://github.com/emerconn/quickwah/issues/224)) ([ccf26df](https://github.com/emerconn/quickwah/commit/ccf26df732c6c4e5334386d556d02c880a4b78d4))
+
+
+### Documentation
+
+* **agents:** document no mini-hassil architectural boundary ([#217](https://github.com/emerconn/quickwah/issues/217)) ([07b9cce](https://github.com/emerconn/quickwah/commit/07b9cce1d8c9e8ff6822919de31e7af6506fdced))
+* **agents:** document no mini-hassil architectural boundary for quickwah-agent ([07b9cce](https://github.com/emerconn/quickwah/commit/07b9cce1d8c9e8ff6822919de31e7af6506fdced))
+* **agents:** require temporary worktrees and cleanup for PR work ([#214](https://github.com/emerconn/quickwah/issues/214)) ([f2fe32d](https://github.com/emerconn/quickwah/commit/f2fe32db8aa5a7cd05b1c0df7736a71ec10edcf3))
+
+
+### Chores
+
+* add HA Assist API smoke-test script and update AGENTS.md ([#226](https://github.com/emerconn/quickwah/issues/226)) ([1229d62](https://github.com/emerconn/quickwah/commit/1229d62a7f1a4c51e98e215debfcda8a22890e3e))
+* **deps:** lock file maintenance ([#218](https://github.com/emerconn/quickwah/issues/218)) ([3bea6d7](https://github.com/emerconn/quickwah/commit/3bea6d72870f832fba4d9b12dd3ea24a8af53b2f))
+* **deps:** update github actions ([#223](https://github.com/emerconn/quickwah/issues/223)) ([e68b49b](https://github.com/emerconn/quickwah/commit/e68b49b61871e8e11feb82d499365483ca0ea653))
+
 ## [0.8.1](https://github.com/emerconn/quickwah/compare/v0.8.0...v0.8.1) (2026-12-09)
 
 
