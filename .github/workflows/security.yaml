@@ -25,7 +25,6 @@ jobs:
       contents: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
-      python: ${{ steps.filter.outputs.python }}
       actions: ${{ steps.filter.outputs.actions }}
     steps:
       - name: Checkout
@@ -43,20 +42,14 @@ jobs:
         run: |
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "python=true" >> "$GITHUB_OUTPUT"
             echo "actions=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
-          if grep -Eq '^(crates/|Dockerfile$|\.github/workflows/security\.yaml$)' <<< "$changed"; then
+          if grep -Eq '^(crates/|Dockerfile$|pyproject\.toml$|\.github/workflows/security\.yaml$)|\.py$' <<< "$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
-          if grep -Eq '(\.py$|^pyproject\.toml$|^\.github/workflows/security\.yaml$)' <<< "$changed"; then
-            echo "python=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "python=false" >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^\.github/(workflows|actions)/' <<< "$changed"; then
             echo "actions=true" >> "$GITHUB_OUTPUT"
@@ -65,7 +58,7 @@ jobs:
           fi
 
   opengrep:
-    name: Opengrep [rs]
+    name: Opengrep
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -97,8 +90,9 @@ jobs:
             --force-color \
             --config "${RUNNER_TEMP}/opengrep-rules/rust" \
             --config "${RUNNER_TEMP}/opengrep-rules/dockerfile" \
+            --config "${RUNNER_TEMP}/opengrep-rules/python" \
             --sarif-output "${RUNNER_TEMP}/opengrep-raw.sarif" \
-            crates Dockerfile
+            crates Dockerfile custom_components scripts
           jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
             "${RUNNER_TEMP}/opengrep-raw.sarif" > "${RUNNER_TEMP}/opengrep.sarif"
 
@@ -107,47 +101,6 @@ jobs:
         with:
           sarif_file: ${{ runner.temp }}/opengrep.sarif
           category: opengrep
-
-  opengrep-python:
-    name: Opengrep [py]
-    needs: changes
-    if: needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      security-events: write
-    env:
-      OPENGREP_VERSION: v2.1.0
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install Opengrep
-        run: |
-          curl -fsSL \
-            "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_x86" \
-            -o "${RUNNER_TEMP}/opengrep"
-          chmod +x "${RUNNER_TEMP}/opengrep"
-          git clone --depth 1 https://github.com/opengrep/opengrep-rules.git "${RUNNER_TEMP}/opengrep-rules"
-
-      - name: Run Opengrep
-        run: |
-          "${RUNNER_TEMP}/opengrep" scan \
-            --force-color \
-            --config "${RUNNER_TEMP}/opengrep-rules/python" \
-            --sarif-output "${RUNNER_TEMP}/opengrep-python-raw.sarif" \
-            custom_components scripts
-          jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
-            "${RUNNER_TEMP}/opengrep-python-raw.sarif" > "${RUNNER_TEMP}/opengrep-python.sarif"
-
-      - name: Upload SARIF
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
-        with:
-          sarif_file: ${{ runner.temp }}/opengrep-python.sarif
-          category: opengrep-python
 
   zizmor:
     name: Zizmor [actions]
