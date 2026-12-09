@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::Result;
 use tokio::io::{AsyncWrite, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 use tts_engine::{SynthesisOutput, TtsEngine, TtsError, VoiceMeta};
 use wyoming::{
@@ -30,6 +30,10 @@ pub const DEFAULT_CHUNK_SAMPLES: usize = 2_400;
 
 /// Default maximum number of concurrent synthesis requests.
 pub const DEFAULT_MAX_CONCURRENT: usize = 2;
+
+/// Bounded channel capacity (in sentence chunks) between the blocking synthesis
+/// thread and the async Wyoming TCP writer.
+const STREAM_CHANNEL_CAPACITY: usize = 4;
 
 /// Upstream model attribution name advertised in Wyoming `info` responses.
 pub const KITTEN_ATTRIBUTION_NAME: &str = "KittenML";
@@ -63,6 +67,30 @@ pub trait Synthesizer: Send + Sync + 'static {
         voice: Option<&str>,
         speed: f32,
     ) -> Result<SynthesisOutput, TtsError>;
+
+    /// Synthesizes `text` incrementally, invoking `on_chunk` with each
+    /// post-processed `f32` PCM chunk as soon as it finishes synthesizing.
+    ///
+    /// Returning `false` from `on_chunk` cancels synthesis early so remaining
+    /// chunks are not synthesized. The default implementation delegates to
+    /// [`Self::synthesize`] and emits the full output as a single chunk.
+    fn synthesize_streaming(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+        on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<usize, TtsError> {
+        let output = self.synthesize(text, voice, speed)?;
+        if output.samples.is_empty() {
+            return Ok(0);
+        }
+        if on_chunk(&output.samples) {
+            Ok(output.samples.len())
+        } else {
+            Ok(0)
+        }
+    }
 }
 
 impl Synthesizer for TtsEngine {
@@ -93,6 +121,16 @@ impl Synthesizer for TtsEngine {
         speed: f32,
     ) -> Result<SynthesisOutput, TtsError> {
         Self::synthesize(self, text, voice, speed)
+    }
+
+    fn synthesize_streaming(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+        on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<usize, TtsError> {
+        Self::synthesize_streaming(self, text, voice, speed, on_chunk)
     }
 }
 
@@ -345,6 +383,50 @@ fn validate_synthesize_request(
     })
 }
 
+struct StreamMetrics {
+    audio_started: bool,
+    ttfa_ms: f64,
+    chunks_sent: usize,
+    total_samples: usize,
+}
+
+async fn stream_chunks_to_writer<W>(
+    rx: &mut mpsc::Receiver<Vec<f32>>,
+    writer: &mut W,
+    format: AudioFormat,
+    chunk_samples: usize,
+    started: Instant,
+) -> Result<StreamMetrics>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut metrics = StreamMetrics {
+        audio_started: false,
+        ttfa_ms: 0.0,
+        chunks_sent: 0,
+        total_samples: 0,
+    };
+
+    while let Some(samples) = rx.recv().await {
+        if samples.is_empty() {
+            continue;
+        }
+        if !metrics.audio_started {
+            metrics.ttfa_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            write_event(writer, &build_audio_start_event(format, None)).await?;
+            metrics.audio_started = true;
+        }
+        for chunk in samples.chunks(chunk_samples) {
+            let pcm = f32_to_pcm16_le(chunk);
+            write_event(writer, &build_audio_chunk_event(format, pcm, None)).await?;
+            metrics.chunks_sent += 1;
+        }
+        metrics.total_samples += samples.len();
+    }
+
+    Ok(metrics)
+}
+
 async fn handle_synthesize<W>(
     event: &WyomingEvent,
     peer: SocketAddr,
@@ -372,20 +454,41 @@ where
     };
 
     let synth = Arc::clone(&state.synthesizer);
+    let sample_rate = synth.sample_rate();
+    let format = AudioFormat::new(sample_rate, 2, 1);
     let text_chars = text.chars().count();
     let text_for_log = text.clone();
     let voice_for_task = resolved_voice.clone();
     let speed = state.speed;
     let started = Instant::now();
 
-    let synth_result = tokio::task::spawn_blocking(move || {
+    let (tx, mut rx) = mpsc::channel::<Vec<f32>>(STREAM_CHANNEL_CAPACITY);
+    let synth_handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        synth.synthesize(&text, Some(&voice_for_task), speed)
-    })
-    .await;
+        synth.synthesize_streaming(&text, Some(&voice_for_task), speed, &mut |pcm| {
+            tx.blocking_send(pcm.to_vec()).is_ok()
+        })
+    });
 
-    let output = match synth_result {
-        Ok(Ok(output)) => output,
+    let mut metrics = match stream_chunks_to_writer(
+        &mut rx,
+        writer,
+        format,
+        state.chunk_samples,
+        started,
+    )
+    .await
+    {
+        Ok(metrics) => metrics,
+        Err(err) => {
+            drop(rx);
+            let _ = synth_handle.await;
+            return Err(err);
+        }
+    };
+
+    match synth_handle.await {
+        Ok(Ok(_)) => {}
         Ok(Err(err)) => {
             warn!(peer = %peer, voice = %resolved_voice, error = %err, "TTS synthesis failed");
             let err_event = build_error_event(&err.to_string(), Some(tts_error_code(&err)));
@@ -399,37 +502,32 @@ where
             write_event(writer, &err_event).await?;
             return Ok(());
         }
-    };
+    }
+
+    if !metrics.audio_started {
+        metrics.ttfa_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        write_event(writer, &build_audio_start_event(format, None)).await?;
+    }
+    write_event(writer, &build_audio_stop_event(None)).await?;
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
-    let audio_secs = f64::from(output.duration_secs());
+    let audio_secs = (metrics.total_samples as f64) / f64::from(sample_rate);
     let rtf = if audio_secs > 0.0 {
         (elapsed_ms / 1_000.0) / audio_secs
     } else {
         0.0
     };
 
-    let format = AudioFormat::new(output.sample_rate, 2, 1);
-    write_event(writer, &build_audio_start_event(format, None)).await?;
-
-    let mut chunks_sent = 0_usize;
-    for chunk in output.samples.chunks(state.chunk_samples) {
-        let pcm = f32_to_pcm16_le(chunk);
-        write_event(writer, &build_audio_chunk_event(format, pcm, None)).await?;
-        chunks_sent += 1;
-    }
-
-    write_event(writer, &build_audio_stop_event(None)).await?;
-
     info!(
         peer = %peer,
         voice = %resolved_voice,
         chars = text_chars,
         text = %text_for_log,
-        samples = output.samples.len(),
-        sample_rate = output.sample_rate,
-        chunks = chunks_sent,
+        samples = metrics.total_samples,
+        sample_rate = sample_rate,
+        chunks = metrics.chunks_sent,
         audio_secs = format_args!("{audio_secs:.2}"),
+        ttfa_ms = format_args!("{:.1}", metrics.ttfa_ms),
         elapsed_ms = format_args!("{elapsed_ms:.1}"),
         rtf = format_args!("{rtf:.3}"),
         "synthesized and streamed Wyoming TTS audio"

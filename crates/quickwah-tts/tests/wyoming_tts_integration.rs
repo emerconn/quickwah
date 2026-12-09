@@ -1,8 +1,8 @@
 //! Loopback TCP integration tests for `quickwah-tts`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use quickwah_tts::{ServerConfig, ServerState, Synthesizer, run_server};
@@ -493,6 +493,385 @@ async fn e2e_real_kitten_pico_over_wyoming_tcp() {
         .sum();
     let rms = (sum_sq / (sample_count as f64)).sqrt();
     assert!(rms > 0.01, "expected audible RMS > 0.01, got {rms:.6}");
+
+    drop(writer);
+    drop(reader);
+    shutdown_tx.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// Multi-sentence mock synthesizer with a controllable gate after sentence 1
+/// for deterministic TTFA, cancellation, and bit-parity streaming tests.
+struct StreamingMockSynthesizer {
+    voices: Vec<VoiceMeta>,
+    sentences: Vec<Vec<f32>>,
+    gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    per_sentence_delay: Duration,
+    fail_on_sentence: Option<usize>,
+    fail_once: AtomicBool,
+    sentences_completed: AtomicUsize,
+}
+
+impl StreamingMockSynthesizer {
+    fn new(sentences: Vec<Vec<f32>>) -> Self {
+        Self {
+            voices: vec![VoiceMeta {
+                key: "eleanor".to_owned(),
+                name: "Eleanor".to_owned(),
+                description: "Warm English female voice".to_owned(),
+            }],
+            sentences,
+            gate: None,
+            per_sentence_delay: Duration::ZERO,
+            fail_on_sentence: None,
+            fail_once: AtomicBool::new(false),
+            sentences_completed: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_gate(mut self, gate: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    fn with_per_sentence_delay(mut self, delay: Duration) -> Self {
+        self.per_sentence_delay = delay;
+        self
+    }
+
+    fn with_fail_once_on_sentence(mut self, sentence_idx: usize) -> Self {
+        self.fail_on_sentence = Some(sentence_idx);
+        self.fail_once = AtomicBool::new(true);
+        self
+    }
+
+    fn sentences_completed(&self) -> usize {
+        self.sentences_completed.load(Ordering::SeqCst)
+    }
+}
+
+impl Synthesizer for StreamingMockSynthesizer {
+    fn model_name(&self) -> &'static str {
+        "Kitten TTS 2 Pico"
+    }
+
+    fn sample_rate(&self) -> u32 {
+        24_000
+    }
+
+    fn available_voices(&self) -> &[VoiceMeta] {
+        &self.voices
+    }
+
+    fn default_voice(&self) -> &'static str {
+        "eleanor"
+    }
+
+    fn resolve_voice_key(&self, voice: Option<&str>) -> Result<&str, TtsError> {
+        match voice.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok("eleanor"),
+            Some(v) if v.eq_ignore_ascii_case("eleanor") => Ok("eleanor"),
+            Some(v) => Err(TtsError::UnknownVoice(v.to_owned())),
+        }
+    }
+
+    fn synthesize(
+        &self,
+        _text: &str,
+        voice: Option<&str>,
+        _speed: f32,
+    ) -> Result<SynthesisOutput, TtsError> {
+        let _ = self.resolve_voice_key(voice)?;
+        let mut samples = Vec::new();
+        for s in &self.sentences {
+            samples.extend_from_slice(s);
+        }
+        Ok(SynthesisOutput {
+            samples,
+            sample_rate: 24_000,
+            durations: vec![1; self.sentences.len()],
+        })
+    }
+
+    fn synthesize_streaming(
+        &self,
+        _text: &str,
+        voice: Option<&str>,
+        _speed: f32,
+        on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<usize, TtsError> {
+        let _ = self.resolve_voice_key(voice)?;
+        let mut total = 0_usize;
+        for (idx, chunk) in self.sentences.iter().enumerate() {
+            if self.fail_on_sentence == Some(idx) && self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(TtsError::G2p(format!(
+                    "synthetic failure at sentence {idx}"
+                )));
+            }
+            if idx > 0 {
+                if let Some(gate) = &self.gate {
+                    let (lock, cvar) = &**gate;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = cvar.wait(open).unwrap();
+                    }
+                }
+                if !self.per_sentence_delay.is_zero() {
+                    std::thread::sleep(self.per_sentence_delay);
+                }
+            }
+            self.sentences_completed.fetch_add(1, Ordering::SeqCst);
+            if !on_chunk(chunk) {
+                break;
+            }
+            total += chunk.len();
+        }
+        Ok(total)
+    }
+}
+
+#[tokio::test]
+async fn streaming_emits_first_chunk_before_later_sentences_complete() {
+    let s1 = vec![0.1, 0.2, 0.3, 0.4];
+    let s2 = vec![-0.1, -0.2, -0.3, -0.4];
+    let s3 = vec![0.5, -0.5, 0.25];
+    let mut expected_all = Vec::new();
+    expected_all.extend_from_slice(&s1);
+    expected_all.extend_from_slice(&s2);
+    expected_all.extend_from_slice(&s3);
+    let expected_s1_pcm = f32_to_pcm16_le(&s1);
+    let expected_all_pcm = f32_to_pcm16_le(&expected_all);
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let synth =
+        Arc::new(StreamingMockSynthesizer::new(vec![s1, s2, s3]).with_gate(Arc::clone(&gate)));
+    let config = ServerConfig {
+        chunk_samples: 4,
+        ..ServerConfig::default()
+    };
+    let (addr, shutdown_tx, server) = start_test_server(Arc::clone(&synth), config).await;
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    let req = SynthesizeRequest {
+        text: "First sentence. Second sentence. Third sentence.".to_owned(),
+        voice: None,
+    };
+    write_event(&mut writer, &req.to_event()).await.unwrap();
+
+    // Sentence 1's audio-start and audio-chunk must arrive while sentence 2+ is still blocked!
+    let start = tokio::time::timeout(Duration::from_secs(2), read_event(&mut reader))
+        .await
+        .expect("timed out waiting for audio-start")
+        .unwrap()
+        .unwrap();
+    assert_eq!(start.event_type, "audio-start");
+
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), read_event(&mut reader))
+        .await
+        .expect("timed out waiting for sentence 1 audio-chunk")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_chunk.event_type, "audio-chunk");
+    assert_eq!(first_chunk.payload, expected_s1_pcm);
+    assert_eq!(
+        synth.sentences_completed(),
+        1,
+        "sentence 1 must stream over TCP before sentence 2+ completes"
+    );
+
+    // Release gate so sentences 2 and 3 synthesize and stream to completion.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    let mut received_pcm = first_chunk.payload;
+    loop {
+        let ev = read_event(&mut reader).await.unwrap().unwrap();
+        match ev.event_type.as_str() {
+            "audio-chunk" => received_pcm.extend_from_slice(&ev.payload),
+            "audio-stop" => break,
+            other => panic!("unexpected event type: {other}"),
+        }
+    }
+
+    assert_eq!(synth.sentences_completed(), 3);
+    assert_eq!(received_pcm, expected_all_pcm);
+
+    drop(writer);
+    drop(reader);
+    shutdown_tx.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn streaming_concatenated_pcm_is_bit_identical_to_non_streaming() {
+    // Deliberately choose sentence lengths that do not evenly divide chunk_samples (4).
+    let s1 = vec![0.0, 0.125, -0.125, 0.25, -0.25];
+    let s2 = vec![0.5, -0.5, 0.75, -0.75, 1.0, -1.0, 0.333];
+    let s3 = vec![-0.333, 0.666, -0.666];
+    let synth = Arc::new(StreamingMockSynthesizer::new(vec![s1, s2, s3]));
+
+    let non_streaming = synth
+        .synthesize("One. Two. Three.", Some("eleanor"), 1.0)
+        .unwrap();
+    let expected_pcm = f32_to_pcm16_le(&non_streaming.samples);
+
+    let config = ServerConfig {
+        chunk_samples: 4,
+        ..ServerConfig::default()
+    };
+    let (addr, shutdown_tx, server) = start_test_server(Arc::clone(&synth), config).await;
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    let req = SynthesizeRequest {
+        text: "One. Two. Three.".to_owned(),
+        voice: None,
+    };
+    write_event(&mut writer, &req.to_event()).await.unwrap();
+
+    let start = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(start.event_type, "audio-start");
+
+    let mut streamed_pcm = Vec::new();
+    loop {
+        let ev = read_event(&mut reader).await.unwrap().unwrap();
+        match ev.event_type.as_str() {
+            "audio-chunk" => streamed_pcm.extend_from_slice(&ev.payload),
+            "audio-stop" => break,
+            other => panic!("unexpected event type: {other}"),
+        }
+    }
+
+    assert_eq!(
+        streamed_pcm, expected_pcm,
+        "concatenated streaming PCM must be bit-identical to non-streaming synthesize"
+    );
+
+    drop(writer);
+    drop(reader);
+    shutdown_tx.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn streaming_dropped_connection_cancels_remaining_synthesis() {
+    // 20 sentences of 4,800 samples each (2 Wyoming chunks per sentence at chunk_samples = 2,400).
+    let sentences: Vec<Vec<f32>> = (0..20).map(|i| vec![(i as f32) * 0.01; 4_800]).collect();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let synth = Arc::new(
+        StreamingMockSynthesizer::new(sentences)
+            .with_gate(Arc::clone(&gate))
+            .with_per_sentence_delay(Duration::from_millis(5)),
+    );
+    let config = ServerConfig {
+        chunk_samples: 2_400,
+        max_concurrent: 1,
+        ..ServerConfig::default()
+    };
+    let (addr, shutdown_tx, server) = start_test_server(Arc::clone(&synth), config).await;
+
+    // Client 1 reads audio-start and only the first audio-chunk, then drops the socket mid-stream.
+    {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut writer = BufWriter::new(write_half);
+
+        let req = SynthesizeRequest {
+            text: "Many sentences to cancel mid-stream.".to_owned(),
+            voice: None,
+        };
+        write_event(&mut writer, &req.to_event()).await.unwrap();
+
+        let start = read_event(&mut reader).await.unwrap().unwrap();
+        assert_eq!(start.event_type, "audio-start");
+        let chunk = read_event(&mut reader).await.unwrap().unwrap();
+        assert_eq!(chunk.event_type, "audio-chunk");
+        // Drop reader & writer here while the 2nd chunk of sentence 1 is unread -> peer RST.
+    }
+
+    // Release gate so synthesis attempts to continue and hits the closed TCP connection.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    // Verify a subsequent client can connect and receive a clean response after the aborted stream.
+    let stream2 = TcpStream::connect(addr).await.unwrap();
+    let (read_half2, write_half2) = stream2.into_split();
+    let mut reader2 = BufReader::new(read_half2);
+    let mut writer2 = BufWriter::new(write_half2);
+
+    write_event(&mut writer2, &build_describe_event())
+        .await
+        .unwrap();
+    let info_ev = read_event(&mut reader2).await.unwrap().unwrap();
+    assert_eq!(info_ev.event_type, "info");
+
+    drop(writer2);
+    drop(reader2);
+    shutdown_tx.send(true).unwrap();
+    server.await.unwrap().unwrap();
+
+    let completed = synth.sentences_completed();
+    assert!(
+        completed < 20,
+        "expected dropped connection to cancel synthesis before all 20 sentences, completed {completed}"
+    );
+}
+
+#[tokio::test]
+async fn streaming_synthesis_errors_keep_connection_clean() {
+    let synth = Arc::new(
+        StreamingMockSynthesizer::new(vec![vec![0.25; 4], vec![-0.25; 4]])
+            .with_fail_once_on_sentence(0),
+    );
+    let (addr, shutdown_tx, server) = start_test_server(synth, ServerConfig::default()).await;
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    // 1. Pre-stream synthesis error -> Wyoming error event with code "g2p_error".
+    let req1 = SynthesizeRequest {
+        text: "Triggers first-call failure.".to_owned(),
+        voice: None,
+    };
+    write_event(&mut writer, &req1.to_event()).await.unwrap();
+    let err_ev = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(err_ev.event_type, "error");
+    assert_eq!(err_ev.data["code"], "g2p_error");
+
+    // 2. Subsequent valid request on the same connection streams cleanly.
+    let req2 = SynthesizeRequest {
+        text: "Recovers cleanly.".to_owned(),
+        voice: None,
+    };
+    write_event(&mut writer, &req2.to_event()).await.unwrap();
+    let start = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(start.event_type, "audio-start");
+    let mut received = Vec::new();
+    loop {
+        let ev = read_event(&mut reader).await.unwrap().unwrap();
+        match ev.event_type.as_str() {
+            "audio-chunk" => received.extend_from_slice(&ev.payload),
+            "audio-stop" => break,
+            other => panic!("unexpected event: {other}"),
+        }
+    }
+    assert_eq!(received.len(), 16);
 
     drop(writer);
     drop(reader);
