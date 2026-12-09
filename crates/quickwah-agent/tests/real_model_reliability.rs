@@ -650,3 +650,250 @@ fn bug4_tool_followups_never_emit_raw_json_to_tts() {
     );
     assert!(!ctx_text.contains("\"error\":false"));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ha_2026_12_prefixed_24_tools_repro() {
+    let Some(path) = resolve_model_path() else {
+        return;
+    };
+    let model = Arc::new(NeedleModel::from_file(&path).unwrap());
+    let target_props = json!({
+        "name": {"type": "string", "description": "Name of the entity"},
+        "area": {"type": "string", "description": "Name of the area"},
+        "floor": {"type": "string", "description": "Name of the floor"},
+        "domain": {"type": "array", "items": {"type": "string"}},
+        "device_class": {"type": "array", "items": {"type": "string"}}
+    });
+    let tools = vec![
+        ha_tool(
+            "homeassistant__GetLiveContext",
+            "Provides real-time information about the current state of devices in the home",
+            &json!({}),
+            &[],
+        ),
+        ha_tool(
+            "intent__HassTurnOn",
+            "Turns on/opens/presses a device or entity. For locks, this performs a 'lock' action. Use for requests like 'turn on', 'activate', 'enable', or 'lock'.",
+            &target_props,
+            &[],
+        ),
+        ha_tool(
+            "intent__HassTurnOff",
+            "Turns off/closes a device or entity. For locks, this performs an 'unlock' action. Use for requests like 'turn off', 'deactivate', 'disable', or 'unlock'.",
+            &target_props,
+            &[],
+        ),
+        ha_tool(
+            "intent__HassCancelAllTimers",
+            "Cancels all active timers",
+            &json!({"area": {"type": "string"}}),
+            &[],
+        ),
+        ha_tool(
+            "intent__HassSetPosition",
+            "Sets the position of a device or entity",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}, "position": {"type": "integer"}}),
+            &["position"],
+        ),
+        ha_tool(
+            "intent__HassStopMoving",
+            "Stops a moving device or entity",
+            &target_props,
+            &[],
+        ),
+        ha_tool(
+            "intent__schedule_command",
+            "Run a command after a delay. When the delay ends, the command runs on its own, in a new conversation.",
+            &json!({
+                "command": {"type": "string", "description": "A standalone command, for example 'Turn off the kitchen ceiling light'."},
+                "hours": {"type": "integer"},
+                "minutes": {"type": "integer"},
+                "seconds": {"type": "integer"}
+            }),
+            &["command"],
+        ),
+        ha_tool(
+            "light__HassLightSet",
+            "Sets the brightness percentage or color of a light",
+            &json!({
+                "name": {"type": "string"},
+                "area": {"type": "string"},
+                "brightness": {"type": "integer"},
+                "color": {"type": "string"}
+            }),
+            &[],
+        ),
+        ha_tool(
+            "climate__HassClimateSetTemperature",
+            "Sets the target temperature of a climate device or entity",
+            &json!({
+                "temperature": {"type": "number"},
+                "name": {"type": "string"},
+                "area": {"type": "string"}
+            }),
+            &["temperature"],
+        ),
+        ha_tool(
+            "media_player__HassMediaPause",
+            "Pauses a media player",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}}),
+            &[],
+        ),
+        ha_tool(
+            "media_player__HassMediaUnpause",
+            "Resumes a media player",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}}),
+            &[],
+        ),
+        ha_tool(
+            "media_player__HassMediaNext",
+            "Skips to next item",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}}),
+            &[],
+        ),
+        ha_tool(
+            "media_player__HassMediaPrevious",
+            "Goes back to previous item",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}}),
+            &[],
+        ),
+        ha_tool(
+            "media_player__HassMediaPlayerMute",
+            "Mutes a media player",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}}),
+            &[],
+        ),
+        ha_tool(
+            "media_player__HassMediaPlayerUnmute",
+            "Unmutes a media player",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}}),
+            &[],
+        ),
+        ha_tool(
+            "media_player__HassSetVolume",
+            "Sets volume percentage",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}, "volume_level": {"type": "integer"}}),
+            &["volume_level"],
+        ),
+        ha_tool(
+            "media_player__HassSetVolumeRelative",
+            "Adjusts volume relative",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}, "volume_step": {"type": "string"}}),
+            &["volume_step"],
+        ),
+        ha_tool(
+            "media_player__search_media",
+            "Search media",
+            &json!({"search_query": {"type": "string"}}),
+            &["search_query"],
+        ),
+        ha_tool(
+            "media_player__play_media",
+            "Play media",
+            &json!({"media_content_id": {"type": "string"}}),
+            &["media_content_id"],
+        ),
+        ha_tool(
+            "todo__HassListAddItem",
+            "Adds an item to a to-do list",
+            &json!({"item": {"type": "string"}, "name": {"type": "string"}}),
+            &["item", "name"],
+        ),
+        ha_tool(
+            "todo__HassListCompleteItem",
+            "Completes an item on a to-do list",
+            &json!({"item": {"type": "string"}, "name": {"type": "string"}}),
+            &["item", "name"],
+        ),
+        ha_tool(
+            "todo__HassListRemoveItem",
+            "Removes an item from a to-do list",
+            &json!({"item": {"type": "string"}, "name": {"type": "string"}}),
+            &["item", "name"],
+        ),
+        ha_tool(
+            "todo__get_items",
+            "Gets items from a to-do list",
+            &json!({"todo_list": {"type": "string"}}),
+            &["todo_list"],
+        ),
+        ha_tool(
+            "vacuum__HassVacuumStart",
+            "Starts a vacuum cleaner",
+            &json!({"name": {"type": "string"}, "area": {"type": "string"}}),
+            &[],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    let backend = Arc::new(NeedleBackend::new(Arc::clone(&model), 4));
+    let mut cfg = AgentConfig::default();
+    cfg.depth = 20;
+    cfg.max_tools = 6;
+    let agent = ConversationAgent::new(backend, cfg)
+        .with_ha_registry(Arc::new(ArcSwap::from_pointee(realistic_ha_registry())));
+
+    for (utt, expected) in [
+        ("Turn all lights off.", "intent__HassTurnOff"),
+        ("Turn kitchen lights off.", "intent__HassTurnOff"),
+        ("Turn bedroom lights off.", "intent__HassTurnOff"),
+        ("Turn all lights on.", "intent__HassTurnOn"),
+        ("Turn kitchen lights on.", "intent__HassTurnOn"),
+        ("All lights on.", "intent__HassTurnOn"),
+        (
+            "Set thermostat to 70 degrees.",
+            "climate__HassClimateSetTemperature",
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "needle3",
+            "messages": [
+                {"role": "system", "content": HA_SYSTEM_PROMPT},
+                {"role": "user", "content": utt}
+            ],
+            "tools": tools
+        }))
+        .unwrap();
+        let resp = agent.handle_chat_completion(&req).unwrap();
+        let choice = &resp.choices[0];
+        let tool_calls = choice.message.tool_calls.as_deref().unwrap_or(&[]);
+        let calls: Vec<&str> = tool_calls
+            .iter()
+            .map(|c| c.function.name.as_str())
+            .collect();
+        eprintln!(
+            "[ha-2026.12 L=20] utt={utt:?} prompt_tokens={} calls={calls:?} raw={:?}",
+            resp.usage.prompt_tokens, choice.message.tool_calls
+        );
+        if !calls.contains(&expected) {
+            failures.push(format!("L=20 {utt:?}: expected {expected}, got {calls:?}"));
+        }
+        for tc in tool_calls {
+            let args: Value = serde_json::from_str(&tc.function.arguments).unwrap();
+            assert!(
+                args.get("device_class").is_none(),
+                "misplaced device_class leaked for {utt:?}: {args}"
+            );
+            if !utt.to_ascii_lowercase().contains("living room") {
+                assert_ne!(
+                    args.get("area")
+                        .and_then(Value::as_str)
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("living room"),
+                    "hallucinated living room area leaked for {utt:?}: {args}"
+                );
+            }
+            assert_ne!(
+                args.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("lights"),
+                "bare domain name 'lights' leaked for {utt:?}: {args}"
+            );
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+}
