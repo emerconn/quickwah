@@ -918,3 +918,117 @@ fn ha_2026_12_prefixed_24_tools_repro() {
     }
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn quickwah_custom_llm_api_6_tools_l20() {
+    let Some(path) = resolve_model_path() else {
+        return;
+    };
+    let model = Arc::new(NeedleModel::from_file(&path).unwrap());
+    let light_targets = [
+        "all",
+        "bedroom",
+        "garage",
+        "hallway",
+        "kitchen",
+        "living room",
+        "office",
+    ];
+    let colors = [
+        "red",
+        "green",
+        "blue",
+        "yellow",
+        "orange",
+        "purple",
+        "pink",
+        "cyan",
+        "magenta",
+        "white",
+        "warm_white",
+        "cool_white",
+    ];
+    let tools = vec![
+        ha_tool(
+            "set_lights",
+            "Turn lights on or off, or set their brightness level (0-100) or color.",
+            &json!({
+                "area": {"type": "string", "enum": light_targets},
+                "color": {"type": "string", "enum": colors},
+                "level": {"type": "integer", "minimum": 0, "maximum": 100},
+                "state": {"type": "string", "enum": ["on", "off"]}
+            }),
+            &[],
+        ),
+        ha_tool(
+            "set_thermostat",
+            "Set thermostat target temperature in degrees or HVAC mode (heat, cool, auto, off).",
+            &json!({
+                "mode": {"type": "string", "enum": ["off", "heat", "cool", "heat_cool"]},
+                "temperature": {"type": "number", "minimum": 50, "maximum": 90}
+            }),
+            &[],
+        ),
+        ha_tool(
+            "get_state",
+            "Check the current status or temperature of a device or room.",
+            &json!({
+                "target": {"type": "string", "enum": ["thermostat", "living room", "bedroom", "garage", "hallway", "kitchen", "office"]}
+            }),
+            &["target"],
+        ),
+    ];
+
+    let backend = Arc::new(NeedleBackend::new(Arc::clone(&model), 4));
+    let mut cfg = AgentConfig::default();
+    cfg.depth = 20;
+    cfg.max_tools = 6;
+    let agent = ConversationAgent::new(backend, cfg);
+
+    let sys = "You are a Home Assistant voice assistant. Control smart home devices using the provided tools.\nControl the smart home using the provided tools.";
+    let cases = [
+        ("Set all lights to red.", "set_lights"),
+        ("Set all lights to blue.", "set_lights"),
+        ("Set all lights to green.", "set_lights"),
+        ("Kitchen lights red.", "set_lights"),
+        ("Set all lights to 50% brightness.", "set_lights"),
+        ("Set all lights to 1% brightness.", "set_lights"),
+        ("Turn all lights off.", "set_lights"),
+        ("Turn kitchen lights on.", "set_lights"),
+        ("Set the thermostat to cool.", "set_thermostat"),
+        ("Set the thermostat to heat.", "set_thermostat"),
+        ("Set thermostat to 68.", "set_thermostat"),
+        ("What is the thermostat set to?", "get_state"),
+    ];
+    let mut failures = Vec::new();
+    for (utt, expected) in cases {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "quickwah-agent",
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": utt}
+            ],
+            "tools": tools
+        }))
+        .unwrap();
+        let resp = agent.handle_chat_completion(&req).unwrap();
+        let tool_calls = resp.choices[0].message.tool_calls.as_deref().unwrap_or(&[]);
+        let calls: Vec<&str> = tool_calls
+            .iter()
+            .map(|c| c.function.name.as_str())
+            .collect();
+        eprintln!(
+            "[quickwah-api L=20] utt={utt:?} tokens={} calls={calls:?} args={:?}",
+            resp.usage.prompt_tokens,
+            tool_calls
+                .iter()
+                .map(|c| &c.function.arguments)
+                .collect::<Vec<_>>()
+        );
+        if calls != [expected] {
+            failures.push(format!("{utt:?}: expected [{expected}], got {calls:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+}

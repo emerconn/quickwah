@@ -149,6 +149,7 @@ impl ConversationAgent {
                 info!(
                     tool_count = executed.len(),
                     kind = "fast_confirmation",
+                    reply = %reply,
                     "completed agent tool follow-up"
                 );
                 Ok(ChatCompletionResponse::text_reply(
@@ -162,6 +163,7 @@ impl ConversationAgent {
                 info!(
                     tool_count = executed.len(),
                     kind = "natural_query_reply",
+                    reply = %reply,
                     "completed agent tool follow-up"
                 );
                 Ok(ChatCompletionResponse::text_reply(
@@ -209,7 +211,9 @@ impl ConversationAgent {
         let dynamic_context = normalized_system
             .as_ref()
             .and_then(|ns| ns.dynamic_context.as_deref());
-        let entity_context = if system.as_deref().is_some_and(system_has_entity_context) {
+        let entity_context = if system.as_deref().is_some_and(system_has_entity_context)
+            || raw_tools_have_target_enums(raw_tools)
+        {
             None
         } else if let Some(ref reg) = live_registry {
             format_ha_registry_entity_context(reg, &self.config)
@@ -372,8 +376,10 @@ impl ConversationAgent {
         match evaluate_confidence(result.confidence, self.config.confidence, &restored_calls) {
             ConfidenceDecision::Act => {
                 let mut openai_calls = Vec::with_capacity(restored_calls.len());
+                let mut logged_calls = Vec::with_capacity(restored_calls.len());
                 for (idx, call) in restored_calls.into_iter().enumerate() {
                     let arguments = serde_json::to_string(&call.arguments)?;
+                    logged_calls.push(format!("{}({arguments})", call.name));
                     openai_calls.push(ToolCallOutput {
                         id: format!("call_{completion_id}_{idx}"),
                         kind: "function".to_owned(),
@@ -383,6 +389,11 @@ impl ConversationAgent {
                         },
                     });
                 }
+                info!(
+                    utterance = %utterance,
+                    calls = ?logged_calls,
+                    "emitted agent tool calls"
+                );
                 Ok(ChatCompletionResponse::tool_calls_reply(
                     completion_id,
                     model_name,
@@ -909,6 +920,27 @@ fn system_has_entity_context(system: &str) -> bool {
         || system.contains("Live Context:")
         || system.contains("Available Devices:")
         || system.contains("<context>")
+}
+
+/// Returns `true` when incoming tool schemas already embed explicit `target` enums (within
+/// `MAX_ENUM_ITEMS`), making a separate `<context>Areas: ...; Devices: ...</context>` block
+/// redundant and avoiding extra prompt tokens / first-device bias.
+fn raw_tools_have_target_enums(raw_tools: &[Value]) -> bool {
+    !raw_tools.is_empty()
+        && raw_tools.iter().any(|tool| {
+            let inner = if tool.get("type").and_then(Value::as_str) == Some("function") {
+                tool.get("function").unwrap_or(tool)
+            } else {
+                tool
+            };
+            inner
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|props| props.get("target").or_else(|| props.get("area")))
+                .and_then(|t| t.get("enum"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty() && arr.len() <= MAX_ENUM_ITEMS)
+        })
 }
 
 /// Maximum characters retained from a single tool result payload in a follow-up model pass
