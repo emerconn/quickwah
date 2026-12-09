@@ -25,6 +25,34 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  pr-title:
+    name: Conventional Commit
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Validate PR title
+        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  gitleaks:
+    name: Gitleaks
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan secrets
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .github/gitleaks.toml
+
   changes:
     name: Changes [CI]
     if: github.event_name != 'pull_request' || github.event.action != 'edited'
@@ -110,36 +138,8 @@ jobs:
             echo "python=false" >> "$GITHUB_OUTPUT"
           fi
 
-  pr-title:
-    name: Conventional Commit
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: read
-    steps:
-      - name: Validate PR title
-        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  gitleaks:
-    name: Gitleaks
-    if: github.event_name != 'pull_request' || github.event.action != 'edited'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Scan secrets
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: .github/gitleaks.toml
-
   fmt:
-    name: Format [Rust]
+    name: Format [rs]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -156,7 +156,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   clippy:
-    name: Clippy [Rust]
+    name: Clippy [rs]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -184,7 +184,7 @@ jobs:
           cargo check --locked -p quickwah --no-default-features --features all --bin quickwah
 
   deny:
-    name: Cargo Deny [Rust]
+    name: Cargo Deny [rs]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -201,7 +201,7 @@ jobs:
         run: cargo-deny check
 
   test-amd64:
-    name: Test [Rust AMD64]
+    name: Test [rs AMD64]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -226,7 +226,7 @@ jobs:
         run: cargo test --doc --workspace
 
   test-arm64:
-    name: Test [Rust ARM64]
+    name: Test [rs ARM64]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-26.04-arm
@@ -251,7 +251,7 @@ jobs:
         run: cargo test --doc --workspace
 
   python-fmt:
-    name: Format [Python]
+    name: Format [py]
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
@@ -271,7 +271,7 @@ jobs:
         run: ruff format --check custom_components scripts tests
 
   python-lint:
-    name: Lint [Python]
+    name: Lint [py]
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
@@ -291,7 +291,7 @@ jobs:
         run: ruff check custom_components scripts tests
 
   python-typecheck:
-    name: Typecheck [Python]
+    name: Typecheck [py]
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest

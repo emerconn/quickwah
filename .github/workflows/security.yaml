@@ -65,7 +65,7 @@ jobs:
           fi
 
   opengrep:
-    name: Opengrep [Rust]
+    name: Opengrep [rs]
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -109,7 +109,7 @@ jobs:
           category: opengrep
 
   opengrep-python:
-    name: Opengrep [Python]
+    name: Opengrep [py]
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
