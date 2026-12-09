@@ -364,6 +364,7 @@ impl ConversationAgent {
             &mut restored_calls,
             live_registry.as_deref().map(Arc::as_ref),
             &utterance,
+            raw_tools,
         );
         dedupe_tool_calls(&mut restored_calls);
 
@@ -1053,13 +1054,15 @@ fn format_entity_context(entities: &[EntitySummary], config: &AgentConfig) -> Op
 
 /// Normalizes Home Assistant domain names mistakenly emitted in `device_class`, drops
 /// hallucinated `area`/`floor` values (including areas never mentioned in the utterance),
-/// drops generic whole-home/domain/tool-name placeholder `name` arguments that HA cannot match,
-/// and fills in `domain` from the utterance if a `HassTurnOn`/`HassTurnOff` call ends up empty.
+/// drops generic whole-home/domain/tool-name/redundant-area placeholder `name` arguments that HA
+/// cannot match, fills in `domain` from the utterance if a `HassTurnOn`/`HassTurnOff` call ends up
+/// empty, and drops argument keys absent from the tool's JSON schema.
 #[allow(clippy::too_many_lines)]
 fn sanitize_ha_tool_arguments(
     calls: &mut [needle_engine::ToolCall],
     registry: Option<&HaRegistry>,
     utterance: &str,
+    raw_tools: &[Value],
 ) {
     if let Some(reg) = registry {
         if !reg.entities.is_empty() || !reg.areas.is_empty() {
@@ -1149,13 +1152,16 @@ fn sanitize_ha_tool_arguments(
             merge_domains(map, promoted_domains);
         }
 
+        let canonical = canonical_ha_intent(&call.name);
+        let is_light_set = canonical == "hasslightset";
+
         // 3. Drop placeholder `name` values that HA cannot match:
         //    - echoes of the tool name (`"hass_turn_off"`, `"HassTurnOff"`, etc.)
         //    - generic whole-home placeholders (`"home"`, `"house"`, `"all"`, `"everywhere"`)
-        //    - bare domain nouns (`"light"`, `"lights"`, `"lamp"`, `"lamps"`, etc.) — promoting
-        //      them into `domain` instead
-        //    - `"<area> <domain>"` composites (e.g. `"kitchen lights"`) when `area` + `domain`
-        //      are already present and no synced entity has that name.
+        //    - `"all <domain>"` composites (e.g. `"all lights"`) and bare domain nouns
+        //      (`"light"`, `"lights"`, etc.) — promoting them into `domain` when appropriate
+        //    - `"<area>"` or `"<area> <domain>"` composites (e.g. `"kitchen"` or
+        //      `"kitchen lights"`) when `area` is already present and no synced entity has that name.
         if let Some(name_val) = map.get("name").and_then(Value::as_str).map(str::to_owned) {
             let lower = name_val.trim().to_ascii_lowercase();
             let tool_lower = call.name.to_ascii_lowercase();
@@ -1172,11 +1178,14 @@ fn sanitize_ha_tool_arguments(
                 "home" | "house" | "all" | "everywhere" | "everything"
             );
             let bare_domain = ha_domain_from_misplaced_device_class(&lower);
-            let has_other_target = map.contains_key("domain") || map.contains_key("area");
+            let all_domain = lower
+                .strip_prefix("all ")
+                .map(str::trim)
+                .and_then(ha_domain_from_misplaced_device_class);
+            let has_other_target =
+                map.contains_key("domain") || map.contains_key("area") || is_light_set;
             let matches_real_entity = valid_entity_names.iter().any(|n| n == &lower);
             let is_redundant_area_domain = !matches_real_entity
-                && !valid_entity_names.is_empty()
-                && map.contains_key("domain")
                 && map.get("area").and_then(Value::as_str).is_some_and(|area| {
                     let a_lower = area.trim().to_ascii_lowercase();
                     !a_lower.is_empty()
@@ -1191,10 +1200,12 @@ fn sanitize_ha_tool_arguments(
 
             if is_tool_echo || is_redundant_area_domain {
                 map.remove("name");
-            } else if let Some(dom) = bare_domain {
+            } else if let Some(dom) = bare_domain.or(all_domain) {
                 if !matches_real_entity {
                     map.remove("name");
-                    merge_domains(map, vec![dom.to_owned()]);
+                    if !is_light_set {
+                        merge_domains(map, vec![dom.to_owned()]);
+                    }
                 }
             } else if is_generic_placeholder && has_other_target && !matches_real_entity {
                 map.remove("name");
@@ -1204,11 +1215,6 @@ fn sanitize_ha_tool_arguments(
         // 4. If a HassTurnOn/HassTurnOff call ended up with no target (`name`, `area`, `floor`,
         //    or `domain` — e.g. `"Turn all lights off."` after dropping a bogus `"home"` area),
         //    infer `domain` from the user utterance so HA can execute the whole-domain command.
-        let canonical = call
-            .name
-            .split_once("__")
-            .map_or(call.name.as_str(), |(_, s)| s)
-            .to_ascii_lowercase();
         let has_any_target = ["name", "area", "floor", "domain"]
             .iter()
             .any(|k| map.contains_key(*k));
@@ -1217,7 +1223,42 @@ fn sanitize_ha_tool_arguments(
                 merge_domains(map, vec![dom.to_owned()]);
             }
         }
+
+        // 5. Drop any argument keys not declared in the tool's JSON schema properties so HA
+        //    never rejects the call with `Received invalid slot info`.
+        if let Some(allowed) = allowed_tool_properties(raw_tools, &call.name) {
+            map.retain(|k, _| allowed.iter().any(|a| a == k));
+        }
     }
+}
+
+fn canonical_ha_intent(tool_name: &str) -> String {
+    let trimmed = tool_name.trim();
+    let short = trimmed.split_once("__").map_or(trimmed, |(_, s)| s);
+    short
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn allowed_tool_properties(raw_tools: &[Value], tool_name: &str) -> Option<Vec<String>> {
+    let inner = raw_tools.iter().find_map(|tool| {
+        let inner = if tool.get("type").and_then(Value::as_str) == Some("function") {
+            tool.get("function").unwrap_or(tool)
+        } else {
+            tool
+        };
+        (inner.get("name").and_then(Value::as_str) == Some(tool_name)).then_some(inner)
+    })?;
+    let props = inner
+        .get("parameters")
+        .and_then(|p| p.get("properties"))
+        .and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+    Some(props.keys().cloned().collect())
 }
 
 fn merge_domains(map: &mut serde_json::Map<String, Value>, domains: Vec<String>) {
@@ -1695,6 +1736,7 @@ Always answer concisely.";
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn sanitize_ha_tool_arguments_promotes_domain_and_drops_hallucinations() {
         let registry = HaRegistry::new(
             vec![ha_client::HaEntity {
@@ -1724,6 +1766,56 @@ Always answer concisely.";
             Vec::new(),
         );
 
+        let raw_tools = vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "intent__HassTurnOn",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "area": {"type": "string"},
+                            "floor": {"type": "string"},
+                            "domain": {"type": "array", "items": {"type": "string"}},
+                            "device_class": {"type": "array", "items": {"type": "string"}}
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "intent__HassTurnOff",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "area": {"type": "string"},
+                            "floor": {"type": "string"},
+                            "domain": {"type": "array", "items": {"type": "string"}},
+                            "device_class": {"type": "array", "items": {"type": "string"}}
+                        }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "light__HassLightSet",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "area": {"type": "string"},
+                            "brightness": {"type": "integer"},
+                            "color": {"type": "string"}
+                        }
+                    }
+                }
+            }),
+        ];
+
         // 1. Misplaced `device_class: ["light"]` + unmentioned `area: "living room"` + bare `name: "lights"`.
         let mut calls = vec![needle_engine::ToolCall {
             name: "intent__HassTurnOff".to_owned(),
@@ -1733,7 +1825,12 @@ Always answer concisely.";
                 "name": "lights"
             }),
         }];
-        sanitize_ha_tool_arguments(&mut calls, Some(&registry), "Turn all lights off.");
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Turn all lights off.",
+            &raw_tools,
+        );
         assert_eq!(calls[0].arguments, serde_json::json!({"domain": ["light"]}));
 
         // 2. Mentioned area is preserved, redundant `"kitchen lights"` name is dropped when not an entity.
@@ -1745,7 +1842,12 @@ Always answer concisely.";
                 "name": "kitchen lights"
             }),
         }];
-        sanitize_ha_tool_arguments(&mut calls, Some(&registry), "Turn kitchen lights on.");
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Turn kitchen lights on.",
+            &raw_tools,
+        );
         assert_eq!(
             calls[0].arguments,
             serde_json::json!({"area": "kitchen", "domain": ["light"]})
@@ -1756,7 +1858,55 @@ Always answer concisely.";
             name: "intent__HassTurnOff".to_owned(),
             arguments: serde_json::json!({}),
         }];
-        sanitize_ha_tool_arguments(&mut calls, Some(&registry), "Turn all lights off.");
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Turn all lights off.",
+            &raw_tools,
+        );
         assert_eq!(calls[0].arguments, serde_json::json!({"domain": ["light"]}));
+
+        // 4. `light__HassLightSet` with redundant `name: "kitchen"` alongside `area: "kitchen"` drops `name`.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "light__HassLightSet".to_owned(),
+            arguments: serde_json::json!({"name": "kitchen", "area": "kitchen", "color": "green"}),
+        }];
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Turn kitchen lights green.",
+            &raw_tools,
+        );
+        assert_eq!(calls[0].name, "light__HassLightSet");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"area": "kitchen", "color": "green"})
+        );
+
+        // 5. Generic `"all lights"` name is promoted to `domain: ["light"]` when no entity has that name.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "intent__HassTurnOn".to_owned(),
+            arguments: serde_json::json!({"name": "all lights"}),
+        }];
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Turn all lights on.",
+            &raw_tools,
+        );
+        assert_eq!(calls[0].arguments, serde_json::json!({"domain": ["light"]}));
+
+        // 6. Unknown keys absent from the tool's JSON schema properties are stripped.
+        let mut calls = vec![needle_engine::ToolCall {
+            name: "light__HassLightSet".to_owned(),
+            arguments: serde_json::json!({"color": "green", "domain": ["light"], "bogus": 1}),
+        }];
+        sanitize_ha_tool_arguments(
+            &mut calls,
+            Some(&registry),
+            "Turn all lights green.",
+            &raw_tools,
+        );
+        assert_eq!(calls[0].arguments, serde_json::json!({"color": "green"}));
     }
 }
