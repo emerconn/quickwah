@@ -27,16 +27,13 @@ All enums are capped at `12` items (`MAX_ENUM_ITEMS`) so `quickwah-agent` preser
 ### Option 1: HACS (Custom Repository)
 1. In Home Assistant, open **HACS → Integrations → ⋮ (top right) → Custom repositories**.
 2. Add `https://github.com/emerconn/quickwah` as category **Integration** and install **Quickwah**.
-3. Add `quickwah:` to your Home Assistant `configuration.yaml`.
-4. Restart Home Assistant.
+3. Click the button below (or go to **Settings → Devices & services → Add integration → Quickwah**) to register the Quickwah Assist LLM API immediately—no restart required on first install:
+
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=quickwah)
 
 ### Option 2: Manual Install
 1. Copy [`custom_components/quickwah/`](https://github.com/emerconn/quickwah/tree/main/custom_components/quickwah) from this repository into `/config/custom_components/quickwah/` on your Home Assistant host.
-2. Add `quickwah:` to your Home Assistant `configuration.yaml`:
-   ```yaml
-   quickwah:
-   ```
-3. Restart Home Assistant.
+2. Restart Home Assistant, then add **Quickwah** via **Settings → Devices & services → Add integration → Quickwah** (or via legacy YAML by adding `quickwah:` to `configuration.yaml`).
 
 ## Configuration in Home Assistant
 
