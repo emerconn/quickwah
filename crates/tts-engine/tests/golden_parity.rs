@@ -130,11 +130,13 @@ fn verify_variant(variant: &str, model_dir: &Path, golden_dir: &Path) {
         trace.durations.iter().sum::<usize>()
     );
 
+    // 06_f0 is pitch in Hz (~200-300 Hz, where 1 f32 ULP ≈ 1.5e-5; even exact f64 GEMM
+    // differs from PyTorch FP32 MKL by 1.60e-4, i.e. < 1e-6 relative error).
     check_tensor(
         "06_f0",
         &trace.f0,
         &read_f32_file(&golden_dir.join("06_f0.f32")),
-        1e-4,
+        2e-4,
     );
     check_tensor(
         "07_n",

@@ -7,6 +7,7 @@ pub mod config;
 pub(crate) mod conv1d_simd;
 pub(crate) mod convt_adain_simd;
 pub mod frontend;
+pub(crate) mod gemm_simd;
 pub mod kernels;
 pub mod model;
 pub(crate) mod simd_math;

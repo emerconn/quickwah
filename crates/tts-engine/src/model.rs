@@ -10,10 +10,10 @@ use crate::kernels::{
     BiLstmWeights, LstmDirWeights, ada_layer_norm_inplace, ada_layer_norm_inplace_with_scratch,
     adain1d, adain1d_inplace, adain1d_into, bilstm, bilstm_into, bilstm_scratch_len,
     conv_transpose1d, conv_transpose1d_into, conv_transpose1d_out_len, conv1d, conv1d_into,
-    conv1d_out_len, dot_f32, gelu_new_inplace, layer_norm_inplace, leaky_relu_inplace,
-    linear_batch, linear_batch_into, reflection_pad_left_1, reflection_pad_left_1_into,
-    snake1d_inplace, softmax_inplace, transpose_2d, transpose_2d_into, upsample_nearest_1d,
-    upsample_nearest_1d_into,
+    conv1d_out_len, dot_f32, gelu_new_inplace, layer_norm_channel_first_inplace,
+    layer_norm_inplace, leaky_relu_inplace, linear_batch, linear_batch_into, reflection_pad_left_1,
+    reflection_pad_left_1_into, snake1d_inplace, softmax_inplace, transpose_2d, transpose_2d_into,
+    upsample_nearest_1d, upsample_nearest_1d_into,
 };
 use crate::stft::{SimpleRng, SourceModuleHnNsf, TorchStft};
 use crate::weights::SafeTensors;
@@ -760,19 +760,20 @@ impl TextEncoder {
     fn forward(&self, tokens: &[usize]) -> Vec<f32> {
         let t = tokens.len();
         let h = self.channels;
-        // Embedding lookup [T, H] -> transpose to [H, T]
-        let mut emb_tc = vec![0.0f32; t * h];
+        // Direct embedding gather into channel-first [H, T] (no transpose)
+        let mut x = vec![0.0f32; h * t];
         for (i, &tok) in tokens.iter().enumerate() {
-            emb_tc[i * h..(i + 1) * h].copy_from_slice(&self.embedding[tok * h..(tok + 1) * h]);
+            let emb_row = &self.embedding[tok * h..(tok + 1) * h];
+            for c in 0..h {
+                x[c * t + i] = emb_row[c];
+            }
         }
-        let mut x = transpose_2d(&emb_tc, t, h);
         for (conv, gamma, beta) in &self.convs {
-            let (c_out, _) = conv.forward(&x, t);
-            // LayerNorm over channels: transpose [H, T] -> [T, H], norm, transpose back
-            let mut tc = transpose_2d(&c_out, h, t);
-            layer_norm_inplace(&mut tc, t, h, Some(gamma), Some(beta), 1e-5);
-            leaky_relu_inplace(&mut tc, 0.2);
-            x = transpose_2d(&tc, t, h);
+            let (mut c_out, _) = conv.forward(&x, t);
+            // Channel-first LayerNorm + LeakyReLU directly on [H, T] (0 transpose_2d copies)
+            layer_norm_channel_first_inplace(&mut c_out, h, t, Some(gamma), Some(beta), 1e-5);
+            leaky_relu_inplace(&mut c_out, 0.2);
+            x = c_out;
         }
         let tc = transpose_2d(&x, h, t);
         let lstm_out = bilstm(&tc, t, &self.lstm); // [T, H]
@@ -785,18 +786,25 @@ impl TextEncoder {
         let h = self.channels;
         let n = t * h;
 
-        let emb_tc = ensure_len(&mut ws.buf_a, n);
+        let x_ht = ensure_len(&mut ws.buf_b, n);
         for (i, &tok) in tokens.iter().enumerate() {
-            emb_tc[i * h..(i + 1) * h].copy_from_slice(&self.embedding[tok * h..(tok + 1) * h]);
+            let emb_row = &self.embedding[tok * h..(tok + 1) * h];
+            for c in 0..h {
+                x_ht[c * t + i] = emb_row[c];
+            }
         }
-        transpose_2d_into(&ws.buf_a[..n], t, h, ensure_len(&mut ws.buf_b, n));
 
         for (conv, gamma, beta) in &self.convs {
             conv.forward_into(&ws.buf_b[..n], t, &mut ws.buf_a);
-            transpose_2d_into(&ws.buf_a[..n], h, t, ensure_len(&mut ws.buf_b, n));
-            layer_norm_inplace(&mut ws.buf_b[..n], t, h, Some(gamma), Some(beta), 1e-5);
-            leaky_relu_inplace(&mut ws.buf_b[..n], 0.2);
-            transpose_2d_into(&ws.buf_b[..n], t, h, ensure_len(&mut ws.buf_a, n));
+            layer_norm_channel_first_inplace(
+                &mut ws.buf_a[..n],
+                h,
+                t,
+                Some(gamma),
+                Some(beta),
+                1e-5,
+            );
+            leaky_relu_inplace(&mut ws.buf_a[..n], 0.2);
             std::mem::swap(&mut ws.buf_a, &mut ws.buf_b);
         }
 
@@ -828,9 +836,8 @@ struct Albert {
     emb_ln_w: Vec<f32>,
     emb_ln_b: Vec<f32>,
     emb_proj: LinearLayer,
-    q_proj: LinearLayer,
-    k_proj: LinearLayer,
-    v_proj: LinearLayer,
+    /// Fused `[Q; K; V]` projection (`[3 * H, H]` weight + `[3 * H]` bias).
+    qkv_proj: LinearLayer,
     o_proj: LinearLayer,
     attn_ln_w: Vec<f32>,
     attn_ln_b: Vec<f32>,
@@ -848,6 +855,28 @@ impl Albert {
         let h = a.hidden_size;
         let inter = a.intermediate_size;
         let p = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+
+        let q_w = st.get_f32_shaped(&format!("{p}.attention.query.weight"), &[h, h])?;
+        let k_w = st.get_f32_shaped(&format!("{p}.attention.key.weight"), &[h, h])?;
+        let v_w = st.get_f32_shaped(&format!("{p}.attention.value.weight"), &[h, h])?;
+        let q_b = st.get_f32_shaped(&format!("{p}.attention.query.bias"), &[h])?;
+        let k_b = st.get_f32_shaped(&format!("{p}.attention.key.bias"), &[h])?;
+        let v_b = st.get_f32_shaped(&format!("{p}.attention.value.bias"), &[h])?;
+
+        let mut qkv_weight = Vec::with_capacity(3 * h * h);
+        qkv_weight.extend_from_slice(&q_w);
+        qkv_weight.extend_from_slice(&k_w);
+        qkv_weight.extend_from_slice(&v_w);
+        let mut qkv_bias = Vec::with_capacity(3 * h);
+        qkv_bias.extend_from_slice(&q_b);
+        qkv_bias.extend_from_slice(&k_b);
+        qkv_bias.extend_from_slice(&v_b);
+        let qkv_proj = LinearLayer {
+            in_dim: h,
+            out_dim: 3 * h,
+            weight: qkv_weight,
+            bias: Some(qkv_bias),
+        };
 
         Ok(Self {
             emb_size: e,
@@ -874,9 +903,7 @@ impl Albert {
                 e,
                 true,
             )?,
-            q_proj: LinearLayer::load(st, &format!("{p}.attention.query"), h, h, true)?,
-            k_proj: LinearLayer::load(st, &format!("{p}.attention.key"), h, h, true)?,
-            v_proj: LinearLayer::load(st, &format!("{p}.attention.value"), h, h, true)?,
+            qkv_proj,
             o_proj: LinearLayer::load(st, &format!("{p}.attention.dense"), h, h, true)?,
             attn_ln_w: st.get_f32_shaped(&format!("{p}.attention.LayerNorm.weight"), &[h])?,
             attn_ln_b: st.get_f32_shaped(&format!("{p}.attention.LayerNorm.bias"), &[h])?,
@@ -916,24 +943,23 @@ impl Albert {
         let mut scores = vec![0.0f32; t];
         let mut ctx = vec![0.0f32; t * h];
 
+        let h3 = 3 * h;
         for _ in 0..self.num_layers {
-            let q = self.q_proj.forward_batch(&x, t);
-            let k = self.k_proj.forward_batch(&x, t);
-            let v = self.v_proj.forward_batch(&x, t);
+            let qkv = self.qkv_proj.forward_batch(&x, t);
 
             ctx.fill(0.0);
             for head in 0..self.num_heads {
                 let ho = head * head_dim;
                 for i in 0..t {
-                    let qi = &q[i * h + ho..i * h + ho + head_dim];
+                    let qi = &qkv[i * h3 + ho..i * h3 + ho + head_dim];
                     for j in 0..t {
-                        let kj = &k[j * h + ho..j * h + ho + head_dim];
+                        let kj = &qkv[j * h3 + h + ho..j * h3 + h + ho + head_dim];
                         scores[j] = dot_f32(qi, kj) * scale;
                     }
                     softmax_inplace(&mut scores);
                     let ci = &mut ctx[i * h + ho..i * h + ho + head_dim];
                     for (j, &w) in scores.iter().enumerate() {
-                        let vj = &v[j * h + ho..j * h + ho + head_dim];
+                        let vj = &qkv[j * h3 + 2 * h + ho..j * h3 + 2 * h + ho + head_dim];
                         for d in 0..head_dim {
                             ci[d] += w * vj[d];
                         }
@@ -1000,33 +1026,29 @@ impl Albert {
         self.emb_proj
             .forward_batch_into(&ws.buf_b[..t * e], t, &mut ws.buf_a);
 
+        let h3 = 3 * h;
+        let th3 = t * h3;
         for _ in 0..self.num_layers {
-            self.q_proj
+            self.qkv_proj
                 .forward_batch_into(&ws.buf_a[..th], t, &mut ws.buf_b);
-            self.k_proj
-                .forward_batch_into(&ws.buf_a[..th], t, &mut ws.buf_c);
-            self.v_proj
-                .forward_batch_into(&ws.buf_a[..th], t, &mut ws.res_acc);
 
             let scores = ensure_len(&mut ws.scores_buf, t);
             let ctx = ensure_len(&mut ws.har_buf, th);
             ctx.fill(0.0);
-            let q = &ws.buf_b[..th];
-            let k = &ws.buf_c[..th];
-            let v = &ws.res_acc[..th];
+            let qkv = &ws.buf_b[..th3];
 
             for head in 0..self.num_heads {
                 let ho = head * head_dim;
                 for i in 0..t {
-                    let qi = &q[i * h + ho..i * h + ho + head_dim];
+                    let qi = &qkv[i * h3 + ho..i * h3 + ho + head_dim];
                     for j in 0..t {
-                        let kj = &k[j * h + ho..j * h + ho + head_dim];
+                        let kj = &qkv[j * h3 + h + ho..j * h3 + h + ho + head_dim];
                         scores[j] = dot_f32(qi, kj) * scale;
                     }
                     softmax_inplace(scores);
                     let ci = &mut ctx[i * h + ho..i * h + ho + head_dim];
                     for (j, &w) in scores.iter().enumerate() {
-                        let vj = &v[j * h + ho..j * h + ho + head_dim];
+                        let vj = &qkv[j * h3 + 2 * h + ho..j * h3 + 2 * h + ho + head_dim];
                         for d in 0..head_dim {
                             ci[d] += w * vj[d];
                         }

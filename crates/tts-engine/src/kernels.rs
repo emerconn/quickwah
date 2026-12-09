@@ -533,6 +533,9 @@ pub fn matvec(w: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
 }
 
 /// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`, writing into `out[..m * n]`.
+///
+/// Uses a runtime-dispatched 4x8 register-tiled FP32 GEMM (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`,
+/// scalar fallback) with Rayon row-block parallelism for large batches.
 pub fn linear_batch_into(
     a: &[f32],
     m: usize,
@@ -542,28 +545,7 @@ pub fn linear_batch_into(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    let out = &mut out[..m * n];
-    let ops = m * n * k;
-    if ops >= 65_536 && m >= 4 {
-        out.par_chunks_mut(n)
-            .enumerate()
-            .for_each(|(row_idx, out_row)| {
-                let a_row = &a[row_idx * k..(row_idx + 1) * k];
-                for col in 0..n {
-                    let w_row = &w[col * k..(col + 1) * k];
-                    out_row[col] = dot_f32(a_row, w_row) + bias.map_or(0.0, |b| b[col]);
-                }
-            });
-    } else {
-        for row_idx in 0..m {
-            let a_row = &a[row_idx * k..(row_idx + 1) * k];
-            let out_row = &mut out[row_idx * n..(row_idx + 1) * n];
-            for col in 0..n {
-                let w_row = &w[col * k..(col + 1) * k];
-                out_row[col] = dot_f32(a_row, w_row) + bias.map_or(0.0, |b| b[col]);
-            }
-        }
-    }
+    crate::gemm_simd::linear_batch_gemm_into(a, m, k, w, n, bias, out);
 }
 
 /// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`.
@@ -914,6 +896,18 @@ pub fn layer_norm_inplace(
             *v = y;
         }
     }
+}
+
+/// Channel-first `LayerNorm` over `channels` (`H`) for `[H, T]` without transposing.
+pub fn layer_norm_channel_first_inplace(
+    x: &mut [f32],
+    channels: usize,
+    t: usize,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    eps: f32,
+) {
+    crate::gemm_simd::layer_norm_channel_first_inplace(x, channels, t, weight, bias, eps);
 }
 
 /// Channel-first `AdaIN1d`: `InstanceNorm1d(eps=1e-5)` (optional affine `norm_w`/`norm_b`)
