@@ -201,7 +201,7 @@ jobs:
         run: cargo-deny check
 
   test-amd64:
-    name: Test [rs AMD64]
+    name: Test [rs amd64]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -226,7 +226,7 @@ jobs:
         run: cargo test --doc --workspace
 
   test-arm64:
-    name: Test [rs ARM64]
+    name: Test [rs arm64]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-26.04-arm
@@ -311,7 +311,7 @@ jobs:
         run: mypy custom_components scripts tests
 
   image-amd64:
-    name: Image [AMD64]
+    name: Image [amd64]
     needs: changes
     runs-on: ubuntu-latest
     steps:
@@ -397,7 +397,7 @@ jobs:
           use-gha-cache: "false"
 
   image-arm64:
-    name: Image [ARM64]
+    name: Image [arm64]
     needs: changes
     runs-on: ubuntu-26.04-arm
     steps:

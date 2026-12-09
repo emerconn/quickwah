@@ -28,11 +28,11 @@ jobs:
         runner:
           - os: ubuntu-latest
             arch: amd64
-            label: AMD64
+            label: amd64
             platform: linux/amd64
           - os: ubuntu-26.04-arm
             arch: arm64
-            label: ARM64
+            label: arm64
             platform: linux/arm64
     steps:
       - name: Checkout
