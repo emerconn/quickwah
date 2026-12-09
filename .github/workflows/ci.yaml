@@ -20,13 +20,29 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan secrets
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .github/gitleaks.toml
+
   changes:
-    name: Changes [CI]
+    name: Changes [ci]
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       docker: ${{ steps.filter.outputs.docker }}
       docker_full: ${{ steps.filter.outputs.docker_full }}
+      python: ${{ steps.filter.outputs.python }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -48,6 +64,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "docker=true" >> "$GITHUB_OUTPUT"
             echo "docker_full=true" >> "$GITHUB_OUTPUT"
+            echo "python=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -55,6 +72,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "docker=true" >> "$GITHUB_OUTPUT"
             echo "docker_full=true" >> "$GITHUB_OUTPUT"
+            echo "python=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -65,6 +83,7 @@ jobs:
               echo "rust=true" >> "$GITHUB_OUTPUT"
               echo "docker=true" >> "$GITHUB_OUTPUT"
               echo "docker_full=false" >> "$GITHUB_OUTPUT"
+              echo "python=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             changed="$(git diff --name-only "${BEFORE_SHA}" HEAD)"
@@ -72,6 +91,7 @@ jobs:
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "docker=true" >> "$GITHUB_OUTPUT"
             echo "docker_full=true" >> "$GITHUB_OUTPUT"
+            echo "python=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -93,8 +113,14 @@ jobs:
             echo "docker_full=false" >> "$GITHUB_OUTPUT"
           fi
 
+          if grep -Eq '(\.py$|^pyproject\.toml$|^\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+
   fmt:
-    name: Format
+    name: Format [rs]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -111,7 +137,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   clippy:
-    name: Clippy
+    name: Clippy [rs]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -138,73 +164,8 @@ jobs:
           cargo check --locked -p quickwah --no-default-features --features tts --bin quickwah-tts
           cargo check --locked -p quickwah --no-default-features --features all --bin quickwah
 
-  test-amd64:
-    name: Test [AMD64]
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
-        with:
-          tool: nextest
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run workspace tests
-        run: cargo nextest run --workspace
-      - name: Run quickwah all-features tests
-        run: cargo nextest run -p quickwah --all-features
-      - name: Run workspace doctests
-        run: cargo test --doc --workspace
-
-  test-arm64:
-    name: Test [ARM64]
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-26.04-arm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
-        with:
-          tool: nextest
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run workspace tests
-        run: cargo nextest run --workspace
-      - name: Run quickwah all-features tests
-        run: cargo nextest run -p quickwah --all-features
-      - name: Run workspace doctests
-        run: cargo test --doc --workspace
-
-  gitleaks:
-    name: Gitleaks
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Scan secrets
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: .github/gitleaks.toml
-
   deny:
-    name: Cargo Deny
+    name: Cargo Deny [rs]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -220,96 +181,113 @@ jobs:
       - name: Check dependencies
         run: cargo-deny check
 
-  image-amd64:
-    name: Image [AMD64]
+  test:
+    name: Test [rs / ${{ matrix.arch }}]
     needs: changes
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
-        if: needs.changes.outputs.docker == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust (musl)
-        if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
-          targets: x86_64-unknown-linux-musl
-      - name: Install musl-tools
-        if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - name: Cache Cargo (musl)
-        if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
+          tool: nextest
+      - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          prefix-key: v1-musl-amd64
-      - name: Build static musl binaries
-        if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
-          CC_x86_64_unknown_linux_musl: musl-gcc
-        run: |
-          set -euo pipefail
-          RUST_TARGET="x86_64-unknown-linux-musl"
-          cargo build --release --locked -p quickwah --no-default-features --features all --bin quickwah --target "${RUST_TARGET}"
-          cargo build --release --locked -p quickwah --no-default-features --features stt --bin quickwah-stt --target "${RUST_TARGET}"
-          cargo build --release --locked -p quickwah --no-default-features --features agent --bin quickwah-agent --target "${RUST_TARGET}"
-          cargo build --release --locked -p quickwah --no-default-features --features tts --bin quickwah-tts --target "${RUST_TARGET}"
-          cp "target/${RUST_TARGET}/release/quickwah" ./quickwah
-          cp "target/${RUST_TARGET}/release/quickwah-stt" ./quickwah-stt
-          cp "target/${RUST_TARGET}/release/quickwah-agent" ./quickwah-agent
-          cp "target/${RUST_TARGET}/release/quickwah-tts" ./quickwah-tts
-          for bin in quickwah quickwah-stt quickwah-agent quickwah-tts; do
-            file "${bin}"
-            file "${bin}" | grep -qiE "statically linked|static-pie linked"
-          done
-      - name: Set up Buildx
-        if: needs.changes.outputs.docker == 'true'
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build & smoke test image [all]
-        if: needs.changes.outputs.docker == 'true'
-        uses: $/.github/actions/image
-        with:
-          arch: amd64
-          platform: linux/amd64
-          variant: all
-          target: ${{ needs.changes.outputs.docker_full == 'true' && 'all' || 'ci-all' }}
-          setup-buildx: "false"
-      - name: Build & smoke test image [stt]
-        if: needs.changes.outputs.docker == 'true'
-        uses: $/.github/actions/image
-        with:
-          arch: amd64
-          platform: linux/amd64
-          variant: stt
-          target: ${{ needs.changes.outputs.docker_full == 'true' && 'stt' || 'ci-stt' }}
-          setup-buildx: "false"
-          use-gha-cache: "false"
-      - name: Build & smoke test image [agent]
-        if: needs.changes.outputs.docker == 'true'
-        uses: $/.github/actions/image
-        with:
-          arch: amd64
-          platform: linux/amd64
-          variant: agent
-          target: ${{ needs.changes.outputs.docker_full == 'true' && 'agent' || 'ci-agent' }}
-          setup-buildx: "false"
-          use-gha-cache: "false"
-      - name: Build & smoke test image [tts]
-        if: needs.changes.outputs.docker == 'true'
-        uses: $/.github/actions/image
-        with:
-          arch: amd64
-          platform: linux/amd64
-          variant: tts
-          target: ${{ needs.changes.outputs.docker_full == 'true' && 'tts' || 'ci-tts' }}
-          setup-buildx: "false"
-          use-gha-cache: "false"
+      - name: Run workspace tests
+        run: cargo nextest run --workspace
+      - name: Run quickwah all-features tests
+        run: cargo nextest run -p quickwah --all-features
+      - name: Run workspace doctests
+        run: cargo test --doc --workspace
 
-  image-arm64:
-    name: Image [ARM64]
+  python-fmt:
+    name: Format [py]
     needs: changes
-    runs-on: ubuntu-26.04-arm
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Ruff
+        run: python -m pip install --no-cache-dir ruff
+      - name: Check Python formatting
+        run: ruff format --check custom_components scripts tests
+
+  python-lint:
+    name: Lint [py]
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Ruff
+        run: python -m pip install --no-cache-dir ruff
+      - name: Lint Python
+        run: ruff check custom_components scripts tests
+
+  python-typecheck:
+    name: Typecheck [py]
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Mypy
+        run: python -m pip install --no-cache-dir mypy
+      - name: Type-check Python
+        run: mypy custom_components scripts tests
+
+  image:
+    name: Image [${{ matrix.arch }}]
+    needs: changes
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            rust_target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         if: needs.changes.outputs.docker == 'true'
@@ -320,7 +298,7 @@ jobs:
         if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.rust_target }}
       - name: Install musl-tools
         if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
@@ -328,15 +306,16 @@ jobs:
         if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          prefix-key: v1-musl-arm64
+          prefix-key: v1-musl-${{ matrix.arch }}
       - name: Build static musl binaries
         if: needs.changes.outputs.docker == 'true' && needs.changes.outputs.docker_full != 'true'
         env:
           RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
+          RUST_TARGET: ${{ matrix.rust_target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
-          RUST_TARGET="aarch64-unknown-linux-musl"
           cargo build --release --locked -p quickwah --no-default-features --features all --bin quickwah --target "${RUST_TARGET}"
           cargo build --release --locked -p quickwah --no-default-features --features stt --bin quickwah-stt --target "${RUST_TARGET}"
           cargo build --release --locked -p quickwah --no-default-features --features agent --bin quickwah-agent --target "${RUST_TARGET}"
@@ -356,8 +335,8 @@ jobs:
         if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
-          arch: arm64
-          platform: linux/arm64
+          arch: ${{ matrix.arch }}
+          platform: linux/${{ matrix.arch }}
           variant: all
           target: ${{ needs.changes.outputs.docker_full == 'true' && 'all' || 'ci-all' }}
           setup-buildx: "false"
@@ -365,8 +344,8 @@ jobs:
         if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
-          arch: arm64
-          platform: linux/arm64
+          arch: ${{ matrix.arch }}
+          platform: linux/${{ matrix.arch }}
           variant: stt
           target: ${{ needs.changes.outputs.docker_full == 'true' && 'stt' || 'ci-stt' }}
           setup-buildx: "false"
@@ -375,8 +354,8 @@ jobs:
         if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
-          arch: arm64
-          platform: linux/arm64
+          arch: ${{ matrix.arch }}
+          platform: linux/${{ matrix.arch }}
           variant: agent
           target: ${{ needs.changes.outputs.docker_full == 'true' && 'agent' || 'ci-agent' }}
           setup-buildx: "false"
@@ -385,8 +364,8 @@ jobs:
         if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
-          arch: arm64
-          platform: linux/arm64
+          arch: ${{ matrix.arch }}
+          platform: linux/${{ matrix.arch }}
           variant: tts
           target: ${{ needs.changes.outputs.docker_full == 'true' && 'tts' || 'ci-tts' }}
           setup-buildx: "false"

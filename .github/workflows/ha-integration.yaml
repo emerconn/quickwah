@@ -4,19 +4,9 @@ on:
   push:
     branches:
       - main
-    paths:
-      - "custom_components/**"
-      - "hacs.json"
-      - "tests/ha/**"
-      - ".github/workflows/ha-integration.yaml"
   pull_request:
     branches:
       - main
-    paths:
-      - "custom_components/**"
-      - "hacs.json"
-      - "tests/ha/**"
-      - ".github/workflows/ha-integration.yaml"
   workflow_dispatch:
 
 concurrency:
@@ -26,8 +16,43 @@ concurrency:
 permissions: {}
 
 jobs:
+  changes:
+    name: Changes [ha]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ha: ${{ steps.filter.outputs.ha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect changes
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "ha=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          if grep -Eq '^(custom_components/|hacs\.json$|tests/ha/|\.github/workflows/ha-integration\.yaml$)' <<< "$changed"; then
+            echo "ha=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ha=false" >> "$GITHUB_OUTPUT"
+          fi
+
   hassfest:
     name: Hassfest
+    needs: changes
+    if: needs.changes.outputs.ha == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -42,7 +67,9 @@ jobs:
         uses: home-assistant/actions/hassfest@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
 
   hacs:
-    name: HACS Validation
+    name: HACS
+    needs: changes
+    if: needs.changes.outputs.ha == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -60,7 +87,9 @@ jobs:
           comment: "false"
 
   pytest:
-    name: Pytest [HA Integration]
+    name: Pytest
+    needs: changes
+    if: needs.changes.outputs.ha == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
