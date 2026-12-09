@@ -1,4 +1,4 @@
-"""Quickwah Assist — compact LLM API, native Conversation Agent, and Assist Pipeline setup."""
+"""Quickwah — compact LLM API, native Conversation Agent, and Assist Pipeline setup."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ _DATA_FORWARDED_ENTRIES = f"{DOMAIN}_forwarded_entries"
 
 
 def _ensure_api_registered(hass: HomeAssistant) -> Callable[[], None]:
-    """Register the Quickwah Assist LLM API once and return its unregister callback."""
+    """Register the Quickwah LLM API once and return its unregister callback."""
     existing: Callable[[], None] | None = hass.data.get(_DATA_UNREGISTER)
     if existing is not None:
         return existing
@@ -37,7 +37,7 @@ def _ensure_api_registered(hass: HomeAssistant) -> Callable[[], None]:
 
 
 def _unregister_api(hass: HomeAssistant) -> None:
-    """Unregister the Quickwah Assist LLM API if registered."""
+    """Unregister the Quickwah LLM API if registered."""
     unregister: Callable[[], None] | None = hass.data.pop(_DATA_UNREGISTER, None)
     if unregister is not None:
         unregister()

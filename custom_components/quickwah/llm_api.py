@@ -12,7 +12,6 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import llm
-from homeassistant.util.json import JsonObjectType
 
 MAX_ENUM_ITEMS = 12
 
@@ -48,8 +47,12 @@ COLOR_SERVICE_DATA: dict[str, dict[str, Any]] = {
 DEFAULT_HVAC_MODES = ["heat", "cool", "heat_cool", "auto", "off"]
 
 
-def _speech(text: str) -> JsonObjectType:
-    return {"result": text, "speech": {"plain": {"speech": text}}}
+def _speech(text: str) -> llm.ToolResult:
+    return llm.ToolResult(data={"result": text, "speech": {"plain": {"speech": text}}})
+
+
+def _error(message: str) -> llm.ToolResult:
+    return llm.ToolResult(data={"error": message}, error=True)
 
 
 def _entity_area_name(
@@ -201,12 +204,12 @@ class SetLightsTool(llm.Tool):
         hass: HomeAssistant,
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
-    ) -> JsonObjectType:
+    ) -> llm.ToolResult:
         args = tool_input.tool_args
         target = args.get("area") or self._default_target or "all"
         entity_ids = self._targets.get(target)
         if not entity_ids:
-            return {"error": f"Unknown light target '{target}'"}
+            return _error(f"Unknown light target '{target}'")
 
         label = self._labels.get(target, target)
         phrase = _format_target_phrase(target, label, "lights")
@@ -288,12 +291,12 @@ class SetThermostatTool(llm.Tool):
         hass: HomeAssistant,
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
-    ) -> JsonObjectType:
+    ) -> llm.ToolResult:
         args = tool_input.tool_args
         target = args.get("area") or self._default_target
         entity_ids = self._targets.get(target) if target else None
         if not entity_ids:
-            return {"error": f"Unknown thermostat target '{target}'"}
+            return _error(f"Unknown thermostat target '{target}'")
 
         label = self._labels.get(target, "thermostat")
         phrase = f"the {label}" if not label.lower().startswith("the ") else label
@@ -361,13 +364,13 @@ class SetSwitchTool(llm.Tool):
         hass: HomeAssistant,
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
-    ) -> JsonObjectType:
+    ) -> llm.ToolResult:
         args = tool_input.tool_args
         target = args["target"]
         state = args["state"]
         entity_ids = self._targets.get(target)
         if not entity_ids:
-            return {"error": f"Unknown switch target '{target}'"}
+            return _error(f"Unknown switch target '{target}'")
 
         service = "turn_on" if state == "on" else "turn_off"
         await hass.services.async_call(
@@ -406,13 +409,13 @@ class SetCoverTool(llm.Tool):
         hass: HomeAssistant,
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
-    ) -> JsonObjectType:
+    ) -> llm.ToolResult:
         args = tool_input.tool_args
         target = args["target"]
         action = args["action"]
         entity_ids = self._targets.get(target)
         if not entity_ids:
-            return {"error": f"Unknown cover target '{target}'"}
+            return _error(f"Unknown cover target '{target}'")
 
         label = self._labels.get(target, target)
         phrase = "all covers" if target == "all" else f"the {label}"
@@ -463,12 +466,12 @@ class SelectOptionTool(llm.Tool):
         hass: HomeAssistant,
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
-    ) -> JsonObjectType:
+    ) -> llm.ToolResult:
         args = tool_input.tool_args
         target = args.get("target") or self._default_target
         entity_ids = self._targets.get(target) if target else None
         if not entity_ids:
-            return {"error": f"Unknown selector target '{target}'"}
+            return _error(f"Unknown selector target '{target}'")
 
         option = str(args["option"])
         for eid in entity_ids:
@@ -507,11 +510,11 @@ class GetStateTool(llm.Tool):
         hass: HomeAssistant,
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
-    ) -> JsonObjectType:
+    ) -> llm.ToolResult:
         target = str(tool_input.tool_args.get("target", "")).strip().lower()
         entity_ids = self._targets.get(target)
         if not entity_ids:
-            return {"error": f"No entity matched '{target}'"}
+            return _error(f"No entity matched '{target}'")
 
         parts: list[str] = []
         light_states: list[str] = []

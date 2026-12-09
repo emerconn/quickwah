@@ -16,7 +16,6 @@ from homeassistant.const import (
     CONF_API_KEY,
     CONF_LLM_HASS_API,
     CONF_MODEL,
-    CONF_PROMPT,
     CONF_URL,
     MATCH_ALL,
 )
@@ -215,13 +214,12 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
         """Process a conversation turn via quickwah-agent."""
         cfg = self._effective_config()
         llm_hass_api = cfg.get(CONF_LLM_HASS_API, [DOMAIN]) or None
-        prompt = cfg.get(CONF_PROMPT) or DEFAULT_PROMPT
 
         try:
             await chat_log.async_provide_llm_data(
                 user_input.as_llm_context(DOMAIN),
                 llm_hass_api,
-                prompt,
+                DEFAULT_PROMPT,
                 user_input.extra_system_prompt,
             )
         except conversation.ConverseError as err:
