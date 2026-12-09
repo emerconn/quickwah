@@ -25,5 +25,5 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/emerconn/quickwah/issues",
   "requirements": [],
-  "version": "0.12.0"
+  "version": "0.12.1"
 }

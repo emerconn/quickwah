@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.1](https://github.com/emerconn/quickwah/compare/v0.12.0...v0.12.1) (2026-12-09)
+
+
+### CI
+
+* consolidate HA integration checks into a single Validate [ha] job ([#247](https://github.com/emerconn/quickwah/issues/247)) ([4070ed4](https://github.com/emerconn/quickwah/commit/4070ed4430196f8298561a7190db28d1e5c4cd5f))
+* merge Opengrep Rust and Python jobs into a single Opengrep job ([#249](https://github.com/emerconn/quickwah/issues/249)) ([5259547](https://github.com/emerconn/quickwah/commit/5259547f2cb95781b34671767427c284cb2791b2))
+
 ## [0.12.0](https://github.com/emerconn/quickwah/compare/v0.11.0...v0.12.0) (2026-12-09)
 
 
