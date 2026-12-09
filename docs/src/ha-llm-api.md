@@ -1,8 +1,12 @@
-# Home Assistant LLM API (`custom_components/quickwah`)
+# Home Assistant Integration (`custom_components/quickwah`)
 
-`custom_components/quickwah` is an optional Home Assistant custom integration (Python, HACS-compatible) that registers a **`Quickwah`** [`llm.API`](https://contributors.home-assistant.io/core/internals/llm-api/) purpose-built for small local tool-calling models like **Cactus Needle 3**.
+`custom_components/quickwah` is an optional Home Assistant custom integration (Python, HACS-compatible, zero extra PyPI dependencies) that provides:
 
-> **Why use it instead of Home Assistant's built-in `Assist` LLM API?**
+1. **Compact `Quickwah` [`llm.API`](https://contributors.home-assistant.io/core/internals/llm-api/)** — enum-constrained tools purpose-built for small local tool-calling models like **Cactus Needle 3**.
+2. **Native Quickwah Conversation Agent (`conversation.quickwah_agent`)** — talks directly to `quickwah-agent`'s `/v1/chat/completions` endpoint with the compact system prompt and `Quickwah` LLM API pre-wired (no LiteLLM or separate OpenAI integration required).
+3. **Guided Setup Wizard** — optionally auto-registers Home Assistant's built-in **Wyoming** integrations for `quickwah-stt` (`:10300`) and `quickwah-tts` (`:10200`) (reusing any existing entries), and creates or updates an **Assist voice pipeline** wired to Quickwah Agent, STT, TTS, and voice.
+
+> **Why use the `Quickwah` LLM API instead of Home Assistant's built-in `Assist` LLM API?**
 > Home Assistant's built-in `Assist` API was designed for large cloud LLMs: it exposes 20–24+ overlapping tools (`HassTurnOn`, `HassTurnOff`, `HassLightSet`, `HassSetVolume`, etc.) with 5 overlapping targeting slots (`name`, `area`, `floor`, `domain`, `device_class`), omits HVAC mode switching (`climate.set_hvac_mode`), and injects a large entity catalog.
 >
 > `custom_components/quickwah` replaces that with a compact, grammar-enforced tool set (~300–350 prompt tokens total, 100% KV prefix-cache hit rate, ~480–600 ms warm turns at `depth=20` on a Celeron J4125).
@@ -27,26 +31,25 @@ All enums are capped at `12` items (`MAX_ENUM_ITEMS`) so `quickwah-agent` preser
 ### Option 1: HACS (Custom Repository)
 1. In Home Assistant, open **HACS → Integrations → ⋮ (top right) → Custom repositories**.
 2. Add `https://github.com/emerconn/quickwah` as category **Integration** and install **Quickwah**.
-3. Click the button below (or go to **Settings → Devices & services → Add integration → Quickwah**) to register the Quickwah Assist LLM API immediately—no restart required on first install:
+3. Click the button below (or go to **Settings → Devices & services → Add integration → Quickwah**) to launch the Quickwah setup wizard:
 
 [![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=quickwah)
 
 ### Option 2: Manual Install
-1. Copy [`custom_components/quickwah/`](https://github.com/emerconn/quickwah/tree/main/custom_components/quickwah) from this repository into `/config/custom_components/quickwah/` on your Home Assistant host.
-2. Restart Home Assistant, then add **Quickwah** via **Settings → Devices & services → Add integration → Quickwah** (or via legacy YAML by adding `quickwah:` to `configuration.yaml`).
+1. Copy [`custom_components/quickwah/`](https://github.com/emerconn/quickwah/tree/main/custom_components/quickwah) from a release tarball (or this repository) into `/config/custom_components/quickwah/` on your Home Assistant host.
+2. Restart Home Assistant, then add **Quickwah** via **Settings → Devices & services → Add integration → Quickwah**.
 
-## Configuration in Home Assistant
+## Setup Wizard & Options
 
-1. Go to **Settings → Devices & services** and open your OpenAI-compatible / **LiteLLM** integration pointing at `quickwah-agent` (e.g. `http://127.0.0.1:8080/v1` or `:10400/v1`).
-2. Click the **gear (Configure)** button on your `quickwah-agent` conversation agent entry:
-   - **Model:** `quickwah-agent`
-   - **Instructions:** Replace Home Assistant's default world-knowledge prompt with:
-     ```text
-     You are a Home Assistant voice assistant. Control smart home devices using the provided tools.
-     ```
-   - **AI tools / Control Home Assistant:** Check **Quickwah** (and uncheck **Device control** / **Home Assistant** so only the compact `Quickwah` tools are sent).
-3. *(Optional)* To control helpers such as `input_select.*` (which Home Assistant does not expose to Assist by default), go to **Settings → Voice assistants → Expose**, click **Expose entities**, and expose the helper.
-4. Keep `QUICKWAH_AGENT_DEPTH` at its default (`20`) for full Needle 3 reasoning capacity.
+When adding **Quickwah**, the 3-step Config Flow handles setup end-to-end:
+
+1. **Quickwah Agent Connection:** Enter your `quickwah-agent` URL (e.g. `http://127.0.0.1:8080` or `http://127.0.0.1:10400`), optional API key, and model (`quickwah-agent`). *(Leave the URL blank if you only want to register the `Quickwah` `llm.API` for use with another conversation integration.)*
+2. **Wyoming STT & TTS *(optional)*:** Automatically registers Home Assistant's built-in **Wyoming** integrations for `quickwah-stt` (`:10300`) and `quickwah-tts` (`:10200`) so HA Core continues to maintain STT/TTS. Existing Wyoming entries for the same host and port are reused automatically; set a port to `0` to skip.
+3. **Assist Voice Pipeline *(optional)*:** Creates a new **Quickwah** Assist pipeline (or updates an existing pipeline) wired to `conversation.quickwah_agent`, your STT/TTS entities, voice, *"Prefer handling commands locally"*, and optional preferred-pipeline selection.
+
+After setup, click **Configure** (gear icon) on the **Quickwah** integration anytime to adjust the agent URL, API key, model, system instructions, or enabled Assist LLM APIs.
+
+*(Optional)* To control helpers such as `input_select.*` (which Home Assistant does not expose to Assist by default), go to **Settings → Voice assistants → Expose**, click **Expose entities**, and expose the helper. Keep `QUICKWAH_AGENT_DEPTH` at its default (`20`) for full Needle 3 reasoning capacity.
 
 ## Home Assistant Voice & AI Internals References
 

@@ -3,11 +3,76 @@
     "step": {
       "user": {
         "title": "Quickwah",
-        "description": "The fastest & lightest local CPU-only smart home voice assistant."
+        "description": "Connect to your quickwah-agent HTTP endpoint and register the Quickwah Assist LLM API. Leave the Agent URL blank to register only the Quickwah LLM API.",
+        "data": {
+          "url": "Quickwah Agent URL",
+          "api_key": "API key (optional)",
+          "model": "Model",
+          "setup_wyoming": "Configure Wyoming STT & TTS integrations",
+          "setup_pipeline": "Configure an Assist voice pipeline"
+        },
+        "data_description": {
+          "url": "Base URL of quickwah-agent (for example http://127.0.0.1:8080 or http://127.0.0.1:10400).",
+          "api_key": "Optional Bearer token if QUICKWAH_AGENT_API_KEY is set on quickwah-agent.",
+          "setup_wyoming": "Register Home Assistant's built-in Wyoming integration for quickwah-stt and quickwah-tts if not already configured.",
+          "setup_pipeline": "Create a Quickwah Assist pipeline or update an existing pipeline to use Quickwah."
+        }
+      },
+      "wyoming": {
+        "title": "Wyoming STT & TTS",
+        "description": "Configure Home Assistant's built-in Wyoming integration for quickwah-stt and quickwah-tts. Existing entries for the same host and port are reused automatically; set a port to 0 to skip.",
+        "data": {
+          "stt_host": "STT host",
+          "stt_port": "STT port",
+          "tts_host": "TTS host",
+          "tts_port": "TTS port"
+        }
+      },
+      "pipeline": {
+        "title": "Assist voice pipeline",
+        "description": "Create or update an Assist pipeline wired to Quickwah Agent, Speech-to-Text, and Text-to-Speech.",
+        "data": {
+          "pipeline_action": "Pipeline action",
+          "pipeline_name": "New pipeline name",
+          "target_pipeline": "Existing pipeline to update",
+          "language": "Language",
+          "stt_engine": "Speech-to-text",
+          "tts_engine": "Text-to-speech",
+          "tts_voice": "Voice",
+          "prefer_local_intents": "Prefer handling commands locally",
+          "set_preferred": "Set as preferred Assist pipeline"
+        }
       }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to quickwah-agent. Check the URL and ensure quickwah-agent is running.",
+      "invalid_auth": "Authentication failed. Check your Quickwah Agent API key.",
+      "unknown": "Unexpected error while validating quickwah-agent.",
+      "wyoming_stt_cannot_connect": "Could not connect to Wyoming STT at this host and port.",
+      "wyoming_tts_cannot_connect": "Could not connect to Wyoming TTS at this host and port."
     },
     "abort": {
       "already_configured": "Quickwah is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Quickwah Agent options",
+        "description": "Update the quickwah-agent connection, model, instructions, and enabled Assist LLM APIs.",
+        "data": {
+          "url": "Quickwah Agent URL",
+          "api_key": "API key (optional)",
+          "model": "Model",
+          "prompt": "Instructions",
+          "llm_hass_api": "Control Home Assistant (LLM APIs)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to quickwah-agent. Check the URL and ensure quickwah-agent is running.",
+      "invalid_auth": "Authentication failed. Check your Quickwah Agent API key.",
+      "unknown": "Unexpected error while validating quickwah-agent."
     }
   }
 }

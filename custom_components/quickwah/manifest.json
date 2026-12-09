@@ -1,6 +1,11 @@
 {
   "domain": "quickwah",
   "name": "Quickwah",
+  "after_dependencies": [
+    "assist_pipeline",
+    "intent",
+    "wyoming"
+  ],
   "categories": [
     "ai_voice.voice_assistants",
     "ai_voice.ai_models"
@@ -12,7 +17,9 @@
   "connectivity": [
     "network"
   ],
-  "dependencies": [],
+  "dependencies": [
+    "conversation"
+  ],
   "documentation": "https://emerconn.github.io/quickwah/ha-llm-api.html",
   "integration_type": "service",
   "iot_class": "local_push",
