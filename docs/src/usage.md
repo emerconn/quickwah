@@ -66,7 +66,7 @@ All options can be configured via CLI flags or environment variables using a uni
 | `--max-concurrent` | `--agent-max-concurrent` | `QUICKWAH_AGENT_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
 | `--act-threshold` | `--agent-act-threshold` | `QUICKWAH_AGENT_ACT_THRESHOLD` | `0.0` | Confidence threshold to execute tool calls automatically (`0.0..=1.0`; `0.0` = disabled, skips `ProbeAccumulator` overhead) |
 | `--confirm-threshold` | `--agent-confirm-threshold` | `QUICKWAH_AGENT_CONFIRM_THRESHOLD` | `0.0` | Confidence threshold to ask for confirmation; lower refuses (`0.0` = disabled, skips `ProbeAccumulator` overhead) |
-| `--max-tools` | `--agent-max-tools` | `QUICKWAH_AGENT_MAX_TOOLS` | `20` | Max active tools retained after shortlisting (`1..=24`) |
+| `--max-tools` | `--agent-max-tools` | `QUICKWAH_AGENT_MAX_TOOLS` | `6` | Max active tools retained after shortlisting (`1..=24`) |
 | `--prefix-cache-capacity` | `--agent-prefix-cache-capacity` | `QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY` | `4` | Max prefilled tool prefixes retained in KV cache |
 | `--max-think-tokens` | `--agent-max-think-tokens` | `QUICKWAH_AGENT_MAX_THINK_TOKENS` | *(unlimited)* | Optional cap on `<think>` reasoning tokens (`0` = immediate `</think><tool_call>` low-latency mode) |
 | `--api-key` | `--agent-api-key` | `QUICKWAH_AGENT_API_KEY` | *(none)* | Optional bearer API key required on `/v1/*` requests (never logged) |

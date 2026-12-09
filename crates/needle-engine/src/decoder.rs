@@ -64,6 +64,14 @@ pub struct GenerateOptions {
     /// repetition loops (default `false`, preserving exact greedy parity). Refusals remain
     /// supported via `<tool_call>[]</tool_call>`.
     pub force_tool_call_after_think: bool,
+    /// When `true` (default), detects runaway periodic/n-gram repetition loops across all ladder
+    /// depths (including full depth `L = 20`) and breaks them cleanly without distorting non-looping
+    /// greedy traces:
+    /// - Inside `<think>...</think>`: forces `</think>` so generation transitions to `<tool_call>`.
+    /// - Inside grammar-constrained `<tool_call>` strings/arrays: closes the runaway string (`"`) or
+    ///   array (`]`/`</tool_call>`) cleanly while preserving valid JSON.
+    /// - In unconstrained plain text: terminates generation cleanly with a stop token.
+    pub guard_repetition_loops: bool,
 }
 
 impl Default for GenerateOptions {
@@ -76,6 +84,7 @@ impl Default for GenerateOptions {
             max_think_tokens: None,
             think_repetition_penalty: 1.0,
             force_tool_call_after_think: false,
+            guard_repetition_loops: true,
         }
     }
 }
@@ -1249,6 +1258,7 @@ fn prefill_chunk<'ws>(
 ///
 /// Appends `prompt_tokens` starting at `cache.seq_len()` (call `cache.reset()` before starting
 /// a fresh conversation, or pass a pre-warmed prefix cache to continue from a cached prefix).
+#[allow(clippy::too_many_lines)]
 pub fn generate_greedy(
     model: &NeedleModel,
     prompt_tokens: &[u32],
@@ -1268,13 +1278,20 @@ pub fn generate_greedy(
     let mut generated = Vec::with_capacity(opts.max_new_tokens.min(256));
     let mut in_think = false;
     let mut think_tokens = 0usize;
+    let mut segment_start = 0usize;
 
-    let update_think = |tok: u32, in_think_now: &mut bool, think_count: &mut usize| {
+    let update_think = |tok: u32,
+                        gen_len: usize,
+                        in_think_now: &mut bool,
+                        think_count: &mut usize,
+                        seg_start: &mut usize| {
         if tok == THINK_OPEN_ID && !*in_think_now {
             *in_think_now = true;
             *think_count = 0;
+            *seg_start = gen_len;
         } else if tok == THINK_CLOSE_ID {
             *in_think_now = false;
+            *seg_start = gen_len;
         } else if *in_think_now {
             *think_count += 1;
         }
@@ -1289,7 +1306,13 @@ pub fn generate_greedy(
             });
         }
         generated.push(first);
-        update_think(first, &mut in_think, &mut think_tokens);
+        update_think(
+            first,
+            generated.len(),
+            &mut in_think,
+            &mut think_tokens,
+            &mut segment_start,
+        );
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
                 tokens: generated,
@@ -1317,22 +1340,123 @@ pub fn generate_greedy(
             });
         }
         generated.push(next_token);
-        update_think(next_token, &mut in_think, &mut think_tokens);
+        update_think(
+            next_token,
+            generated.len(),
+            &mut in_think,
+            &mut think_tokens,
+            &mut segment_start,
+        );
         if generated.len() >= opts.max_new_tokens {
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: None,
             });
         }
-        if in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap) {
+        let seg = &generated[segment_start..];
+        let think_budget_hit =
+            in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap);
+        let think_loop_hit = opts.guard_repetition_loops && in_think && is_unconstrained_loop(seg);
+        let text_loop_hit = opts.guard_repetition_loops && !in_think && is_unconstrained_loop(seg);
+        if think_budget_hit || think_loop_hit {
             decode_step(model, &active_layers, cache, next_token, false, ws)?;
             next_token = THINK_CLOSE_ID;
+        } else if text_loop_hit {
+            return Ok(GenerateOutput {
+                tokens: generated,
+                stop_token: opts.stop_tokens.first().copied(),
+            });
         } else {
             let logits = decode_step(model, &active_layers, cache, next_token, true, ws)?
                 .ok_or(NeedleError::EmptyPrompt)?;
             next_token = argmax(logits);
         }
     }
+}
+
+/// Returns `Some(period)` when `segment` ends with a consecutive periodic repetition cycle:
+/// - `period == 1`: requires at least `max(min_repeats, 6)` identical trailing tokens
+///   (avoids false positives on ellipses, dashes, or repeated digits).
+/// - `2 <= period <= max_period`: requires `min_repeats` consecutive identical copies of the
+///   `period`-token pattern at the tail of `segment`.
+#[inline]
+pub(crate) fn detect_repeating_tail(
+    segment: &[u32],
+    min_repeats: usize,
+    max_period: usize,
+) -> Option<usize> {
+    let n = segment.len();
+    if min_repeats < 2 || n < min_repeats {
+        return None;
+    }
+    let single_reps = min_repeats.max(6);
+    if n >= single_reps {
+        let last = segment[n - 1];
+        if segment[n - single_reps..].iter().all(|&t| t == last) {
+            return Some(1);
+        }
+    }
+    let max_p = max_period.min(n / min_repeats);
+    for period in 2..=max_p {
+        let total = period * min_repeats;
+        let tail = &segment[n - total..];
+        let pat = &tail[total - period..];
+        let mut all_match = true;
+        for rep in 0..(min_repeats - 1) {
+            if &tail[rep * period..(rep + 1) * period] != pat {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return Some(period);
+        }
+    }
+    None
+}
+
+/// Returns `true` when the trailing `ngram_len`-token slice appears at least `min_occurrences`
+/// times (non-overlapping) within the last `window` tokens of `segment`.
+///
+/// Catches near-periodic/alternating loops (e.g. `A B A C A B A B`) that do not align to a single
+/// strict period right away.
+#[inline]
+pub(crate) fn detect_ngram_loop(
+    segment: &[u32],
+    ngram_len: usize,
+    min_occurrences: usize,
+    window: usize,
+) -> bool {
+    if ngram_len == 0 || min_occurrences < 2 || segment.len() < ngram_len * min_occurrences {
+        return false;
+    }
+    let start = segment.len().saturating_sub(window);
+    let win = &segment[start..];
+    if win.len() < ngram_len * min_occurrences {
+        return false;
+    }
+    let pat = &win[win.len() - ngram_len..];
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + ngram_len <= win.len() {
+        if &win[i..i + ngram_len] == pat {
+            count += 1;
+            if count >= min_occurrences {
+                return true;
+            }
+            i += ngram_len;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Returns `true` when an unconstrained text segment (`<think>` or plain text) has entered a
+/// runaway periodic or n-gram repetition loop.
+#[inline]
+pub(crate) fn is_unconstrained_loop(segment: &[u32]) -> bool {
+    detect_repeating_tail(segment, 3, 32).is_some() || detect_ngram_loop(segment, 4, 4, 64)
 }
 
 /// Computes 6:1 GQA causal attention for one KV head (`kv_h`) and its 6 grouped query heads:
@@ -2629,5 +2753,56 @@ mod tests {
                 "t_len={t_len}: batched vs seq top-1 mismatch"
             );
         }
+    }
+
+    #[test]
+    fn detect_repeating_tail_catches_periodic_cycles_without_false_positives() {
+        // Normal non-repeating sequence.
+        assert_eq!(
+            detect_repeating_tail(&[10, 20, 30, 40, 50, 60], 3, 32),
+            None
+        );
+
+        // Short single-token runs (< 6) do not trigger (e.g. "...", "0000").
+        assert_eq!(detect_repeating_tail(&[42, 42, 42, 42, 42], 3, 32), None);
+        assert_eq!(
+            detect_repeating_tail(&[1, 2, 42, 42, 42, 42, 42, 42], 3, 32),
+            Some(1)
+        );
+
+        // Two repeats of a multi-token cycle do not trigger (requires 3).
+        assert_eq!(
+            detect_repeating_tail(&[10, 11, 12, 10, 11, 12], 3, 32),
+            None
+        );
+
+        // Three consecutive repeats of a period-3 cycle trigger.
+        assert_eq!(
+            detect_repeating_tail(&[99, 10, 11, 12, 10, 11, 12, 10, 11, 12], 3, 32),
+            Some(3)
+        );
+
+        // Three consecutive repeats of a period-6 cycle (e.g. `, area 'Hallway'`) trigger.
+        let mut seq = vec![1, 2, 3];
+        for _ in 0..3 {
+            seq.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        }
+        assert_eq!(detect_repeating_tail(&seq, 3, 32), Some(6));
+    }
+
+    #[test]
+    fn detect_ngram_loop_catches_jittery_alternating_loops() {
+        // Normal reasoning trace has no 4-gram repeated 4 times in 64 tokens.
+        let normal: Vec<u32> = (100..150).collect();
+        assert!(!detect_ngram_loop(&normal, 4, 4, 64));
+
+        // Alternating jittery loop: A B A C A D A (same 4-gram appears 4 times in window).
+        let mut jittery = Vec::new();
+        jittery.extend_from_slice(&[10, 20, 30, 40, 50, 51]);
+        jittery.extend_from_slice(&[10, 20, 30, 40, 60, 61]);
+        jittery.extend_from_slice(&[10, 20, 30, 40, 70, 71]);
+        jittery.extend_from_slice(&[10, 20, 30, 40]);
+        assert!(detect_ngram_loop(&jittery, 4, 4, 64));
+        assert!(is_unconstrained_loop(&jittery));
     }
 }

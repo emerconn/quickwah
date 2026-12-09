@@ -19,7 +19,8 @@ use cact_core::cact::PieceType;
 use serde_json::Value;
 
 use crate::decoder::{
-    DecoderWorkspace, GenerateOptions, GenerateOutput, argmax, prefill_inner_with_probe,
+    DecoderWorkspace, GenerateOptions, GenerateOutput, argmax, detect_ngram_loop,
+    detect_repeating_tail, is_unconstrained_loop, prefill_inner_with_probe,
 };
 use crate::kv_cache::KvCache;
 use crate::model::NeedleModel;
@@ -2050,6 +2051,30 @@ impl TokenGrammarMask {
         (count == 1).then_some(first)
     }
 
+    /// Returns the highest-logit allowed token whose decoded bytes begin with `first_byte`.
+    ///
+    /// Used by the grammar-aware repetition loop guard to close runaway JSON strings (`b'"'`) or
+    /// arrays/objects (`b']'`, `b'}'`) cleanly while staying 100% schema-valid.
+    pub(crate) fn best_allowed_token_with_first_byte(
+        &self,
+        logits: &[f32],
+        allowed: &[bool],
+        first_byte: u8,
+    ) -> Option<u32> {
+        let n = logits.len().min(allowed.len());
+        let mut best: Option<(u32, f32)> = None;
+        for &tid in &self.tokens_by_first_byte[first_byte as usize] {
+            let idx = tid as usize;
+            if idx < n && allowed[idx] {
+                let v = logits[idx];
+                if best.is_none_or(|(_, bv)| v > bv) {
+                    best = Some((tid, v));
+                }
+            }
+        }
+        best.map(|(tid, _)| tid)
+    }
+
     /// Masks `logits` in-place by setting all tokens disallowed in `state` to `f32::NEG_INFINITY`.
     ///
     /// Allows [`TOOL_CALL_CLOSE_ID`] (`11`) if and only if `state.is_complete()`.
@@ -2260,6 +2285,9 @@ pub fn generate_constrained_with_probe(
     let mut in_think = false;
     let mut think_tokens = 0usize;
     let mut post_think_force = PostThinkForce::None;
+    let mut segment_start = 0usize;
+    let mut in_unconstrained_string = false;
+    let mut string_start = 0usize;
 
     let select_token = |logits: &[f32],
                         g: Option<&TokenGrammarMask>,
@@ -2299,18 +2327,24 @@ pub fn generate_constrained_with_probe(
     };
 
     let update_state = |tok: u32,
+                        gen_len: usize,
                         g: Option<&TokenGrammarMask>,
                         st: &mut Option<GrammarState>,
                         in_think_now: &mut bool,
                         think_count: &mut usize,
-                        post_think: &mut PostThinkForce| {
+                        post_think: &mut PostThinkForce,
+                        seg_start: &mut usize,
+                        in_string: &mut bool,
+                        str_start: &mut usize| {
         let prev_post_think = *post_think;
         *post_think = PostThinkForce::None;
         if tok == THINK_OPEN_ID && !*in_think_now {
             *in_think_now = true;
             *think_count = 0;
+            *seg_start = gen_len;
         } else if tok == THINK_CLOSE_ID {
             *in_think_now = false;
+            *seg_start = gen_len;
             if opts.force_tool_call_after_think && g.is_some() {
                 *post_think = post_think_newline_id.map_or(
                     PostThinkForce::EmitToolCallOpen,
@@ -2324,15 +2358,26 @@ pub fn generate_constrained_with_probe(
         }
 
         if tok == TOOL_CALL_OPEN_ID {
+            *seg_start = gen_len;
+            *in_string = false;
+            *str_start = gen_len;
             if let Some(mask) = g {
                 *st = Some(mask.grammar().initial_state());
             }
         } else if let (Some(mask), Some(state)) = (g, st.as_mut()) {
             if tok == TOOL_CALL_CLOSE_ID {
                 *st = None;
+                *seg_start = gen_len;
+                *in_string = false;
+                *str_start = gen_len;
             } else {
                 let ok = mask.advance_token(state, tok);
                 debug_assert!(ok, "grammar-selected token {tok} failed to advance state");
+                let now_in_string = state.is_unconstrained_string_body();
+                if now_in_string && !*in_string {
+                    *str_start = gen_len;
+                }
+                *in_string = now_in_string;
             }
         }
     };
@@ -2393,11 +2438,15 @@ pub fn generate_constrained_with_probe(
                 cur == TOOL_CALL_CLOSE_ID && opts.force_tool_call_after_think && grammar.is_some();
             update_state(
                 cur,
+                generated.len(),
                 grammar,
                 &mut grammar_state,
                 &mut in_think,
                 &mut think_tokens,
                 &mut post_think_force,
+                &mut segment_start,
+                &mut in_unconstrained_string,
+                &mut string_start,
             );
             if closed_forced_tool_call {
                 return Ok(GenerateOutput {
@@ -2411,6 +2460,17 @@ pub fn generate_constrained_with_probe(
                     stop_token: None,
                 });
             }
+            if !in_think
+                && grammar_state.is_none()
+                && post_think_force == PostThinkForce::None
+                && opts.guard_repetition_loops
+                && is_unconstrained_loop(&generated[segment_start..])
+            {
+                return Ok(GenerateOutput {
+                    tokens: generated,
+                    stop_token: opts.stop_tokens.first().copied(),
+                });
+            }
 
             if let Some(forced) = next_forced_token(
                 opts,
@@ -2419,6 +2479,7 @@ pub fn generate_constrained_with_probe(
                 in_think,
                 think_tokens,
                 post_think_force,
+                &generated[segment_start..],
                 out_vocab,
                 &mut allowed_buf,
                 &mut allowed_mask_ready,
@@ -2440,7 +2501,15 @@ pub fn generate_constrained_with_probe(
         )?
         .ok_or(NeedleError::EmptyPrompt)?;
         next_token = if allowed_mask_ready {
-            argmax_masked(logits, &allowed_buf)
+            select_grammar_token(
+                logits,
+                &allowed_buf,
+                opts,
+                grammar,
+                grammar_state.as_ref(),
+                &generated[segment_start..],
+                &generated[string_start..],
+            )
         } else {
             select_token(
                 logits,
@@ -2477,6 +2546,7 @@ fn next_forced_token(
     in_think: bool,
     think_tokens: usize,
     post_think_force: PostThinkForce,
+    segment: &[u32],
     out_vocab: usize,
     allowed_buf: &mut Vec<bool>,
     allowed_mask_ready: &mut bool,
@@ -2487,7 +2557,10 @@ fn next_forced_token(
         PostThinkForce::EmitToolCallOpen => return Some(TOOL_CALL_OPEN_ID),
         PostThinkForce::None => {}
     }
-    if in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap) {
+    if in_think
+        && (opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap)
+            || (opts.guard_repetition_loops && is_unconstrained_loop(segment)))
+    {
         return Some(THINK_CLOSE_ID);
     }
     if let (Some(mask), Some(state)) = (grammar, grammar_state) {
@@ -2498,6 +2571,74 @@ fn next_forced_token(
         return forced;
     }
     None
+}
+
+/// Selects the next grammar-constrained token from `logits` and `allowed`, breaking runaway
+/// repetition loops inside JSON string literals (`"BedroomLamp2/BedroomLamp2/..."`) or repeated
+/// tool-call arrays while staying 100% schema-valid.
+#[inline]
+fn select_grammar_token(
+    logits: &[f32],
+    allowed: &[bool],
+    opts: &GenerateOptions,
+    grammar: Option<&TokenGrammarMask>,
+    grammar_state: Option<&GrammarState>,
+    tool_call_segment: &[u32],
+    string_segment: &[u32],
+) -> u32 {
+    if opts.guard_repetition_loops {
+        if let (Some(mask), Some(state)) = (grammar, grammar_state) {
+            if state.is_unconstrained_string_body() {
+                if detect_repeating_tail(string_segment, 3, 24).is_some()
+                    || detect_ngram_loop(string_segment, 4, 4, 64)
+                {
+                    if let Some(close_quote) =
+                        mask.best_allowed_token_with_first_byte(logits, allowed, b'"')
+                    {
+                        return close_quote;
+                    }
+                }
+            } else if let Some(period) = detect_repeating_tail(tool_call_segment, 3, 48) {
+                let close_idx = TOOL_CALL_CLOSE_ID as usize;
+                if close_idx < allowed.len() && allowed[close_idx] {
+                    return TOOL_CALL_CLOSE_ID;
+                }
+                if let Some(close_arr) =
+                    mask.best_allowed_token_with_first_byte(logits, allowed, b']')
+                {
+                    return close_arr;
+                }
+                if let Some(close_obj) =
+                    mask.best_allowed_token_with_first_byte(logits, allowed, b'}')
+                {
+                    return close_obj;
+                }
+                // Break mid-cycle repetition by avoiding the exact token that would repeat the
+                // cycle, provided at least one alternative token is allowed by the grammar.
+                let avoid_tok = tool_call_segment[tool_call_segment.len() - period];
+                if let Some(alt) = argmax_masked_excluding(logits, allowed, avoid_tok) {
+                    return alt;
+                }
+            }
+        }
+    }
+    argmax_masked(logits, allowed)
+}
+
+/// Returns the highest-logit allowed token ID other than `excluded`, if any exists.
+#[inline]
+fn argmax_masked_excluding(logits: &[f32], allowed: &[bool], excluded: u32) -> Option<u32> {
+    let mut best: Option<(u32, f32)> = None;
+    let n = logits.len().min(allowed.len());
+    for i in 0..n {
+        if allowed[i] && (i as u32) != excluded {
+            let v = logits[i];
+            if best.is_none_or(|(_, bv)| v > bv) {
+                best = Some((i as u32, v));
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
 }
 
 /// Returns the token ID with the largest logit among indices where `allowed[i]` is `true`
@@ -2557,5 +2698,217 @@ fn apply_think_repetition_penalty(
                 *val *= penalty;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod loop_guard_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::tokenizer::{BOS_ID, EOS_ID, NeedleTokenizer, PAD_ID, UNK_ID};
+
+    fn build_minimal_tokenizer(extra: &[&str]) -> NeedleTokenizer {
+        let mut pieces: Vec<(f32, u8, String)> = vec![
+            (0.0, 2, "<pad>".to_owned()),
+            (0.0, 2, "</s>".to_owned()),
+            (0.0, 2, "<s>".to_owned()),
+            (0.0, 1, "<unk>".to_owned()),
+        ];
+        for surf in [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<tools>",
+            "</tools>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_result>",
+            "</tool_result>",
+            "<context>",
+            "</context>",
+        ] {
+            pieces.push((0.0, 3, surf.to_owned()));
+        }
+        // Single-byte tokens for all ASCII/UTF-8 bytes so any JSON punctuation is representable.
+        for b in 0u8..=255 {
+            pieces.push((0.0, 4, format!("<0x{b:02X}>")));
+        }
+        for s in extra {
+            pieces.push((-0.5, 0, (*s).to_owned()));
+        }
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&(pieces.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&PAD_ID.to_le_bytes());
+        blob.extend_from_slice(&EOS_ID.to_le_bytes());
+        blob.extend_from_slice(&BOS_ID.to_le_bytes());
+        blob.extend_from_slice(&UNK_ID.to_le_bytes());
+        blob.push(0); // add_dummy_prefix = false
+        blob.push(1); // byte_fallback = true
+        blob.extend_from_slice(&[0u8; 2]);
+        for (score, ptype, surf) in &pieces {
+            blob.extend_from_slice(&score.to_le_bytes());
+            blob.push(*ptype);
+            blob.extend_from_slice(&(surf.len() as u16).to_le_bytes());
+            blob.extend_from_slice(surf.as_bytes());
+        }
+        NeedleTokenizer::from_bytes(&blob).expect("valid needle tokenizer")
+    }
+
+    #[test]
+    fn select_grammar_token_closes_runaway_json_string_loop() {
+        let tok = build_minimal_tokenizer(&["BedroomLamp2", "broadcast", "message"]);
+        let tools = vec![json!({
+            "name": "broadcast",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string"}
+                },
+                "required": ["message"]
+            }
+        })];
+        let grammar = ToolCallGrammar::from_tools(&tools).expect("compile grammar");
+        let mask = TokenGrammarMask::new(&tok, grammar);
+
+        // Advance grammar into the `"message": "` unconstrained string body.
+        let mut state = mask.grammar().initial_state();
+        for &b in br#"[{"name":"broadcast","arguments":{"message":""# {
+            assert!(
+                state.advance_byte(b),
+                "failed to advance byte {:?}",
+                b as char
+            );
+        }
+        assert!(state.is_unconstrained_string_body());
+
+        let vocab_size = tok.vocab_size();
+        let mut allowed = Vec::new();
+        assert!(
+            mask.fill_allowed_mask(&state, vocab_size, &mut allowed)
+                .is_none()
+        );
+
+        let lamp_id = tok.encode("BedroomLamp2")[0];
+        let slash_id = tok.encode("/")[0];
+        let quote_id = tok.encode("\"")[0];
+        assert!(allowed[lamp_id as usize]);
+        assert!(allowed[quote_id as usize]);
+
+        // Model strongly prefers repeating `BedroomLamp2` over closing `"`.
+        let mut logits = vec![-5.0f32; vocab_size];
+        logits[lamp_id as usize] = 15.0;
+        logits[quote_id as usize] = 1.0;
+
+        let opts = GenerateOptions::default();
+
+        // Before 3 repeats, normal argmax wins (`BedroomLamp2`).
+        let non_loop = [lamp_id, slash_id, lamp_id, slash_id];
+        assert_eq!(
+            select_grammar_token(
+                &logits,
+                &allowed,
+                &opts,
+                Some(&mask),
+                Some(&state),
+                &non_loop,
+                &non_loop
+            ),
+            lamp_id
+        );
+
+        // Once `BedroomLamp2/` repeats 3 times consecutively, loop guard closes the string with `"`.
+        let looping = [lamp_id, slash_id, lamp_id, slash_id, lamp_id, slash_id];
+        assert_eq!(
+            select_grammar_token(
+                &logits,
+                &allowed,
+                &opts,
+                Some(&mask),
+                Some(&state),
+                &looping,
+                &looping
+            ),
+            quote_id
+        );
+
+        // With `guard_repetition_loops = false`, raw greedy choice is preserved.
+        let unguarded = GenerateOptions {
+            guard_repetition_loops: false,
+            ..GenerateOptions::default()
+        };
+        assert_eq!(
+            select_grammar_token(
+                &logits,
+                &allowed,
+                &unguarded,
+                Some(&mask),
+                Some(&state),
+                &looping,
+                &looping
+            ),
+            lamp_id
+        );
+    }
+
+    #[test]
+    fn select_grammar_token_closes_repeated_tool_call_array_loop() {
+        let tok = build_minimal_tokenizer(&["ping"]);
+        let tools = vec![json!({
+            "name": "ping",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        })];
+        let grammar = ToolCallGrammar::from_tools(&tools).expect("compile grammar");
+        let mask = TokenGrammarMask::new(&tok, grammar);
+
+        // Advance to right after a completed object inside the array: `[{"name":"ping","arguments":{}}`
+        let mut state = mask.grammar().initial_state();
+        for &b in br#"[{"name":"ping","arguments":{}}"# {
+            assert!(state.advance_byte(b));
+        }
+        assert!(!state.is_unconstrained_string_body());
+
+        let vocab_size = tok.vocab_size();
+        let mut allowed = Vec::new();
+        assert!(
+            mask.fill_allowed_mask(&state, vocab_size, &mut allowed)
+                .is_none()
+        );
+
+        let comma_id = tok.encode(",")[0];
+        let close_bracket_id = tok.encode("]")[0];
+        assert!(allowed[comma_id as usize]);
+        assert!(allowed[close_bracket_id as usize]);
+
+        // Model strongly prefers `,` (starting yet another duplicate tool call) over `]`.
+        let mut logits = vec![-5.0f32; vocab_size];
+        logits[comma_id as usize] = 12.0;
+        logits[close_bracket_id as usize] = 0.5;
+
+        // Simulate 3 identical repeated object token spans in `tool_call_segment`.
+        let obj_span = [100u32, 101, 102, 103];
+        let mut looping = Vec::new();
+        for _ in 0..3 {
+            looping.extend_from_slice(&obj_span);
+        }
+
+        let opts = GenerateOptions::default();
+        assert_eq!(
+            select_grammar_token(
+                &logits,
+                &allowed,
+                &opts,
+                Some(&mask),
+                Some(&state),
+                &looping,
+                &[]
+            ),
+            close_bracket_id
+        );
     }
 }

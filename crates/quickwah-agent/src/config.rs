@@ -6,8 +6,10 @@ use needle_engine::MAX_LAYERS;
 
 /// Default maximum number of active tools kept in a Needle 3 prompt.
 ///
-/// Needle 3 accuracy degrades past ~24 tools (`docs/NEEDLE_SPEC.md` §5.2).
-pub const DEFAULT_MAX_TOOLS: usize = 20;
+/// Kept at `6` so realistic Home Assistant Assist tool schemas plus compact entity/area context
+/// stay comfortably inside Needle 3's 1,024-token sliding window with high accuracy at both
+/// reduced (`L=12`) and full (`L=20`) ladder depths (`docs/NEEDLE_SPEC.md` §3.3, §5.2).
+pub const DEFAULT_MAX_TOOLS: usize = 6;
 
 /// Hard upper bound on active tools in a Needle 3 prompt.
 pub const HARD_MAX_TOOLS: usize = 24;
