@@ -65,7 +65,7 @@ _SERVICE_TITLES: dict[ServiceKind, str] = {
 }
 
 _DEVICE_NAMES: dict[ComponentKind, str] = {
-    "integration": "Integration",
+    "integration": "Quickwah Integration",
     "agent": "Agent",
     "stt": "STT",
     "tts": "TTS",
@@ -826,7 +826,6 @@ class _BaseQuickwahUpdateEntity(CoordinatorEntity[QuickwahUpdateCoordinator], Up
 class QuickwahIntegrationUpdateEntity(_BaseQuickwahUpdateEntity):
     """Installable update entity for the Home Assistant Quickwah custom integration."""
 
-    _attr_title = "Quickwah Integration"
     _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.RELEASE_NOTES
 
     def __init__(

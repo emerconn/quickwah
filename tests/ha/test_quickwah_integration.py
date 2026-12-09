@@ -1316,11 +1316,11 @@ def test_update_split_entities_across_integration_and_services(
     asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
     assert len(added) == 4
 
-    by_title = {e._attr_title: e for e in added}
-    integ = by_title["Quickwah Integration"]
-    agent = by_title["Quickwah Agent"]
-    stt = by_title["Quickwah STT"]
-    tts = by_title["Quickwah TTS"]
+    by_name = {e._attr_device_info["name"]: e for e in added}
+    integ = by_name["Quickwah Integration"]
+    agent = by_name["Agent"]
+    stt = by_name["STT"]
+    tts = by_name["TTS"]
 
     # Integration entity is installable; container/service entities are read-only diagnostic.
     assert integ._attr_supported_features == (features.INSTALL | features.RELEASE_NOTES)
@@ -1329,7 +1329,7 @@ def test_update_split_entities_across_integration_and_services(
     assert tts._attr_supported_features == features.RELEASE_NOTES
 
     # Each component gets its own service device row with its own name and live sw_version.
-    assert integ._attr_device_info["name"] == "Integration"
+    assert integ._attr_device_info["name"] == "Quickwah Integration"
     assert integ._attr_device_info["identifiers"] == {("quickwah", "upd-entry_integration")}
     assert integ._attr_device_info["sw_version"] == "v0.12.0"
     assert agent._attr_device_info["name"] == "Agent"
@@ -1346,7 +1346,7 @@ def test_update_split_entities_across_integration_and_services(
         assert "model" not in entity._attr_device_info
         assert entity._attr_has_entity_name is True
         assert entity._attr_name is None
-    assert integ._attr_title == "Quickwah Integration"
+    assert getattr(integ, "_attr_title", None) is None
     assert agent._attr_title == "Quickwah Agent"
     assert stt._attr_title == "Quickwah STT"
     assert tts._attr_title == "Quickwah TTS"
@@ -1407,8 +1407,8 @@ def test_update_llm_api_only_registers_only_integration_entity(
     added: list[Any] = []
     asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
     assert len(added) == 1
-    assert added[0]._attr_title == "Quickwah Integration"
-    assert added[0]._attr_device_info["name"] == "Integration"
+    assert getattr(added[0], "_attr_title", None) is None
+    assert added[0]._attr_device_info["name"] == "Quickwah Integration"
     assert added[0]._attr_device_info["sw_version"] == "v0.12.0"
     assert "model" not in added[0]._attr_device_info
 
@@ -1606,7 +1606,7 @@ def test_sync_device_registry_updates_each_service_row(
     )
     upd_mod._sync_device_registry(_make_fake_hass(), "entry-7", data)
     assert updates == [
-        ("dev-integ", {"name": "Integration", "sw_version": "v0.13.0"}),
+        ("dev-integ", {"name": "Quickwah Integration", "sw_version": "v0.13.0"}),
         ("dev-agent", {"name": "Agent", "sw_version": "v0.12.0"}),
         ("dev-stt", {"name": "STT", "sw_version": "v0.12.0"}),
     ]
