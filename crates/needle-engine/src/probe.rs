@@ -781,6 +781,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires local model file and mmap")]
     fn real_needle3_probe_embed_and_confidence_if_model_present() {
         let Some(model) = load_model_if_present() else {
             return;

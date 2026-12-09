@@ -1194,6 +1194,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "file I/O and file-backed mmap unsupported by Miri")]
     fn mmap_load_borrows_aligned_f32_and_i8_zero_copy_and_outlives_container() {
         let vals = vec![1.25f32, -2.5, 0.0, 3.75, -0.125, 42.0];
         let vals_bytes = f32s_to_le_bytes(&vals);
@@ -1248,6 +1249,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "file I/O and file-backed mmap unsupported by Miri")]
     fn unaligned_f32_falls_back_to_owned_while_i8_stays_mapped() {
         let vals = vec![0.5f32, -1.5, 2.25, -3.75];
         let vals_bytes = f32s_to_le_bytes(&vals);
@@ -1279,6 +1281,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "file I/O unsupported under Miri isolation")]
     fn empty_file_returns_invalid_weights_without_mmap_error() {
         let tmp_path = std::env::temp_dir().join(format!(
             "tts_engine_empty_test_{}.safetensors",

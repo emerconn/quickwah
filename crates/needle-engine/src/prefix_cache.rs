@@ -221,6 +221,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires local model file and mmap")]
     fn prefix_cache_matches_cold_prefill_and_decode_if_model_present() {
         let Some(model) = load_model_if_present() else {
             return;

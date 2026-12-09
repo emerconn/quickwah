@@ -149,6 +149,42 @@ jobs:
       - name: Run workspace doctests
         run: cargo test --doc --workspace
 
+  miri:
+    name: Miri [AMD64]
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.head_ref, 'release-please--')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RAYON_NUM_THREADS: "1"
+      MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-deterministic-floats -Zmiri-ignore-leaks"
+      RUSTFLAGS: "-C target-feature=+avx2,+fma,+sse4.1,+ssse3"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust (nightly + miri)
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+        with:
+          components: miri, rust-src
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: nextest
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: miri
+      - name: Setup Miri sysroot
+        run: cargo miri setup
+      - name: Run Miri on unsafe crates
+        run: >-
+          cargo miri nextest run --no-fail-fast
+          -p cact-core -p whistle-engine -p needle-engine -p tts-engine
+          --lib --test int8_simd
+
   gitleaks:
     name: Gitleaks
     runs-on: ubuntu-latest

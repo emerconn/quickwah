@@ -1796,6 +1796,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires local model file and mmap")]
     fn batched_prefill_matches_sequential_decode_if_model_present() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");
@@ -2221,6 +2222,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires local model file and mmap")]
     #[allow(clippy::similar_names)]
     fn fused_model_projections_match_archive_weights_bit_identically_if_model_present() {
         let path =
@@ -2517,6 +2519,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires local model file and mmap")]
     fn batched_prefill_matches_sequential_across_batch_sizes_and_438_tokens_if_model_present() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");

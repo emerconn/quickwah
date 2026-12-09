@@ -2036,6 +2036,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires local model file and mmap")]
     #[allow(clippy::too_many_lines)]
     fn batched_decoder_step_matches_single_beam_bit_exact() {
         let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
