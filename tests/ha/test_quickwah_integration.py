@@ -1253,14 +1253,16 @@ def test_update_version_normalization_and_semver_validation(
     _install_ha_stubs(monkeypatch)
     upd_mod = importlib.import_module("custom_components.quickwah.update")
 
-    assert upd_mod.normalize_version("v0.11.0") == "0.11.0"
-    assert upd_mod.normalize_version(" 0.12.1 ") == "0.12.1"
+    assert upd_mod.normalize_version("v0.11.0") == "v0.11.0"
+    assert upd_mod.normalize_version(" 0.12.1 ") == "v0.12.1"
+    assert upd_mod.normalize_version("V0.12.1") == "v0.12.1"
+    assert upd_mod.normalize_version("v") is None
     assert upd_mod.normalize_version("") is None
 
-    assert upd_mod.is_valid_semver("0.12.1") is True
-    assert upd_mod.is_valid_semver("v0.12.1") is False
+    assert upd_mod.is_valid_semver("v0.12.1") is True
+    assert upd_mod.is_valid_semver("0.12.1") is False
     assert upd_mod.is_valid_semver("../evil") is False
-    assert upd_mod.is_valid_semver("0.12.1-beta") is False
+    assert upd_mod.is_valid_semver("v0.12.1-beta") is False
 
 
 def test_update_split_entities_across_integration_and_services(
@@ -1271,7 +1273,7 @@ def test_update_split_entities_across_integration_and_services(
     upd_mod = importlib.import_module("custom_components.quickwah.update")
     features = stubs["UpdateEntityFeature"]
 
-    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda _dir=None: "0.12.0")
+    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda _dir=None: "v0.12.0")
 
     async def fake_probe(host: str, port: int, timeout: float = 5.0) -> dict[str, Any] | None:
         del host, timeout
@@ -1350,12 +1352,12 @@ def test_update_split_entities_across_integration_and_services(
     assert tts._attr_title == "Quickwah TTS"
 
     # Each entity independently reports its own running version against the shared latest release.
-    assert integ.installed_version == "0.12.0"
-    assert agent.installed_version == "0.12.0"
-    assert stt.installed_version == "0.11.0"
-    assert tts.installed_version == "0.12.1"
+    assert integ.installed_version == "v0.12.0"
+    assert agent.installed_version == "v0.12.0"
+    assert stt.installed_version == "v0.11.0"
+    assert tts.installed_version == "v0.12.1"
     for entity in added:
-        assert entity.latest_version == "0.12.1"
+        assert entity.latest_version == "v0.12.1"
         assert entity.release_url == "https://github.com/emerconn/quickwah/releases/tag/v0.12.1"
         assert asyncio.run(entity.async_release_notes()) == "## Highlights\n- Split update entities"
 
@@ -1375,8 +1377,8 @@ def test_update_split_entities_across_integration_and_services(
     )
     agent.coordinator.data = asyncio.run(agent.coordinator._async_update_data())
     assert stubs["session"].get_calls[-1]["headers"]["If-None-Match"] == '"etag-v0121"'
-    assert agent.installed_version == "0.12.1"
-    assert integ.installed_version == "0.12.0"
+    assert agent.installed_version == "v0.12.1"
+    assert integ.installed_version == "v0.12.0"
 
     # Third refresh: offline resilience keeps cached latest release without raising.
     stubs["session"].get_responses.extend(
@@ -1386,8 +1388,8 @@ def test_update_split_entities_across_integration_and_services(
         ]
     )
     agent.coordinator.data = asyncio.run(agent.coordinator._async_update_data())
-    assert integ.installed_version == "0.12.0"
-    assert integ.latest_version == "0.12.1"
+    assert integ.installed_version == "v0.12.0"
+    assert integ.latest_version == "v0.12.1"
 
 
 def test_update_llm_api_only_registers_only_integration_entity(
@@ -1396,7 +1398,7 @@ def test_update_llm_api_only_registers_only_integration_entity(
     """Verify LLM-API-only setup without Agent URL or Wyoming creates only Integration entity."""
     stubs = _install_ha_stubs(monkeypatch)
     upd_mod = importlib.import_module("custom_components.quickwah.update")
-    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda _dir=None: "0.12.0")
+    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda _dir=None: "v0.12.0")
 
     entry = types.SimpleNamespace(entry_id="llm-only", data={}, options={})
     hass = _make_fake_hass()
@@ -1449,15 +1451,15 @@ def test_integration_self_install_and_restart_repair_flow(
     added: list[Any] = []
     asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
     integ = added[0]
-    assert integ.installed_version == "0.12.0"
-    assert integ.latest_version == "0.12.1"
+    assert integ.installed_version == "v0.12.0"
+    assert integ.latest_version == "v0.12.1"
 
     asyncio.run(integ.async_install(None, False))
 
     assert stubs["session"].get_calls[-1]["url"] == (
         "https://github.com/emerconn/quickwah/releases/download/v0.12.1/quickwah-ha-integration.zip"
     )
-    assert integ.installed_version == "0.12.1"
+    assert integ.installed_version == "v0.12.1"
     assert integ.extra_state_attributes == {"component": "integration", "restart_required": True}
     assert (
         json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))["version"]
@@ -1473,14 +1475,14 @@ def test_integration_self_install_and_restart_repair_flow(
     assert issue["issue_id"] == "restart_required"
     assert issue["is_fixable"] is True
     assert issue["is_persistent"] is False
-    assert issue["data"] == {"version": "0.12.1"}
+    assert issue["data"] == {"version": "v0.12.1"}
 
     flow = asyncio.run(repairs_mod.async_create_fix_flow(hass, "restart_required", issue["data"]))
     flow.hass = hass
     flow.data = issue["data"]
     form = asyncio.run(flow.async_step_init(None))
     assert form["step_id"] == "confirm"
-    assert form["description_placeholders"] == {"version": "0.12.1"}
+    assert form["description_placeholders"] == {"version": "v0.12.1"}
 
     done = asyncio.run(flow.async_step_confirm({}))
     assert done["type"] == "create_entry"
@@ -1515,11 +1517,11 @@ def test_integration_self_install_falls_back_to_source_tarball_on_404(
 
     added: list[Any] = []
     asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
-    asyncio.run(added[0].async_install(None, False))
+    asyncio.run(added[0].async_install("v0.12.1", False))
 
     assert stubs["session"].get_calls[-2]["url"].endswith("/quickwah-ha-integration.zip")
     assert stubs["session"].get_calls[-1]["url"].endswith("/archive/refs/tags/v0.12.1.tar.gz")
-    assert added[0].installed_version == "0.12.1"
+    assert added[0].installed_version == "v0.12.1"
     assert not (tmp_path / "README.md").exists()
 
 
@@ -1597,9 +1599,9 @@ def test_sync_device_registry_updates_each_service_row(
     monkeypatch.setattr(upd_mod.dr, "async_get", lambda _hass: FakeDevReg(), raising=False)
 
     data = upd_mod.QuickwahUpdateData(
-        integration_version="0.13.0",
-        agent_version="0.12.0",
-        stt_version="0.12.0",
+        integration_version="v0.13.0",
+        agent_version="v0.12.0",
+        stt_version="v0.12.0",
         tts_version=None,
     )
     upd_mod._sync_device_registry(_make_fake_hass(), "entry-7", data)

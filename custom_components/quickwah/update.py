@@ -51,7 +51,7 @@ from .conversation import normalize_agent_base_url
 
 _LOGGER = logging.getLogger(__name__)
 
-_SEMVER_EXACT_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_SEMVER_EXACT_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 _WYOMING_MAX_DATA_BYTES = 256 * 1024
 _COMPONENT_SUBPATH = ("custom_components", "quickwah")
 
@@ -91,17 +91,15 @@ class QuickwahUpdateData:
 
 
 def normalize_version(raw: str | None) -> str | None:
-    """Strip whitespace and a leading 'v' from a version string."""
+    """Normalize a version string to canonical 'vMAJOR.MINOR.PATCH' form."""
     if not raw:
         return None
-    cleaned = raw.strip()
-    if cleaned.startswith(("v", "V")):
-        cleaned = cleaned[1:]
-    return cleaned or None
+    cleaned = raw.strip().lstrip("vV")
+    return f"v{cleaned}" if cleaned else None
 
 
 def is_valid_semver(version: str | None) -> bool:
-    """Return True if version is a strict MAJOR.MINOR.PATCH string."""
+    """Return True if version is a strict vMAJOR.MINOR.PATCH string."""
     return bool(version and _SEMVER_EXACT_RE.match(version))
 
 
@@ -640,13 +638,13 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
                 )
             if status != 200:
                 raise HomeAssistantError(
-                    f"Failed to download Quickwah v{normalized} archive (HTTP {status})."
+                    f"Failed to download Quickwah {normalized} archive (HTTP {status})."
                 )
         except HomeAssistantError:
             raise
         except Exception as err:
             raise HomeAssistantError(
-                f"Failed to download Quickwah v{normalized} archive: {err}"
+                f"Failed to download Quickwah {normalized} archive: {err}"
             ) from err
 
         target_dir = _component_dir()
@@ -731,8 +729,7 @@ def _sync_device_registry(
                 device = dev_reg.async_get_device(identifiers={identifier})
             if device is None:
                 continue
-            version = _component_version(data, component)
-            sw_version = f"v{version}" if version else None
+            sw_version = _component_version(data, component)
             if (
                 getattr(device, "name", None) != device_name
                 or getattr(device, "sw_version", None) != sw_version
@@ -752,12 +749,11 @@ def _build_device_info(
     version: str | None = None,
 ) -> dr.DeviceInfo:
     """Return DeviceInfo for an individual Quickwah service device row."""
-    sw_version = f"v{version}" if version else None
     return dr.DeviceInfo(
         identifiers={(DOMAIN, f"{entry.entry_id}_{component}")},
         name=_DEVICE_NAMES[component],
         manufacturer="Quickwah",
-        sw_version=sw_version,
+        sw_version=version,
         entry_type=dr.DeviceEntryType.SERVICE,
     )
 
@@ -900,14 +896,7 @@ class QuickwahServiceUpdateEntity(_BaseQuickwahUpdateEntity):
     @property
     def installed_version(self) -> str | None:
         """Return the live version reported by this running Quickwah service."""
-        data = self.coordinator.data
-        if data is None:
-            return None
-        if self._service == "agent":
-            return data.agent_version
-        if self._service == "stt":
-            return data.stt_version
-        return data.tts_version
+        return _component_version(self.coordinator.data, self._service)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
