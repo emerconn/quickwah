@@ -30,20 +30,15 @@ jobs:
       matrix:
         include:
           - { crate: needle-engine, partition: 1, total: 1 }
-          - { crate: whistle-engine, partition: 1, total: 4 }
-          - { crate: whistle-engine, partition: 2, total: 4 }
-          - { crate: whistle-engine, partition: 3, total: 4 }
-          - { crate: whistle-engine, partition: 4, total: 4 }
-          - { crate: cact-core, partition: 1, total: 10 }
-          - { crate: cact-core, partition: 2, total: 10 }
-          - { crate: cact-core, partition: 3, total: 10 }
-          - { crate: cact-core, partition: 4, total: 10 }
-          - { crate: cact-core, partition: 5, total: 10 }
-          - { crate: cact-core, partition: 6, total: 10 }
-          - { crate: cact-core, partition: 7, total: 10 }
-          - { crate: cact-core, partition: 8, total: 10 }
-          - { crate: cact-core, partition: 9, total: 10 }
-          - { crate: cact-core, partition: 10, total: 10 }
+          - { crate: whistle-engine, partition: 1, total: 3 }
+          - { crate: whistle-engine, partition: 2, total: 3 }
+          - { crate: whistle-engine, partition: 3, total: 3 }
+          - { crate: cact-core, partition: 1, total: 6 }
+          - { crate: cact-core, partition: 2, total: 6 }
+          - { crate: cact-core, partition: 3, total: 6 }
+          - { crate: cact-core, partition: 4, total: 6 }
+          - { crate: cact-core, partition: 5, total: 6 }
+          - { crate: cact-core, partition: 6, total: 6 }
           - { crate: tts-engine, partition: 1, total: 10 }
           - { crate: tts-engine, partition: 2, total: 10 }
           - { crate: tts-engine, partition: 3, total: 10 }
