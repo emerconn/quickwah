@@ -1,11 +1,14 @@
 //! Whistle autoregressive decoder (Laddered Simple Attention, GQA, `RoPE`, engrams, dynamic depth).
 
+use rayon::prelude::*;
+
 use crate::cact::{CactModel, TEXT_VOCAB_SIZE};
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::{
-    HadaMlpScratch, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32, engram_hash_row,
-    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin, mhc_finish, mul_sigmoid_slice,
-    qmat_row_float, qmat_vec, qmat_vec_slice, rope_inplace_with_trig, sigmoid, softmax_inplace,
+    HadaMlpScratch, MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32,
+    engram_hash_row, fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_begin_fused,
+    mhc_finish, mhc_step_from_raw, mul_sigmoid_slice, qmat_mat, qmat_row_float, qmat_vec,
+    qmat_vec_slice, rms_norm_unscaled, rope_inplace_with_trig, sigmoid, softmax_inplace,
     zc_rms_norm, zc_rms_norm_inplace,
 };
 use crate::{MAX_DECODER_LAYERS, MIN_DECODER_LAYERS};
@@ -174,6 +177,9 @@ pub struct DecoderScratch {
     pub raw_q: Vec<f32>,
     pub raw_k: Vec<f32>,
     pub raw_v: Vec<f32>,
+    pub qkvg: Vec<f32>,
+    pub cross_qg: Vec<f32>,
+    pub engram_kv: Vec<f32>,
     pub qv: Vec<f32>,
     pub kv: Vec<f32>,
     pub vv: Vec<f32>,
@@ -211,6 +217,10 @@ impl DecoderScratch {
         self.raw_q.resize(q_stride, 0.0);
         self.raw_k.resize(k_stride, 0.0);
         self.raw_v.resize(v_stride, 0.0);
+        self.qkvg
+            .resize(q_stride + k_stride + v_stride + d_model, 0.0);
+        self.cross_qg.resize(q_stride + d_model, 0.0);
+        self.engram_kv.resize(2 * d_model, 0.0);
         self.qv.resize(q_stride, 0.0);
         self.kv.resize(k_stride, 0.0);
         self.vv.resize(v_stride, 0.0);
@@ -247,6 +257,105 @@ impl DecoderScratch {
     }
 }
 
+/// Lockstep multi-beam scratch buffers (`M = B` batched decoder step).
+#[derive(Debug, Default)]
+pub(crate) struct BatchedDecoderScratch {
+    max_beams: usize,
+    streams: Vec<f32>,
+    nx: Vec<f32>,
+    u: Vec<f32>,
+    x: Vec<f32>,
+    h_norm: Vec<f32>,
+    mhc_out: Vec<f32>,
+    mhc_steps: Vec<MhcStep>,
+    qkvg: Vec<f32>,
+    cross_qg: Vec<f32>,
+    qv: Vec<f32>,
+    kv: Vec<f32>,
+    vv: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj_out: Vec<f32>,
+    mlp_out: Vec<f32>,
+    self_scores: Vec<f32>,
+    cross_scores: Vec<f32>,
+    cross_attn_head_out: Vec<f32>,
+    engram_embed: Vec<f32>,
+    engram_kv: Vec<f32>,
+    engram_keys: Vec<Vec<f32>>,
+    engram_vals_tapped: Vec<Vec<f32>>,
+    acts: Vec<QuantizedActivation>,
+    hada_scratches: Vec<HadaMlpScratch>,
+    rope_inv_freq: Vec<f64>,
+    rope_cos: Vec<f64>,
+    rope_sin: Vec<f64>,
+}
+
+impl BatchedDecoderScratch {
+    pub(crate) fn ensure_sized(&mut self, model: &CactModel, beam_width: usize) {
+        let h = &model.header;
+        let max_b = beam_width.max(1);
+        let d_model = h.d_model;
+        let stream_dim = h.mhc_lanes * d_model;
+        let q_stride = h.num_heads * h.qk_head_dim;
+        let k_stride = h.num_kv_heads * h.qk_head_dim;
+        let v_stride = h.num_kv_heads * h.v_head_dim;
+        let qkvg_stride = q_stride + k_stride + v_stride + d_model;
+        let cross_qg_stride = q_stride + d_model;
+        let mhc_out_dim = 24;
+
+        self.max_beams = self.max_beams.max(max_b);
+        let b_cap = self.max_beams;
+
+        self.streams.resize(b_cap * stream_dim, 0.0);
+        self.nx.resize(b_cap * stream_dim, 0.0);
+        self.u.resize(b_cap * d_model, 0.0);
+        self.x.resize(b_cap * d_model, 0.0);
+        self.h_norm.resize(b_cap * d_model, 0.0);
+        self.mhc_out.resize(b_cap * mhc_out_dim, 0.0);
+        self.mhc_steps.resize(b_cap, MhcStep::default());
+        self.qkvg.resize(b_cap * qkvg_stride, 0.0);
+        self.cross_qg.resize(b_cap * cross_qg_stride, 0.0);
+        self.qv.resize(b_cap * q_stride, 0.0);
+        self.kv.resize(b_cap * k_stride, 0.0);
+        self.vv.resize(b_cap * v_stride, 0.0);
+        self.attn_out.resize(b_cap * d_model, 0.0);
+        self.proj_out.resize(b_cap * d_model, 0.0);
+        self.mlp_out.resize(b_cap * d_model, 0.0);
+        self.cross_attn_head_out
+            .resize(h.num_heads * b_cap * h.v_head_dim, 0.0);
+        self.engram_embed.resize(b_cap * d_model, 0.0);
+        self.engram_kv.resize(b_cap * 2 * d_model, 0.0);
+
+        if self.engram_keys.len() != model.engrams.len() {
+            self.engram_keys
+                .resize_with(model.engrams.len(), || vec![0.0; b_cap * d_model]);
+        }
+        for k in &mut self.engram_keys {
+            k.resize(b_cap * d_model, 0.0);
+        }
+        if self.engram_vals_tapped.len() != model.engrams.len() {
+            self.engram_vals_tapped
+                .resize_with(model.engrams.len(), || vec![0.0; b_cap * d_model]);
+        }
+        for v in &mut self.engram_vals_tapped {
+            v.resize(b_cap * d_model, 0.0);
+        }
+        if self.acts.len() < b_cap {
+            self.acts.resize_with(b_cap, QuantizedActivation::default);
+        }
+        if self.hada_scratches.len() < b_cap {
+            self.hada_scratches
+                .resize_with(b_cap, HadaMlpScratch::default);
+        }
+        let half_qk = h.qk_head_dim / 2;
+        if self.rope_inv_freq.len() != half_qk {
+            self.rope_inv_freq = compute_rope_inv_freq(h.qk_head_dim, h.rope_theta);
+        }
+        self.rope_cos.resize(half_qk, 0.0);
+        self.rope_sin.resize(half_qk, 0.0);
+    }
+}
+
 /// Reusable scratch buffers and ping-pong beam cache pools for the Whistle decoder.
 #[derive(Debug, Default)]
 pub struct DecoderWorkspace {
@@ -257,6 +366,8 @@ pub struct DecoderWorkspace {
     /// Per-beam scratch buffers (`beam_width` slots, separate from cache pools for
     /// clean disjoint borrowing across parallel beam evaluation).
     pub scratches: Vec<DecoderScratch>,
+    /// Lockstep multi-beam scratch buffers (`M = B` batched decoder step).
+    pub(crate) batch: BatchedDecoderScratch,
 }
 
 impl DecoderWorkspace {
@@ -280,6 +391,9 @@ impl DecoderWorkspace {
         }
         for scratch in self.scratches.iter_mut().take(slots) {
             scratch.ensure_sized(model);
+        }
+        if slots > 1 {
+            self.batch.ensure_sized(model, slots);
         }
     }
 }
@@ -335,11 +449,597 @@ pub fn decoder_step(
     decoder_step_inner(model, active_layers, cross, cache, token, pos, output, ws);
 }
 
+/// Inputs and output targets for a single beam in [`decoder_step_batch_prepare_logits`].
+pub(crate) struct BeamStepTarget<'a> {
+    pub cache: &'a mut BeamCache,
+    pub token: u32,
+    pub out_quant: &'a mut QuantizedActivation,
+}
+
+/// Runs the decoder body and stack exit (`mean -> ZCRMSNorm -> quant.set`) in lockstep
+/// across `B` active beams (`targets.len()`).
+///
+/// All `QMat` projections execute as `M = B` batched `qmat_mat` GEMMs (reading weights once
+/// across all live beams and sharding output rows evenly across Rayon threads with zero `4 + 1`
+/// wave stall), and cross-attention sweeps `cross.k[l]` / `cross.v[l]` once per layer across
+/// all `B` beams (parallelized across the 8 attention heads).
+///
+/// Produces bit-exact results relative to `B` independent [`decoder_step_prepare_logits`] calls.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) fn decoder_step_batch_prepare_logits(
+    model: &CactModel,
+    active_layers: &[usize],
+    cross: &CrossAttentionCache,
+    targets: &mut [BeamStepTarget<'_>],
+    pos: usize,
+    batch: &mut BatchedDecoderScratch,
+) {
+    let b_len = targets.len();
+    if b_len == 0 {
+        return;
+    }
+
+    let mmap = model.raw_bytes();
+    let h = &model.header;
+    let d_model = h.d_model;
+    let lanes = h.mhc_lanes;
+    let stream_dim = lanes * d_model;
+    let num_heads = h.num_heads;
+    let num_kv_heads = h.num_kv_heads;
+    let group_rep = num_heads / num_kv_heads;
+    let qk_dim = h.qk_head_dim;
+    let v_dim = h.v_head_dim;
+    let q_stride = num_heads * qk_dim;
+    let k_stride = num_kv_heads * qk_dim;
+    let v_stride = num_kv_heads * v_dim;
+    let qkvg_stride = q_stride + k_stride + v_stride + d_model;
+    let cross_qg_stride = q_stride + d_model;
+    let qkv_taps = h.qkv_conv_taps;
+    let rope_theta = h.rope_theta;
+    let attn_scale = 1.0 / (qk_dim as f32).sqrt();
+    let t_enc = cross.frames;
+    let use_parallel = rayon::current_num_threads() > 1;
+
+    debug_assert!(pos < h.max_seq_len);
+    if batch.max_beams < b_len || batch.streams.len() < b_len * stream_dim {
+        batch.ensure_sized(model, b_len);
+    }
+
+    let self_score_stride = pos + 1;
+    if batch.self_scores.len() < b_len * self_score_stride {
+        batch.self_scores.resize(b_len * self_score_stride, 0.0);
+    }
+    let cross_score_stride = b_len * t_enc;
+    if batch.cross_scores.len() < num_heads * cross_score_stride {
+        batch
+            .cross_scores
+            .resize(num_heads * cross_score_stride, 0.0);
+    }
+    let cross_out_stride = b_len * v_dim;
+    if batch.cross_attn_head_out.len() < num_heads * cross_out_stride {
+        batch
+            .cross_attn_head_out
+            .resize(num_heads * cross_out_stride, 0.0);
+    }
+
+    // Precompute RoPE (cos, sin) once for `pos`, shared across all beams, layers, and heads.
+    let half_qk = qk_dim / 2;
+    if batch.rope_inv_freq.len() != half_qk {
+        batch.rope_inv_freq = compute_rope_inv_freq(qk_dim, rope_theta);
+    }
+    if batch.rope_cos.len() != half_qk {
+        batch.rope_cos.resize(half_qk, 0.0);
+        batch.rope_sin.resize(half_qk, 0.0);
+    }
+    fill_rope_trig(
+        pos,
+        &batch.rope_inv_freq,
+        &mut batch.rope_cos,
+        &mut batch.rope_sin,
+    );
+
+    // 1. Token embeddings scaled by sqrt(d_model), replicated into all 4 mHC lanes per beam.
+    let emb_scale = (d_model as f32).sqrt();
+    for (b, target) in targets.iter_mut().enumerate() {
+        target.cache.tokens[pos] = target.token;
+        let x_b = &mut batch.x[b * d_model..(b + 1) * d_model];
+        qmat_row_float(mmap, &model.embedding, target.token as usize, x_b);
+        for v in x_b.iter_mut() {
+            *v *= emb_scale;
+        }
+        let stream_b = &mut batch.streams[b * stream_dim..(b + 1) * stream_dim];
+        for lane in 0..lanes {
+            stream_b[lane * d_model..(lane + 1) * d_model].copy_from_slice(x_b);
+        }
+    }
+
+    // 2. Batched engram pre-computation for active engram sites.
+    if !model.engrams.is_empty() && h.num_engram_orders > 0 {
+        let num_orders = h.num_engram_orders;
+        let n_tables = h.num_engram_tables;
+        let heads = n_tables / num_orders;
+        let stride = if h.engram_seed_heads == 0 {
+            heads
+        } else {
+            h.engram_seed_heads
+        };
+        let slots = h.engram_slots;
+        let sub = h.engram_sub_dim;
+        let eng_taps = h.engram_conv_taps;
+        let eng_dilation = h.engram_conv_dilation;
+        let ring_len = engram_ring_len(model);
+        let ring_slot = pos % ring_len;
+
+        for (site_idx, site) in model.engrams.iter().enumerate() {
+            if !active_layers.contains(&site.layer) {
+                continue;
+            }
+            let engram_kv_proj = &model.engram_kv_projs[site_idx];
+
+            for (b, target) in targets.iter().enumerate() {
+                let embed_b = &mut batch.engram_embed[b * d_model..(b + 1) * d_model];
+                for k in 0..n_tables {
+                    let oi = k / heads;
+                    let head = k % heads;
+                    let order = h.engram_orders[oi];
+                    let dst = &mut embed_b[k * sub..(k + 1) * sub];
+                    if let Some(row) = engram_hash_row(
+                        &target.cache.tokens,
+                        pos,
+                        k,
+                        oi,
+                        head,
+                        order,
+                        stride,
+                        slots,
+                    ) {
+                        qmat_row_float(mmap, &site.tables, row, dst);
+                    } else {
+                        dst.fill(0.0);
+                    }
+                }
+                batch.acts[b].set(embed_b, engram_kv_proj.group_size);
+            }
+
+            qmat_mat(
+                mmap,
+                engram_kv_proj,
+                &batch.acts[..b_len],
+                &mut batch.engram_kv[..b_len * 2 * d_model],
+            );
+
+            for (b, target) in targets.iter_mut().enumerate() {
+                let kv_b = &mut batch.engram_kv[b * 2 * d_model..(b + 1) * 2 * d_model];
+                let (key_src, val_src) = kv_b.split_at_mut(d_model);
+                batch.engram_keys[site_idx][b * d_model..(b + 1) * d_model]
+                    .copy_from_slice(key_src);
+
+                for chunk in val_src.chunks_exact_mut(32) {
+                    fake_quant8(chunk);
+                }
+
+                let val_ring = &mut target.cache.engrams[site_idx].val_ring;
+                val_ring[ring_slot * d_model..(ring_slot + 1) * d_model].copy_from_slice(val_src);
+
+                let tapped =
+                    &mut batch.engram_vals_tapped[site_idx][b * d_model..(b + 1) * d_model];
+                tapped.fill(0.0);
+                for p in 0..eng_taps {
+                    let lag = p * eng_dilation;
+                    if pos < lag {
+                        break;
+                    }
+                    let src_slot = (pos - lag) % ring_len;
+                    let src = &val_ring[src_slot * d_model..(src_slot + 1) * d_model];
+                    let tap = &site.taps[p * d_model..(p + 1) * d_model];
+                    fma_slice_f32(tapped, src, tap);
+                }
+            }
+        }
+    }
+
+    // 3. Active decoder blocks in lockstep across all `b_len` beams.
+    let inv_sqrt_d = 1.0 / (d_model as f64).sqrt();
+    let d_model_f64 = d_model as f64;
+    let k_off = q_stride;
+    let v_off = k_off + k_stride;
+    let g_off = v_off + v_stride;
+    let tap_slot = pos % qkv_taps;
+    let active_taps = qkv_taps.min(pos + 1);
+
+    for &l in active_layers {
+        let blk = &model.decoder_blocks[l];
+        let ca = &model.cross_attn_blocks[l];
+        let mhc_proj = &model.decoder_mhc_projs[l];
+        let qkvg_proj = &model.decoder_qkvg_projs[l];
+
+        // 3a. Batched mHC begin + optional engram injection.
+        for b in 0..b_len {
+            let stream_b = &batch.streams[b * stream_dim..(b + 1) * stream_dim];
+            let nx_b = &mut batch.nx[b * stream_dim..(b + 1) * stream_dim];
+            rms_norm_unscaled(stream_b, nx_b);
+            batch.acts[b].set(nx_b, mhc_proj.group_size);
+        }
+        qmat_mat(
+            mmap,
+            mhc_proj,
+            &batch.acts[..b_len],
+            &mut batch.mhc_out[..b_len * 24],
+        );
+
+        let engram_site = model.engrams.iter().position(|s| s.layer == l);
+        for b in 0..b_len {
+            let raw: &[f32; 24] = batch.mhc_out[b * 24..(b + 1) * 24]
+                .try_into()
+                .expect("24 mHC outputs");
+            let stream_b = &batch.streams[b * stream_dim..(b + 1) * stream_dim];
+            let u_b = &mut batch.u[b * d_model..(b + 1) * d_model];
+            batch.mhc_steps[b] =
+                mhc_step_from_raw(&model.decoder_mhc, l, l % 4, raw, stream_b, d_model, u_b);
+            let x_b = &mut batch.x[b * d_model..(b + 1) * d_model];
+            x_b.copy_from_slice(u_b);
+
+            if let Some(site_idx) = engram_site {
+                let key = &batch.engram_keys[site_idx][b * d_model..(b + 1) * d_model];
+                let val_tapped =
+                    &batch.engram_vals_tapped[site_idx][b * d_model..(b + 1) * d_model];
+                let mut dot = 0.0f64;
+                let mut ss_u = 0.0f64;
+                let mut ss_k = 0.0f64;
+                for (&uv, &kv) in u_b.iter().zip(key.iter()) {
+                    let uf = f64::from(uv);
+                    let kf = f64::from(kv);
+                    dot += uf * kf;
+                    ss_u += uf * uf;
+                    ss_k += kf * kf;
+                }
+                let denom = (ss_u / d_model_f64 + 1e-6).sqrt() * (ss_k / d_model_f64 + 1e-6).sqrt();
+                let alpha = sigmoid(((dot / denom) * inv_sqrt_d) as f32);
+                axpy_f32(x_b, val_tapped, alpha);
+            }
+        }
+
+        // 3b. Causal GQA Self-Attention (batched fused QKVG + per-beam KV/attn + batched out_proj).
+        for b in 0..b_len {
+            let x_b = &batch.x[b * d_model..(b + 1) * d_model];
+            let h_norm_b = &mut batch.h_norm[b * d_model..(b + 1) * d_model];
+            zc_rms_norm(x_b, &blk.norm_in, h_norm_b);
+            batch.acts[b].set(h_norm_b, qkvg_proj.group_size);
+        }
+        qmat_mat(
+            mmap,
+            qkvg_proj,
+            &batch.acts[..b_len],
+            &mut batch.qkvg[..b_len * qkvg_stride],
+        );
+
+        for (b, target) in targets.iter_mut().enumerate() {
+            let qkvg_b = &batch.qkvg[b * qkvg_stride..(b + 1) * qkvg_stride];
+            let lcache = &mut target.cache.layers[l];
+            lcache.raw_q[tap_slot * q_stride..(tap_slot + 1) * q_stride]
+                .copy_from_slice(&qkvg_b[..k_off]);
+            lcache.raw_k[tap_slot * k_stride..(tap_slot + 1) * k_stride]
+                .copy_from_slice(&qkvg_b[k_off..v_off]);
+            lcache.raw_v[tap_slot * v_stride..(tap_slot + 1) * v_stride]
+                .copy_from_slice(&qkvg_b[v_off..g_off]);
+
+            let qv_b = &mut batch.qv[b * q_stride..(b + 1) * q_stride];
+            let kv_b = &mut batch.kv[b * k_stride..(b + 1) * k_stride];
+            let vv_b = &mut batch.vv[b * v_stride..(b + 1) * v_stride];
+
+            apply_ring_taps(
+                &lcache.raw_q,
+                &blk.q_taps,
+                pos,
+                qkv_taps,
+                active_taps,
+                q_stride,
+                qv_b,
+            );
+            apply_ring_taps(
+                &lcache.raw_k,
+                &blk.k_taps,
+                pos,
+                qkv_taps,
+                active_taps,
+                k_stride,
+                kv_b,
+            );
+            apply_ring_taps(
+                &lcache.raw_v,
+                &blk.v_taps,
+                pos,
+                qkv_taps,
+                active_taps,
+                v_stride,
+                vv_b,
+            );
+
+            for qh in 0..num_heads {
+                let slice = &mut qv_b[qh * qk_dim..(qh + 1) * qk_dim];
+                zc_rms_norm_inplace(slice, &blk.q_norm);
+                rope_inplace_with_trig(slice, &batch.rope_cos, &batch.rope_sin);
+                fake_quant8(slice);
+            }
+            for kh in 0..num_kv_heads {
+                let k_slice = &mut kv_b[kh * qk_dim..(kh + 1) * qk_dim];
+                zc_rms_norm_inplace(k_slice, &blk.k_norm);
+                rope_inplace_with_trig(k_slice, &batch.rope_cos, &batch.rope_sin);
+                fake_quant8(k_slice);
+
+                let v_slice = &mut vv_b[kh * v_dim..(kh + 1) * v_dim];
+                fake_quant8(v_slice);
+            }
+
+            lcache.k[pos * k_stride..(pos + 1) * k_stride].copy_from_slice(kv_b);
+            lcache.v[pos * v_stride..(pos + 1) * v_stride].copy_from_slice(vv_b);
+
+            let attn_b = &mut batch.attn_out[b * d_model..(b + 1) * d_model];
+            let scores_b =
+                &mut batch.self_scores[b * self_score_stride..(b + 1) * self_score_stride];
+            attn_b.fill(0.0);
+            for qh in 0..num_heads {
+                let kh = qh / group_rep;
+                let q_head = &qv_b[qh * qk_dim..(qh + 1) * qk_dim];
+                for t in 0..=pos {
+                    let k_head =
+                        &lcache.k[t * k_stride + kh * qk_dim..t * k_stride + (kh + 1) * qk_dim];
+                    scores_b[t] = dot_f32(q_head, k_head) * attn_scale;
+                }
+                softmax_inplace(&mut scores_b[..=pos]);
+                let out_head = &mut attn_b[qh * v_dim..(qh + 1) * v_dim];
+                for t in 0..=pos {
+                    let w = scores_b[t];
+                    let v_head =
+                        &lcache.v[t * v_stride + kh * v_dim..t * v_stride + (kh + 1) * v_dim];
+                    axpy_f32(out_head, v_head, w);
+                }
+            }
+
+            mul_sigmoid_slice(attn_b, &qkvg_b[g_off..g_off + d_model]);
+            batch.acts[b].set(attn_b, blk.out_proj.group_size);
+        }
+
+        qmat_mat(
+            mmap,
+            &blk.out_proj,
+            &batch.acts[..b_len],
+            &mut batch.proj_out[..b_len * d_model],
+        );
+        let self_gate = sigmoid(blk.attn_gate);
+        for b in 0..b_len {
+            let proj_b = &mut batch.proj_out[b * d_model..(b + 1) * d_model];
+            zc_rms_norm_inplace(proj_b, &blk.post_norm);
+            let x_b = &mut batch.x[b * d_model..(b + 1) * d_model];
+            axpy_f32(x_b, proj_b, self_gate);
+        }
+
+        // 3c. Gated Cross-Attention: batched fused (Q, gate), single-sweep cross.k/v across all
+        //     `b_len` beams (parallelized across `num_heads = 8`), and batched out_proj.
+        for b in 0..b_len {
+            let x_b = &batch.x[b * d_model..(b + 1) * d_model];
+            let h_norm_b = &mut batch.h_norm[b * d_model..(b + 1) * d_model];
+            zc_rms_norm(x_b, &ca.cross_norm, h_norm_b);
+            batch.acts[b].set(h_norm_b, ca.cross_qg_proj.group_size);
+        }
+        qmat_mat(
+            mmap,
+            &ca.cross_qg_proj,
+            &batch.acts[..b_len],
+            &mut batch.cross_qg[..b_len * cross_qg_stride],
+        );
+
+        for b in 0..b_len {
+            let qg_b = &mut batch.cross_qg[b * cross_qg_stride..(b + 1) * cross_qg_stride];
+            for head in 0..num_heads {
+                let slice = &mut qg_b[head * qk_dim..(head + 1) * qk_dim];
+                zc_rms_norm_inplace(slice, &ca.cross_q_norm);
+                fake_quant8(slice);
+            }
+        }
+
+        let cross_keys = &cross.k[l];
+        let cross_vals = &cross.v[l];
+        let head_key_stride = t_enc * qk_dim;
+        let head_val_stride = t_enc * v_dim;
+
+        if t_enc > 0 {
+            let cross_qg_ref = &batch.cross_qg[..b_len * cross_qg_stride];
+            if use_parallel && t_enc * b_len >= 64 {
+                batch.cross_scores[..num_heads * cross_score_stride]
+                    .par_chunks_mut(cross_score_stride)
+                    .zip(
+                        batch.cross_attn_head_out[..num_heads * cross_out_stride]
+                            .par_chunks_mut(cross_out_stride),
+                    )
+                    .enumerate()
+                    .for_each(|(head, (head_scores, head_out))| {
+                        run_cross_attention_head_batch(
+                            head,
+                            b_len,
+                            t_enc,
+                            qk_dim,
+                            v_dim,
+                            cross_qg_stride,
+                            attn_scale,
+                            cross_qg_ref,
+                            &cross_keys[head * head_key_stride..(head + 1) * head_key_stride],
+                            &cross_vals[head * head_val_stride..(head + 1) * head_val_stride],
+                            head_scores,
+                            head_out,
+                        );
+                    });
+            } else {
+                for head in 0..num_heads {
+                    let head_scores = &mut batch.cross_scores
+                        [head * cross_score_stride..(head + 1) * cross_score_stride];
+                    let head_out = &mut batch.cross_attn_head_out
+                        [head * cross_out_stride..(head + 1) * cross_out_stride];
+                    run_cross_attention_head_batch(
+                        head,
+                        b_len,
+                        t_enc,
+                        qk_dim,
+                        v_dim,
+                        cross_qg_stride,
+                        attn_scale,
+                        cross_qg_ref,
+                        &cross_keys[head * head_key_stride..(head + 1) * head_key_stride],
+                        &cross_vals[head * head_val_stride..(head + 1) * head_val_stride],
+                        head_scores,
+                        head_out,
+                    );
+                }
+            }
+
+            for b in 0..b_len {
+                let attn_b = &mut batch.attn_out[b * d_model..(b + 1) * d_model];
+                for head in 0..num_heads {
+                    let src = &batch.cross_attn_head_out
+                        [(head * b_len + b) * v_dim..(head * b_len + b + 1) * v_dim];
+                    attn_b[head * v_dim..(head + 1) * v_dim].copy_from_slice(src);
+                }
+                let gate_b = &batch.cross_qg
+                    [b * cross_qg_stride + q_stride..b * cross_qg_stride + q_stride + d_model];
+                mul_sigmoid_slice(attn_b, gate_b);
+                batch.acts[b].set(attn_b, ca.out_proj.group_size);
+            }
+        } else {
+            batch.attn_out[..b_len * d_model].fill(0.0);
+            for b in 0..b_len {
+                let attn_b = &batch.attn_out[b * d_model..(b + 1) * d_model];
+                batch.acts[b].set(attn_b, ca.out_proj.group_size);
+            }
+        }
+
+        qmat_mat(
+            mmap,
+            &ca.out_proj,
+            &batch.acts[..b_len],
+            &mut batch.proj_out[..b_len * d_model],
+        );
+        let cross_gate = sigmoid(ca.cross_gate);
+        for b in 0..b_len {
+            let proj_b = &mut batch.proj_out[b * d_model..(b + 1) * d_model];
+            zc_rms_norm_inplace(proj_b, &ca.post_cross_norm);
+            let x_b = &mut batch.x[b * d_model..(b + 1) * d_model];
+            axpy_f32(x_b, proj_b, cross_gate);
+        }
+
+        // 3d. Monarch Hadamard MLP + 3e. mHC residual finish.
+        if use_parallel && b_len > 1 {
+            batch.x[..b_len * d_model]
+                .par_chunks_mut(d_model)
+                .zip(batch.h_norm[..b_len * d_model].par_chunks_mut(d_model))
+                .zip(batch.mlp_out[..b_len * d_model].par_chunks_mut(d_model))
+                .zip(batch.streams[..b_len * stream_dim].par_chunks_mut(stream_dim))
+                .zip(batch.u[..b_len * d_model].par_chunks(d_model))
+                .zip(batch.mhc_steps[..b_len].par_iter())
+                .zip(batch.hada_scratches[..b_len].par_iter_mut())
+                .for_each(
+                    |((((((x_b, h_norm_b), mlp_out_b), stream_b), u_b), step_b), hada_s)| {
+                        zc_rms_norm(x_b, &blk.pre_hada, h_norm_b);
+                        hada_mlp(
+                            h_norm_b,
+                            &blk.hada,
+                            &model.hada_p1,
+                            &model.hada_p2,
+                            hada_s,
+                            mlp_out_b,
+                        );
+                        for (xv, &mv) in x_b.iter_mut().zip(mlp_out_b.iter()) {
+                            *xv += mv;
+                        }
+                        mhc_finish(stream_b, x_b, u_b, step_b, d_model);
+                    },
+                );
+        } else {
+            for b in 0..b_len {
+                let x_b = &mut batch.x[b * d_model..(b + 1) * d_model];
+                let h_norm_b = &mut batch.h_norm[b * d_model..(b + 1) * d_model];
+                let mlp_out_b = &mut batch.mlp_out[b * d_model..(b + 1) * d_model];
+                zc_rms_norm(x_b, &blk.pre_hada, h_norm_b);
+                hada_mlp(
+                    h_norm_b,
+                    &blk.hada,
+                    &model.hada_p1,
+                    &model.hada_p2,
+                    &mut batch.hada_scratches[b],
+                    mlp_out_b,
+                );
+                for (xv, &mv) in x_b.iter_mut().zip(mlp_out_b.iter()) {
+                    *xv += mv;
+                }
+                let stream_b = &mut batch.streams[b * stream_dim..(b + 1) * stream_dim];
+                let u_b = &batch.u[b * d_model..(b + 1) * d_model];
+                mhc_finish(stream_b, x_b, u_b, &batch.mhc_steps[b], d_model);
+            }
+        }
+    }
+
+    // 4. Stack exit: mean across 4 lanes -> ZCRMSNorm(..., decoder_final_norm) -> quantize
+    //    into each beam's `out_quant` for the shared batched `lm_head` call.
+    let inv_lanes = 1.0 / (lanes as f32);
+    for (b, target) in targets.iter_mut().enumerate() {
+        let stream_b = &batch.streams[b * stream_dim..(b + 1) * stream_dim];
+        let x_b = &mut batch.x[b * d_model..(b + 1) * d_model];
+        for (c, dst) in x_b.iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            for lane in 0..lanes {
+                sum += stream_b[lane * d_model + c];
+            }
+            *dst = sum * inv_lanes;
+        }
+        zc_rms_norm_inplace(x_b, &model.decoder_final_norm);
+        target.out_quant.set(x_b, model.embedding.group_size);
+    }
+}
+
+/// Sweeps `k_head_all` and `v_head_all` once across all `b_len` beams for a single cross-attention
+/// head, producing bit-exact results relative to `b_len` independent single-beam passes.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn run_cross_attention_head_batch(
+    head: usize,
+    b_len: usize,
+    t_enc: usize,
+    qk_dim: usize,
+    v_dim: usize,
+    cross_qg_stride: usize,
+    attn_scale: f32,
+    cross_qg: &[f32],
+    k_head_all: &[f32],
+    v_head_all: &[f32],
+    head_scores: &mut [f32],
+    head_out: &mut [f32],
+) {
+    let head_q_off = head * qk_dim;
+    for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
+        for b in 0..b_len {
+            let q_base = b * cross_qg_stride + head_q_off;
+            let q_head = &cross_qg[q_base..q_base + qk_dim];
+            head_scores[b * t_enc + t] = dot_f32(q_head, k_frame) * attn_scale;
+        }
+    }
+    for b in 0..b_len {
+        softmax_inplace(&mut head_scores[b * t_enc..(b + 1) * t_enc]);
+    }
+    head_out.fill(0.0);
+    for (t, v_frame) in v_head_all.chunks_exact(v_dim).enumerate() {
+        for b in 0..b_len {
+            let w = head_scores[b * t_enc + t];
+            let out_b = &mut head_out[b * v_dim..(b + 1) * v_dim];
+            axpy_f32(out_b, v_frame, w);
+        }
+    }
+}
+
 /// Runs the decoder body and stack exit (`mean -> ZCRMSNorm -> quant.set`) without executing
 /// the tied `lm_head` projection.
 ///
-/// Used by multi-beam search so all live beams run their per-beam decoder bodies first and
-/// then share a single batched, row-sharded `qmat_mat_slice` `lm_head` projection.
+/// Used by multi-beam search when `rayon::current_num_threads() >= active_beams` (no `4 + 1`
+/// wave stall, 1 Rayon barrier per token) so all live beams run their fused decoder bodies in
+/// parallel before sharing a single batched `lm_head` projection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decoder_step_prepare_logits(
     model: &CactModel,
@@ -456,14 +1156,12 @@ fn decoder_step_inner(
                 }
             }
 
-            ws.quant.set(&ws.engram_embed, site.key_proj.group_size);
-            qmat_vec(
-                mmap,
-                &site.key_proj,
-                &ws.quant,
-                &mut ws.engram_keys[site_idx],
-            );
-            qmat_vec(mmap, &site.value_proj, &ws.quant, &mut ws.engram_val_tmp);
+            let engram_kv_proj = &model.engram_kv_projs[site_idx];
+            ws.quant.set(&ws.engram_embed, engram_kv_proj.group_size);
+            qmat_vec(mmap, engram_kv_proj, &ws.quant, &mut ws.engram_kv);
+            ws.engram_keys[site_idx].copy_from_slice(&ws.engram_kv[..d_model]);
+            ws.engram_val_tmp
+                .copy_from_slice(&ws.engram_kv[d_model..2 * d_model]);
 
             // Fake-quantize engram values in 32-element chunks before caching.
             for chunk in ws.engram_val_tmp.chunks_exact_mut(32) {
@@ -498,9 +1196,10 @@ fn decoder_step_inner(
         let blk = &model.decoder_blocks[l];
         let ca = &model.cross_attn_blocks[l];
 
-        let mhc_step = mhc_begin(
+        let mhc_step = mhc_begin_fused(
             mmap,
             &model.decoder_mhc,
+            &model.decoder_mhc_projs[l],
             l,
             l % 4,
             &ws.stream,
@@ -532,18 +1231,22 @@ fn decoder_step_inner(
 
         // 3b. Causal GQA Self-Attention (8q:2kv, qk=48, v=64, 3-tap causal conv).
         zc_rms_norm(&ws.x, &blk.norm_in, &mut ws.h_norm);
-        ws.quant.set(&ws.h_norm, blk.q_proj.group_size);
+        let qkvg_proj = &model.decoder_qkvg_projs[l];
+        ws.quant.set(&ws.h_norm, qkvg_proj.group_size);
+        qmat_vec(mmap, qkvg_proj, &ws.quant, &mut ws.qkvg);
 
-        qmat_vec(mmap, &blk.q_proj, &ws.quant, &mut ws.raw_q);
-        qmat_vec(mmap, &blk.k_proj, &ws.quant, &mut ws.raw_k);
-        qmat_vec(mmap, &blk.v_proj, &ws.quant, &mut ws.raw_v);
-        qmat_vec(mmap, &blk.gate_proj, &ws.quant, &mut ws.gate);
+        let k_off = q_stride;
+        let v_off = k_off + k_stride;
+        let g_off = v_off + v_stride;
 
         let lcache = &mut cache.layers[l];
         let tap_slot = pos % qkv_taps;
-        lcache.raw_q[tap_slot * q_stride..(tap_slot + 1) * q_stride].copy_from_slice(&ws.raw_q);
-        lcache.raw_k[tap_slot * k_stride..(tap_slot + 1) * k_stride].copy_from_slice(&ws.raw_k);
-        lcache.raw_v[tap_slot * v_stride..(tap_slot + 1) * v_stride].copy_from_slice(&ws.raw_v);
+        lcache.raw_q[tap_slot * q_stride..(tap_slot + 1) * q_stride]
+            .copy_from_slice(&ws.qkvg[..k_off]);
+        lcache.raw_k[tap_slot * k_stride..(tap_slot + 1) * k_stride]
+            .copy_from_slice(&ws.qkvg[k_off..v_off]);
+        lcache.raw_v[tap_slot * v_stride..(tap_slot + 1) * v_stride]
+            .copy_from_slice(&ws.qkvg[v_off..g_off]);
 
         let active_taps = qkv_taps.min(pos + 1);
         apply_ring_taps(
@@ -611,7 +1314,7 @@ fn decoder_step_inner(
             }
         }
 
-        mul_sigmoid_slice(&mut ws.attn_out, &ws.gate);
+        mul_sigmoid_slice(&mut ws.attn_out, &ws.qkvg[g_off..g_off + d_model]);
         ws.quant.set(&ws.attn_out, blk.out_proj.group_size);
         qmat_vec(mmap, &blk.out_proj, &ws.quant, &mut ws.proj_out);
         zc_rms_norm_inplace(&mut ws.proj_out, &blk.post_norm);
@@ -620,12 +1323,11 @@ fn decoder_step_inner(
 
         // 3c. Gated Cross-Attention (8q:8kv, qk=48, v=64, no RoPE).
         zc_rms_norm(&ws.x, &ca.cross_norm, &mut ws.h_norm);
-        ws.quant.set(&ws.h_norm, ca.q_proj.group_size);
-        qmat_vec(mmap, &ca.q_proj, &ws.quant, &mut ws.qv);
-        qmat_vec(mmap, &ca.gate_proj, &ws.quant, &mut ws.gate);
+        ws.quant.set(&ws.h_norm, ca.cross_qg_proj.group_size);
+        qmat_vec(mmap, &ca.cross_qg_proj, &ws.quant, &mut ws.cross_qg);
 
         for head in 0..num_heads {
-            let slice = &mut ws.qv[head * qk_dim..(head + 1) * qk_dim];
+            let slice = &mut ws.cross_qg[head * qk_dim..(head + 1) * qk_dim];
             zc_rms_norm_inplace(slice, &ca.cross_q_norm);
             fake_quant8(slice);
         }
@@ -637,7 +1339,7 @@ fn decoder_step_inner(
 
         ws.attn_out.fill(0.0);
         for head in 0..num_heads {
-            let q_head = &ws.qv[head * qk_dim..(head + 1) * qk_dim];
+            let q_head = &ws.cross_qg[head * qk_dim..(head + 1) * qk_dim];
             let k_base = head * head_key_stride;
             let k_head_all = &cross_keys[k_base..k_base + head_key_stride];
             for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
@@ -655,7 +1357,7 @@ fn decoder_step_inner(
             }
         }
 
-        mul_sigmoid_slice(&mut ws.attn_out, &ws.gate);
+        mul_sigmoid_slice(&mut ws.attn_out, &ws.cross_qg[q_stride..q_stride + d_model]);
         ws.quant.set(&ws.attn_out, ca.out_proj.group_size);
         qmat_vec(mmap, &ca.out_proj, &ws.quant, &mut ws.proj_out);
         zc_rms_norm_inplace(&mut ws.proj_out, &ca.post_cross_norm);
@@ -836,6 +1538,208 @@ mod tests {
                 b.to_bits(),
                 "bit mismatch at index {i}: strided={a}, head_major={b}"
             );
+        }
+    }
+
+    #[test]
+    fn cross_attention_head_batch_matches_single_beam_bit_exact() {
+        let num_heads = 8usize;
+        let t_enc = 37usize;
+        let qk_dim = 48usize;
+        let v_dim = 64usize;
+        let d_model = num_heads * v_dim;
+        let q_stride = num_heads * qk_dim;
+        let cross_qg_stride = q_stride + d_model;
+        let attn_scale = 1.0 / (qk_dim as f32).sqrt();
+
+        let k_head_major: Vec<f32> = (0..num_heads * t_enc * qk_dim)
+            .map(|i| ((i as f32) * 0.073).cos() * 0.4)
+            .collect();
+        let v_head_major: Vec<f32> = (0..num_heads * t_enc * v_dim)
+            .map(|i| ((i as f32) * 0.051).sin() * 0.6)
+            .collect();
+
+        for b_len in 1..=5 {
+            let cross_qg: Vec<f32> = (0..b_len * cross_qg_stride)
+                .map(|i| ((i as f32) * 0.137 + 0.25).sin() * 0.5)
+                .collect();
+
+            let mut head_scores = vec![0.0f32; b_len * t_enc];
+            let mut head_out = vec![0.0f32; b_len * v_dim];
+            let mut ref_scores = vec![0.0f32; t_enc];
+            let mut ref_out = vec![0.0f32; v_dim];
+
+            for head in 0..num_heads {
+                let k_head_all = &k_head_major[head * t_enc * qk_dim..(head + 1) * t_enc * qk_dim];
+                let v_head_all = &v_head_major[head * t_enc * v_dim..(head + 1) * t_enc * v_dim];
+                run_cross_attention_head_batch(
+                    head,
+                    b_len,
+                    t_enc,
+                    qk_dim,
+                    v_dim,
+                    cross_qg_stride,
+                    attn_scale,
+                    &cross_qg,
+                    k_head_all,
+                    v_head_all,
+                    &mut head_scores,
+                    &mut head_out,
+                );
+
+                for b in 0..b_len {
+                    let q_head = &cross_qg[b * cross_qg_stride + head * qk_dim
+                        ..b * cross_qg_stride + (head + 1) * qk_dim];
+                    for (t, k_frame) in k_head_all.chunks_exact(qk_dim).enumerate() {
+                        ref_scores[t] = dot_f32(q_head, k_frame) * attn_scale;
+                    }
+                    softmax_inplace(&mut ref_scores);
+                    ref_out.fill(0.0);
+                    for (&w, v_frame) in ref_scores.iter().zip(v_head_all.chunks_exact(v_dim)) {
+                        axpy_f32(&mut ref_out, v_frame, w);
+                    }
+                    let got = &head_out[b * v_dim..(b + 1) * v_dim];
+                    for (i, (&g, &r)) in got.iter().zip(ref_out.iter()).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            r.to_bits(),
+                            "b_len={b_len} head={head} beam={b} idx={i}: got={g} ref={r}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn batched_decoder_step_matches_single_beam_bit_exact() {
+        let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("crate lives under <repo>/crates/whistle-engine")
+            .join("models/whistle.cact");
+        if !model_path.is_file() {
+            eprintln!("skipping: {} not present", model_path.display());
+            return;
+        }
+
+        let model = CactModel::from_file(&model_path).expect("load whistle.cact");
+        let h = &model.header;
+        let t_enc = 37usize;
+        let k_len = h.num_heads * t_enc * h.qk_head_dim;
+        let v_len = h.num_heads * t_enc * h.v_head_dim;
+        let cross = CrossAttentionCache {
+            frames: t_enc,
+            k: (0..h.num_layers)
+                .map(|l| {
+                    (0..k_len)
+                        .map(|i| (((l * 997 + i) as f32) * 0.031).sin() * 0.25)
+                        .collect()
+                })
+                .collect(),
+            v: (0..h.num_layers)
+                .map(|l| {
+                    (0..v_len)
+                        .map(|i| (((l * 613 + i) as f32) * 0.029).cos() * 0.25)
+                        .collect()
+                })
+                .collect(),
+        };
+
+        // Token sequences per beam across 4 steps (exercises BOS, lang tag, 3-tap conv, and engrams).
+        let beam_tokens: [[u32; 4]; 5] = [
+            [1, 8192, 42, 137],
+            [1, 8192, 99, 512],
+            [1, 8193, 7, 1024],
+            [1, 8192, 42, 2048],
+            [1, 8194, 333, 4095],
+        ];
+
+        for depth in [8usize, 4usize] {
+            let active_layers = active_layers_for_depth(depth);
+            for b_len in 1..=5 {
+                let mut ref_caches = vec![BeamCache::default(); b_len];
+                let mut batch_caches = vec![BeamCache::default(); b_len];
+                let mut ref_scratches: Vec<DecoderScratch> =
+                    (0..b_len).map(|_| DecoderScratch::default()).collect();
+                let mut batch_quants = vec![QuantizedActivation::default(); b_len];
+                let mut batch_scratch = BatchedDecoderScratch::default();
+                batch_scratch.ensure_sized(&model, b_len);
+
+                for b in 0..b_len {
+                    ref_caches[b].ensure_sized(&model);
+                    batch_caches[b].ensure_sized(&model);
+                    ref_scratches[b].ensure_sized(&model);
+                }
+
+                for pos in 0..4 {
+                    for b in 0..b_len {
+                        decoder_step_prepare_logits(
+                            &model,
+                            &active_layers,
+                            &cross,
+                            &mut ref_caches[b],
+                            beam_tokens[b][pos],
+                            pos,
+                            &mut ref_scratches[b],
+                        );
+                    }
+
+                    let mut targets: Vec<BeamStepTarget<'_>> = batch_caches
+                        .iter_mut()
+                        .zip(batch_quants.iter_mut())
+                        .enumerate()
+                        .map(|(b, (cache, out_quant))| BeamStepTarget {
+                            cache,
+                            token: beam_tokens[b][pos],
+                            out_quant,
+                        })
+                        .collect();
+
+                    decoder_step_batch_prepare_logits(
+                        &model,
+                        &active_layers,
+                        &cross,
+                        &mut targets,
+                        pos,
+                        &mut batch_scratch,
+                    );
+
+                    for b in 0..b_len {
+                        assert_eq!(
+                            batch_quants[b].q, ref_scratches[b].quant.q,
+                            "depth={depth} b_len={b_len} pos={pos} beam={b} quant.q mismatch"
+                        );
+                        assert_eq!(
+                            batch_quants[b].scales.len(),
+                            ref_scratches[b].quant.scales.len()
+                        );
+                        for (gi, (&gs, &rs)) in batch_quants[b]
+                            .scales
+                            .iter()
+                            .zip(ref_scratches[b].quant.scales.iter())
+                            .enumerate()
+                        {
+                            assert_eq!(
+                                gs.to_bits(),
+                                rs.to_bits(),
+                                "depth={depth} b_len={b_len} pos={pos} beam={b} scale[{gi}] mismatch"
+                            );
+                        }
+                        for &l in &active_layers {
+                            assert_eq!(
+                                batch_caches[b].layers[l].k, ref_caches[b].layers[l].k,
+                                "depth={depth} b_len={b_len} pos={pos} beam={b} layer={l} k mismatch"
+                            );
+                            assert_eq!(
+                                batch_caches[b].layers[l].v, ref_caches[b].layers[l].v,
+                                "depth={depth} b_len={b_len} pos={pos} beam={b} layer={l} v mismatch"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
