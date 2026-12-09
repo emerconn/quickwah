@@ -172,7 +172,7 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
     """Native Home Assistant conversation agent powered by quickwah-agent."""
 
     _attr_has_entity_name = True
-    _attr_name = None
+    _attr_name = "Agent"
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the Quickwah conversation agent entity."""
@@ -184,7 +184,7 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
         self._attr_unique_id = f"{entry.entry_id}_conversation"
         self._attr_device_info = dr.DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
-            name="Quickwah Agent",
+            name="Quickwah",
             manufacturer="Quickwah",
             model=model,
             entry_type=dr.DeviceEntryType.SERVICE,
