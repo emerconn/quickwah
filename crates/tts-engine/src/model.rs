@@ -2392,6 +2392,7 @@ fn repeat_frames_ct(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::Write;
 
     use super::*;
     use crate::weights::{quantize_per_channel_i8, quantize_safetensors_to_int8};
@@ -2785,13 +2786,13 @@ mod tests {
             int8_builder.add_i8(&name, &shape, &vals);
         }
 
-        let tmp_path = std::env::temp_dir().join(format!(
-            "tts_engine_albert_int8_mmap_{}.safetensors",
-            std::process::id()
-        ));
-        std::fs::write(&tmp_path, int8_builder.finish_bytes()).expect("write temp int8");
-        let st_i8 = SafeTensors::load(&tmp_path).expect("mmap load int8");
-        let _ = std::fs::remove_file(&tmp_path);
+        let mut tmp_file = tempfile::NamedTempFile::new().expect("create temp int8");
+        tmp_file
+            .write_all(&int8_builder.finish_bytes())
+            .expect("write temp int8");
+        tmp_file.flush().expect("flush temp int8");
+        let st_i8 = SafeTensors::load(tmp_file.path()).expect("mmap load int8");
+        drop(tmp_file);
 
         let st_f32 = SafeTensors::from_bytes(fp32_builder.finish_bytes()).expect("parse f32");
 
