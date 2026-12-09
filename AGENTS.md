@@ -13,9 +13,12 @@ Pure-Rust local voice assistant suite for Home Assistant (`quickwah` all-in-one,
 - `crates/quickwah-agent`: OpenAI-compatible `/v1/chat/completions` HA Conversation Agent library powered by `needle-engine` and `ha-client`.
 - `crates/quickwah-tts`: Wyoming TCP TTS server library powered by `tts-engine` and `wyoming`.
 - `crates/quickwah`: Feature-gated binary targets (`quickwah` [`all`, default], `quickwah-stt` [`stt`], `quickwah-agent` [`agent`], `quickwah-tts` [`tts`]).
+- `custom_components/quickwah`: Optional Home Assistant `llm.API` custom component (Python, source of truth for HA deployments) providing compact, enum-constrained tools optimized for small local models.
 - `docs/WHISTLE_SPEC.md`: Source of truth for `.cact` format, quantization, streaming, golden fixtures, and upstream model/blog references.
 - `docs/NEEDLE_SPEC.md`: Source of truth for Needle 3 container layout, sliding-window KV cache, 20-layer ladder, probe heads, and wire prompt contract.
 - `docs/TTS_SPEC.md`: Source of truth for KittenTTS 2 architecture, G2P, voice embeddings, and Wyoming TTS wire contract.
+- `docs/src/ha-llm-api.md`: Installation, configuration, and tool design guide for `custom_components/quickwah`.
+- **Home Assistant Voice & AI Internals**: Reference docs for HA Core integration work: [LLM API](https://contributors.home-assistant.io/core/internals/llm-api/), [Conversation API](https://contributors.home-assistant.io/core/internals/conversation-api/), [Assist Pipelines](https://contributors.home-assistant.io/core/internals/assist-pipelines/), [Built-in Intents](https://contributors.home-assistant.io/core/internals/built-in-intents/), and [Intents](https://contributors.home-assistant.io/core/internals/intents/).
 
 ## Constraints
 - **Pure Rust**: No Python, C/C++ FFI, or OpenSSL (`rustls` only). Keep `cact-core`, `whistle-engine`, `needle-engine`, and `tts-engine` sync and network-free.
@@ -35,6 +38,7 @@ Pure-Rust local voice assistant suite for Home Assistant (`quickwah` all-in-one,
 
 ## Tooling & Benchmarking
 - **Rust LSP**: Prefer `agent-lsp` MCP tools over raw grep/scans for Rust navigation, `blast_radius`, `get_diagnostics`, and `safe_apply_edit` (call `start_lsp` with workspace `root_dir` if uninitialized).
+- **Live HA Assist testing**: Test conversation turns directly from the local machine via `./scripts/test_ha_assist.py` (uses `HA_URL` / `HA_TOKEN` from env or `~/.config/quickwah/ha.env`, sending HTTP `POST <HA_URL>/api/conversation/process` to `conversation.quickwah_agent`, never printing the token) rather than running test scripts over SSH on the NAS. Inspect full tool calls and replies via `docker logs quickwah` on the NAS instead of asking the user to copy/paste chat logs. When editing `custom_components/quickwah/`, follow HA 2026.12 `llm.Tool` conventions (`probatio` schemas, `title`, `integration = "quickwah"`, and `llm.ToolAnnotations(read_only=..., destructive=..., idempotent=..., open_world=...)`) and keep every enum `<= 12` items.
 - **NAS benchmarks**:
   - STT (`whistle-engine` / `quickwah-stt`): Run via `./scripts/bench-stt-nas.sh` (reads `../homelab/devices/nas` or `~/.config/quickwah/nas.env`). Stop the production `quickwah` container on the NAS beforehand so only one STT container runs at a time, then bring it back up after. Once `./scripts/bench-stt-nas.sh` finishes its local build/upload phase (`cargo build`/`docker build`/`docker save`), desktop benchmarks can run in parallel with the remote NAS run without skewing timings. Don't re-run baseline benchmarks already recorded in `README.md` unless requested.
   - Agent (`needle-engine` / Needle 3): Run via `./scripts/bench-agent-nas.sh` (same NAS config lookup). Production `quickwah` does **not** need to be stopped (it is idle and does not conflict).
