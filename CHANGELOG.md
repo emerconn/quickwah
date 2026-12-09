@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.0](https://github.com/emerconn/quickwah/compare/v0.12.1...v0.13.0) (2026-12-09)
+
+
+### Features
+
+* **ha:** show agent sw_version on service device and drop model ([#252](https://github.com/emerconn/quickwah/issues/252)) ([55ebec4](https://github.com/emerconn/quickwah/commit/55ebec4b46a7df77b0baa3bdc8fb456a754672ba))
+* **ha:** split installable integration update entity from per-service container update entities ([#250](https://github.com/emerconn/quickwah/issues/250)) ([e0e0af9](https://github.com/emerconn/quickwah/commit/e0e0af948b581ee42ca029429712225366e6af95))
+
 ## [0.12.1](https://github.com/emerconn/quickwah/compare/v0.12.0...v0.12.1) (2026-12-09)
 
 
