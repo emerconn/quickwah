@@ -178,7 +178,6 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
         """Initialize the Quickwah conversation agent entity."""
         self.entry = entry
         merged = {**entry.data, **entry.options}
-        model = str(merged.get(CONF_MODEL) or DEFAULT_MODEL)
         llm_apis = merged.get(CONF_LLM_HASS_API, [DOMAIN])
 
         self._attr_unique_id = f"{entry.entry_id}_conversation"
@@ -186,7 +185,6 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
             identifiers={(DOMAIN, entry.entry_id)},
             name="Quickwah",
             manufacturer="Quickwah",
-            model=model,
             entry_type=dr.DeviceEntryType.SERVICE,
         )
         if llm_apis:

@@ -480,6 +480,8 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
             self._integration_version or "unknown",
         )
 
+        _sync_device_registry(self.hass, self.entry.entry_id, agent_version)
+
         return QuickwahUpdateData(
             integration_version=self._integration_version,
             agent_version=agent_version,
@@ -583,12 +585,41 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
         return installed_version
 
 
-def _build_device_info(entry: ConfigEntry) -> dr.DeviceInfo:
+def _sync_device_registry(
+    hass: HomeAssistant,
+    entry_id: str,
+    agent_version: str | None,
+) -> None:
+    """Keep the Quickwah service device sw_version synced to agent_version and clear stale model."""
+    get_reg = getattr(dr, "async_get", None)
+    if not callable(get_reg):
+        return
+    try:
+        dev_reg = get_reg(hass)
+        device = dev_reg.async_get_device(identifiers={(DOMAIN, entry_id)})
+        if device is None:
+            return
+        sw_version = f"v{agent_version}" if agent_version else None
+        if (
+            getattr(device, "model", None) is not None
+            or getattr(device, "sw_version", None) != sw_version
+        ):
+            dev_reg.async_update_device(device.id, model=None, sw_version=sw_version)
+    except Exception:
+        _LOGGER.debug("Could not sync Quickwah device registry metadata", exc_info=True)
+
+
+def _build_device_info(
+    entry: ConfigEntry,
+    agent_version: str | None = None,
+) -> dr.DeviceInfo:
     """Return shared DeviceInfo for the Quickwah service device."""
+    sw_version = f"v{agent_version}" if agent_version else None
     return dr.DeviceInfo(
         identifiers={(DOMAIN, entry.entry_id)},
         name="Quickwah",
         manufacturer="Quickwah",
+        sw_version=sw_version,
         entry_type=dr.DeviceEntryType.SERVICE,
     )
 
@@ -629,7 +660,8 @@ class _BaseQuickwahUpdateEntity(CoordinatorEntity[QuickwahUpdateCoordinator], Up
     ) -> None:
         """Initialize shared coordinator and device metadata."""
         super().__init__(coordinator)
-        self._attr_device_info = _build_device_info(entry)
+        agent_version = coordinator.data.agent_version if coordinator.data is not None else None
+        self._attr_device_info = _build_device_info(entry, agent_version)
 
     @property
     def latest_version(self) -> str | None:

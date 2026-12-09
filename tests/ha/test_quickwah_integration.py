@@ -1234,6 +1234,11 @@ def test_update_split_entities_across_integration_and_services(
     assert stt._attr_supported_features == features.RELEASE_NOTES
     assert tts._attr_supported_features == features.RELEASE_NOTES
 
+    # DeviceInfo exposes agent_version as sw_version (no model) matching AdGuard Home's layout.
+    assert agent._attr_device_info["sw_version"] == "v0.12.0"
+    assert "model" not in agent._attr_device_info
+    assert integ._attr_device_info["sw_version"] == "v0.12.0"
+
     # Each entity independently reports its own running version against the shared latest release.
     assert integ.installed_version == "0.12.0"
     assert agent.installed_version == "0.12.0"
@@ -1291,6 +1296,9 @@ def test_update_llm_api_only_registers_only_integration_entity(
     asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
     assert len(added) == 1
     assert added[0]._attr_title == "Quickwah Integration"
+    # sw_version is strictly agent_version and must not fall back to integration_version.
+    assert added[0]._attr_device_info["sw_version"] is None
+    assert "model" not in added[0]._attr_device_info
 
 
 def test_integration_self_install_and_restart_repair_flow(
