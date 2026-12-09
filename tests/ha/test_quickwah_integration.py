@@ -1399,3 +1399,35 @@ def test_integration_install_rejects_symlinks_and_bad_semver(
     coord = upd_mod.QuickwahUpdateCoordinator(hass, entry)
     with pytest.raises(stubs["HomeAssistantError"], match="Invalid Quickwah version"):
         asyncio.run(coord.async_install_integration("../0.12.1"))
+
+
+def test_sync_device_registry_uses_identifier_lookup_and_clears_stale_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _sync_device_registry uses async_get_device_by_identifier and updates sw_version."""
+    _install_ha_stubs(monkeypatch)
+    upd_mod = importlib.import_module("custom_components.quickwah.update")
+
+    lookup_calls: list[tuple[tuple[str, str], str]] = []
+    update_calls: list[tuple[str, dict[str, Any]]] = []
+    fake_device = types.SimpleNamespace(
+        id="dev-1",
+        model="quickwah-agent",
+        sw_version=None,
+    )
+
+    class FakeDevReg:
+        def async_get_device_by_identifier(
+            self, identifier: tuple[str, str], config_entry_id: str
+        ) -> Any:
+            lookup_calls.append((identifier, config_entry_id))
+            return fake_device
+
+        def async_update_device(self, device_id: str, **kwargs: Any) -> None:
+            update_calls.append((device_id, kwargs))
+
+    monkeypatch.setattr(upd_mod.dr, "async_get", lambda _hass: FakeDevReg(), raising=False)
+
+    upd_mod._sync_device_registry(_make_fake_hass(), "entry-42", "0.13.0")
+    assert lookup_calls == [(("quickwah", "entry-42"), "entry-42")]
+    assert update_calls == [("dev-1", {"model": None, "sw_version": "v0.13.0"})]

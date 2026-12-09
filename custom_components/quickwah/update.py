@@ -596,7 +596,11 @@ def _sync_device_registry(
         return
     try:
         dev_reg = get_reg(hass)
-        device = dev_reg.async_get_device(identifiers={(DOMAIN, entry_id)})
+        by_ident = getattr(dev_reg, "async_get_device_by_identifier", None)
+        if callable(by_ident):
+            device = by_ident((DOMAIN, entry_id), entry_id)
+        else:
+            device = dev_reg.async_get_device(identifiers={(DOMAIN, entry_id)})
         if device is None:
             return
         sw_version = f"v{agent_version}" if agent_version else None
