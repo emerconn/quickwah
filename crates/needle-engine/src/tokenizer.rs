@@ -290,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires local model file and mmap")]
     fn real_needle3_tokenizer_if_present() {
         let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");
         if !model_path.exists() {

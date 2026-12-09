@@ -2555,6 +2555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "file I/O and file-backed mmap unsupported by Miri")]
     fn quantize_safetensors_to_int8_folds_weight_norm_and_roundtrips() {
         let mut b = TestStBuilder::new();
         let c_out = 32;
@@ -2643,6 +2644,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "file I/O and file-backed mmap unsupported by Miri")]
     #[allow(clippy::too_many_lines)]
     fn albert_fused_qkv_and_mmap_layers_int8_zero_copy() {
         use crate::config::{AlbertConfig, DecoderConfig};
