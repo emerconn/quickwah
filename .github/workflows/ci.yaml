@@ -122,8 +122,8 @@ jobs:
             echo "python=false" >> "$GITHUB_OUTPUT"
           fi
 
-  python:
-    name: Python
+  python-fmt:
+    name: Format [Python]
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
@@ -137,17 +137,53 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Install Ruff and Mypy
-        run: python -m pip install --no-cache-dir ruff mypy
-      - name: Check Python formatting (Ruff)
+      - name: Install Ruff
+        run: python -m pip install --no-cache-dir ruff
+      - name: Check Python formatting
         run: ruff format --check custom_components scripts tests
-      - name: Lint Python (Ruff)
+
+  python-lint:
+    name: Lint [Python]
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Ruff
+        run: python -m pip install --no-cache-dir ruff
+      - name: Lint Python
         run: ruff check custom_components scripts tests
-      - name: Type-check Python (Mypy)
+
+  python-typecheck:
+    name: Typecheck [Python]
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install Mypy
+        run: python -m pip install --no-cache-dir mypy
+      - name: Type-check Python
         run: mypy custom_components scripts tests
 
   fmt:
-    name: Format
+    name: Format [Rust]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -164,7 +200,7 @@ jobs:
         run: cargo fmt --all -- --check
 
   clippy:
-    name: Clippy
+    name: Clippy [Rust]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -192,7 +228,7 @@ jobs:
           cargo check --locked -p quickwah --no-default-features --features all --bin quickwah
 
   test-amd64:
-    name: Test [AMD64]
+    name: Test [Rust AMD64]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -217,7 +253,7 @@ jobs:
         run: cargo test --doc --workspace
 
   test-arm64:
-    name: Test [ARM64]
+    name: Test [Rust ARM64]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-26.04-arm
@@ -258,7 +294,7 @@ jobs:
           GITLEAKS_CONFIG: .github/gitleaks.toml
 
   deny:
-    name: Cargo Deny
+    name: Cargo Deny [Rust]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
