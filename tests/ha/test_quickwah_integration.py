@@ -1275,11 +1275,12 @@ def test_update_split_entities_across_integration_and_services(
     assert tts._attr_device_info["sw_version"] == "v0.12.1"
     for entity in added:
         assert "model" not in entity._attr_device_info
-        assert entity._attr_has_entity_name is False
-    assert integ._attr_name == "Quickwah Integration"
-    assert agent._attr_name == "Quickwah Agent"
-    assert stt._attr_name == "Quickwah STT"
-    assert tts._attr_name == "Quickwah TTS"
+        assert entity._attr_has_entity_name is True
+        assert entity._attr_name is None
+    assert integ._attr_title == "Quickwah Integration"
+    assert agent._attr_title == "Quickwah Agent"
+    assert stt._attr_title == "Quickwah STT"
+    assert tts._attr_title == "Quickwah TTS"
 
     # Each entity independently reports its own running version against the shared latest release.
     assert integ.installed_version == "0.12.0"
