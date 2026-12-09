@@ -364,10 +364,11 @@ if [[ "\$SKIP_STANDALONE" != "1" ]]; then
     cpu1="\$(container_cpu_s qw-bench-tts)"
     peak_mem="\$(container_mem_mib qw-bench-tts | cut -d/ -f2)"
     tts_ms="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')"
+    tts_ttfa_ms="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["first_chunk_median_ms"])')"
     tts_rtf="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_rtf"])')"
     cpu_per="\$(awk -v a="\$cpu0" -v b="\$cpu1" -v n="\$((RUNS + 1))" 'BEGIN { printf "%.2f", (b - a) / n }')"
     echo "   standalone tts: \$tts_out" >&2
-    echo "| \\\`quickwah-tts\\\` (Pico) | \$ready_ms | reply (RTF \$tts_rtf) | \$tts_ms | \${idle_mem} / \${peak_mem} | \$cpu_per |"
+    echo "| \\\`quickwah-tts\\\` (Pico) | \$ready_ms | reply TTFA / total (RTF \$tts_rtf) | \${tts_ttfa_ms} / \${tts_ms} | \${idle_mem} / \${peak_mem} | \$cpu_per |"
     \$D rm -f qw-bench-tts >/dev/null
     echo ""
 fi
