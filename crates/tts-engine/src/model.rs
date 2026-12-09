@@ -7,16 +7,16 @@ use rayon::prelude::*;
 use crate::TtsError;
 use crate::config::ArchitectureConfig;
 use crate::kernels::{
-    BiLstmWeights, LstmDirWeights, ada_layer_norm_inplace, ada_layer_norm_inplace_with_scratch,
-    adain1d, adain1d_inplace, adain1d_into, bilstm, bilstm_into, bilstm_scratch_len,
-    conv_transpose1d, conv_transpose1d_into, conv_transpose1d_out_len, conv1d, conv1d_into,
-    conv1d_out_len, dot_f32, gelu_new_inplace, layer_norm_channel_first_inplace,
-    layer_norm_inplace, leaky_relu_inplace, linear_batch, linear_batch_into, reflection_pad_left_1,
+    ada_layer_norm_with_gb_inplace, bilstm_scratch_len, bilstm_slices_into, conv_transpose1d,
+    conv_transpose1d_into, conv_transpose1d_out_len, conv1d, conv1d_int8, conv1d_int8_into,
+    conv1d_into, conv1d_out_len, dot_f32, gelu_new_inplace, layer_norm_channel_first_inplace,
+    layer_norm_inplace, leaky_relu_inplace, linear_batch, linear_batch_int8,
+    linear_batch_int8_into, linear_batch_into, matvec, matvec_int8, reflection_pad_left_1,
     reflection_pad_left_1_into, snake1d_inplace, softmax_inplace, transpose_2d, transpose_2d_into,
     upsample_nearest_1d, upsample_nearest_1d_into,
 };
 use crate::stft::{SimpleRng, SourceModuleHnNsf, TorchStft};
-use crate::weights::SafeTensors;
+use crate::weights::{F32Buf, I8Buf, SafeTensors};
 use crate::workspace::{TtsWorkspace, ensure_len};
 
 const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -25,11 +25,75 @@ const INV_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
 // Reusable Layer Structs
 // ============================================================================
 
+enum LinearWeight {
+    Fp32(F32Buf),
+    Int8 { weight: I8Buf, scales: F32Buf },
+}
+
+impl LinearWeight {
+    fn load(
+        st: &SafeTensors,
+        prefix: &str,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Self, TtsError> {
+        let w_name = format!("{prefix}.weight");
+        if st.is_int8(&w_name) {
+            let weight = st.get_i8_buf_shaped(&w_name, &[out_dim, in_dim])?;
+            let scales = st.get_i8_scales_shaped(prefix, out_dim)?;
+            Ok(Self::Int8 { weight, scales })
+        } else {
+            let weight = st.get_f32_buf_shaped(&w_name, &[out_dim, in_dim])?;
+            Ok(Self::Fp32(weight))
+        }
+    }
+
+    fn matvec(&self, bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Fp32(w) => matvec(w, bias, x, out),
+            Self::Int8 { weight, scales } => matvec_int8(weight, scales, bias, x, out),
+        }
+    }
+
+    fn forward_batch(
+        &self,
+        x: &[f32],
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+        bias: Option<&[f32]>,
+    ) -> Vec<f32> {
+        match self {
+            Self::Fp32(w) => linear_batch(x, rows, in_dim, w, out_dim, bias),
+            Self::Int8 { weight, scales } => {
+                linear_batch_int8(x, rows, in_dim, weight, scales, out_dim, bias)
+            }
+        }
+    }
+
+    fn forward_batch_into(
+        &self,
+        x: &[f32],
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+        bias: Option<&[f32]>,
+        dst: &mut [f32],
+    ) {
+        match self {
+            Self::Fp32(w) => linear_batch_into(x, rows, in_dim, w, out_dim, bias, dst),
+            Self::Int8 { weight, scales } => {
+                linear_batch_int8_into(x, rows, in_dim, weight, scales, out_dim, bias, dst);
+            }
+        }
+    }
+}
+
 struct LinearLayer {
     in_dim: usize,
     out_dim: usize,
-    weight: Vec<f32>,
-    bias: Option<Vec<f32>>,
+    weight: LinearWeight,
+    bias: Option<F32Buf>,
 }
 
 impl LinearLayer {
@@ -40,9 +104,9 @@ impl LinearLayer {
         in_dim: usize,
         has_bias: bool,
     ) -> Result<Self, TtsError> {
-        let weight = st.get_f32_shaped(&format!("{prefix}.weight"), &[out_dim, in_dim])?;
+        let weight = LinearWeight::load(st, prefix, out_dim, in_dim)?;
         let bias = if has_bias {
-            Some(st.get_f32_shaped(&format!("{prefix}.bias"), &[out_dim])?)
+            Some(st.get_f32_buf_shaped(&format!("{prefix}.bias"), &[out_dim])?)
         } else {
             None
         };
@@ -55,28 +119,26 @@ impl LinearLayer {
     }
 
     fn forward_batch(&self, x: &[f32], rows: usize) -> Vec<f32> {
-        linear_batch(
-            x,
-            rows,
-            self.in_dim,
-            &self.weight,
-            self.out_dim,
-            self.bias.as_deref(),
-        )
+        self.weight
+            .forward_batch(x, rows, self.in_dim, self.out_dim, self.bias.as_deref())
     }
 
     fn forward_batch_into(&self, x: &[f32], rows: usize, out: &mut Vec<f32>) {
         let dst = ensure_len(out, rows * self.out_dim);
-        linear_batch_into(
+        self.weight.forward_batch_into(
             x,
             rows,
             self.in_dim,
-            &self.weight,
             self.out_dim,
             self.bias.as_deref(),
             dst,
         );
     }
+}
+
+enum Conv1dWeight {
+    Fp32(F32Buf),
+    Int8 { weight: I8Buf, scales: F32Buf },
 }
 
 struct Conv1dLayer {
@@ -86,8 +148,8 @@ struct Conv1dLayer {
     stride: usize,
     padding: usize,
     dilation: usize,
-    weight: Vec<f32>,
-    bias: Option<Vec<f32>>,
+    weight: Conv1dWeight,
+    bias: Option<F32Buf>,
 }
 
 impl Conv1dLayer {
@@ -103,14 +165,28 @@ impl Conv1dLayer {
         dilation: usize,
         has_bias: bool,
     ) -> Result<Self, TtsError> {
-        let (weight, shape) = st.get_weight_norm(prefix)?;
-        if shape != [c_out, c_in, kernel_size] {
-            return Err(TtsError::InvalidWeights(format!(
-                "{prefix} shape {shape:?} != [{c_out}, {c_in}, {kernel_size}]"
-            )));
-        }
+        let w_name = format!("{prefix}.weight");
+        let weight = if st.is_int8(&w_name) {
+            let w_q = st.get_i8_buf_shaped(&w_name, &[c_out, c_in, kernel_size])?;
+            let scales = st.get_i8_scales_shaped(prefix, c_out)?;
+            Conv1dWeight::Int8 {
+                weight: w_q,
+                scales,
+            }
+        } else if st.contains(&format!("{prefix}.weight_g")) {
+            let (w_f32, shape) = st.get_weight_norm(prefix)?;
+            if shape != [c_out, c_in, kernel_size] {
+                return Err(TtsError::InvalidWeights(format!(
+                    "{prefix} shape {shape:?} != [{c_out}, {c_in}, {kernel_size}]"
+                )));
+            }
+            Conv1dWeight::Fp32(F32Buf::from_vec(w_f32))
+        } else {
+            let w_f32 = st.get_f32_buf_shaped(&w_name, &[c_out, c_in, kernel_size])?;
+            Conv1dWeight::Fp32(w_f32)
+        };
         let bias = if has_bias {
-            Some(st.get_f32_shaped(&format!("{prefix}.bias"), &[c_out])?)
+            Some(st.get_f32_buf_shaped(&format!("{prefix}.bias"), &[c_out])?)
         } else {
             None
         };
@@ -138,9 +214,20 @@ impl Conv1dLayer {
         dilation: usize,
         has_bias: bool,
     ) -> Result<Self, TtsError> {
-        let weight = st.get_f32_shaped(&format!("{prefix}.weight"), &[c_out, c_in, kernel_size])?;
+        let w_name = format!("{prefix}.weight");
+        let weight = if st.is_int8(&w_name) {
+            let w_q = st.get_i8_buf_shaped(&w_name, &[c_out, c_in, kernel_size])?;
+            let scales = st.get_i8_scales_shaped(prefix, c_out)?;
+            Conv1dWeight::Int8 {
+                weight: w_q,
+                scales,
+            }
+        } else {
+            let w_f32 = st.get_f32_buf_shaped(&w_name, &[c_out, c_in, kernel_size])?;
+            Conv1dWeight::Fp32(w_f32)
+        };
         let bias = if has_bias {
-            Some(st.get_f32_shaped(&format!("{prefix}.bias"), &[c_out])?)
+            Some(st.get_f32_buf_shaped(&format!("{prefix}.bias"), &[c_out])?)
         } else {
             None
         };
@@ -158,18 +245,34 @@ impl Conv1dLayer {
 
     #[allow(clippy::too_many_arguments)]
     fn forward(&self, x: &[f32], t_in: usize) -> (Vec<f32>, usize) {
-        conv1d(
-            x,
-            self.c_in,
-            t_in,
-            &self.weight,
-            self.bias.as_deref(),
-            self.c_out,
-            self.kernel_size,
-            self.stride,
-            self.padding,
-            self.dilation,
-        )
+        match &self.weight {
+            Conv1dWeight::Fp32(w) => conv1d(
+                x,
+                self.c_in,
+                t_in,
+                w,
+                self.bias.as_deref(),
+                self.c_out,
+                self.kernel_size,
+                self.stride,
+                self.padding,
+                self.dilation,
+            ),
+            Conv1dWeight::Int8 { weight, scales } => conv1d_int8(
+                x,
+                self.c_in,
+                t_in,
+                weight,
+                scales,
+                self.bias.as_deref(),
+                self.c_out,
+                self.kernel_size,
+                self.stride,
+                self.padding,
+                self.dilation,
+                1,
+            ),
+        }
     }
 
     fn forward_into(&self, x: &[f32], t_in: usize, out: &mut Vec<f32>) -> usize {
@@ -181,19 +284,36 @@ impl Conv1dLayer {
             self.dilation,
         );
         let dst = ensure_len(out, self.c_out * t_out);
-        conv1d_into(
-            x,
-            self.c_in,
-            t_in,
-            &self.weight,
-            self.bias.as_deref(),
-            self.c_out,
-            self.kernel_size,
-            self.stride,
-            self.padding,
-            self.dilation,
-            dst,
-        )
+        match &self.weight {
+            Conv1dWeight::Fp32(w) => conv1d_into(
+                x,
+                self.c_in,
+                t_in,
+                w,
+                self.bias.as_deref(),
+                self.c_out,
+                self.kernel_size,
+                self.stride,
+                self.padding,
+                self.dilation,
+                dst,
+            ),
+            Conv1dWeight::Int8 { weight, scales } => conv1d_int8_into(
+                x,
+                self.c_in,
+                t_in,
+                weight,
+                scales,
+                self.bias.as_deref(),
+                self.c_out,
+                self.kernel_size,
+                self.stride,
+                self.padding,
+                self.dilation,
+                1,
+                dst,
+            ),
+        }
     }
 }
 
@@ -205,8 +325,8 @@ struct ConvTranspose1dLayer {
     padding: usize,
     output_padding: usize,
     groups: usize,
-    weight: Vec<f32>,
-    bias: Option<Vec<f32>>,
+    weight: F32Buf,
+    bias: Option<F32Buf>,
 }
 
 impl ConvTranspose1dLayer {
@@ -222,14 +342,19 @@ impl ConvTranspose1dLayer {
         output_padding: usize,
         groups: usize,
     ) -> Result<Self, TtsError> {
-        let (weight, shape) = st.get_weight_norm(prefix)?;
         let expected = [c_in, c_out / groups, kernel_size];
-        if shape != expected {
-            return Err(TtsError::InvalidWeights(format!(
-                "{prefix} shape {shape:?} != {expected:?}"
-            )));
-        }
-        let bias = Some(st.get_f32_shaped(&format!("{prefix}.bias"), &[c_out])?);
+        let weight = if st.contains(&format!("{prefix}.weight_g")) {
+            let (w, shape) = st.get_weight_norm(prefix)?;
+            if shape != expected {
+                return Err(TtsError::InvalidWeights(format!(
+                    "{prefix} shape {shape:?} != {expected:?}"
+                )));
+            }
+            F32Buf::from_vec(w)
+        } else {
+            st.get_f32_buf_shaped(&format!("{prefix}.weight"), &expected)?
+        };
+        let bias = Some(st.get_f32_buf_shaped(&format!("{prefix}.bias"), &[c_out])?);
         Ok(Self {
             c_in,
             c_out,
@@ -286,39 +411,78 @@ impl ConvTranspose1dLayer {
     }
 }
 
-fn load_bilstm(
-    st: &SafeTensors,
-    prefix: &str,
+struct ModelLstmDir {
+    w_ih: F32Buf,
+    w_hh: F32Buf,
+    bias: Vec<f32>,
+}
+
+struct ModelBiLstm {
     input_size: usize,
     hidden_size: usize,
-) -> Result<BiLstmWeights, TtsError> {
-    let g4 = 4 * hidden_size;
-    let load_dir = |suffix: &str| -> Result<LstmDirWeights, TtsError> {
-        let w_ih =
-            st.get_f32_shaped(&format!("{prefix}.weight_ih_l0{suffix}"), &[g4, input_size])?;
-        let w_hh = st.get_f32_shaped(
-            &format!("{prefix}.weight_hh_l0{suffix}"),
-            &[g4, hidden_size],
-        )?;
-        let b_ih = st.get_f32_shaped(&format!("{prefix}.bias_ih_l0{suffix}"), &[g4])?;
-        let b_hh = st.get_f32_shaped(&format!("{prefix}.bias_hh_l0{suffix}"), &[g4])?;
-        let bias: Vec<f32> = b_ih.iter().zip(b_hh.iter()).map(|(&a, &b)| a + b).collect();
-        Ok(LstmDirWeights { w_ih, w_hh, bias })
-    };
-    Ok(BiLstmWeights {
-        input_size,
-        hidden_size,
-        fwd: load_dir("")?,
-        rev: load_dir("_reverse")?,
-    })
+    fwd: ModelLstmDir,
+    rev: ModelLstmDir,
+}
+
+impl ModelBiLstm {
+    fn load(
+        st: &SafeTensors,
+        prefix: &str,
+        input_size: usize,
+        hidden_size: usize,
+    ) -> Result<Self, TtsError> {
+        let g4 = 4 * hidden_size;
+        let load_dir = |suffix: &str| -> Result<ModelLstmDir, TtsError> {
+            let w_ih = st
+                .get_f32_buf_shaped(&format!("{prefix}.weight_ih_l0{suffix}"), &[g4, input_size])?;
+            let w_hh = st.get_f32_buf_shaped(
+                &format!("{prefix}.weight_hh_l0{suffix}"),
+                &[g4, hidden_size],
+            )?;
+            let b_ih = st.get_f32_buf_shaped(&format!("{prefix}.bias_ih_l0{suffix}"), &[g4])?;
+            let b_hh = st.get_f32_buf_shaped(&format!("{prefix}.bias_hh_l0{suffix}"), &[g4])?;
+            let bias: Vec<f32> = b_ih.iter().zip(b_hh.iter()).map(|(&a, &b)| a + b).collect();
+            Ok(ModelLstmDir { w_ih, w_hh, bias })
+        };
+        Ok(Self {
+            input_size,
+            hidden_size,
+            fwd: load_dir("")?,
+            rev: load_dir("_reverse")?,
+        })
+    }
+
+    fn forward(&self, x: &[f32], seq_len: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; seq_len * 2 * self.hidden_size];
+        let mut scratch = vec![0.0f32; bilstm_scratch_len(seq_len, self.hidden_size)];
+        self.forward_into(x, seq_len, &mut out, &mut scratch);
+        out
+    }
+
+    fn forward_into(&self, x: &[f32], seq_len: usize, out: &mut [f32], scratch: &mut [f32]) {
+        bilstm_slices_into(
+            x,
+            seq_len,
+            self.input_size,
+            self.hidden_size,
+            &self.fwd.w_ih,
+            &self.fwd.w_hh,
+            &self.fwd.bias,
+            &self.rev.w_ih,
+            &self.rev.w_hh,
+            &self.rev.bias,
+            out,
+            scratch,
+        );
+    }
 }
 
 struct AdaIn1dLayer {
     channels: usize,
-    fc_w: Vec<f32>,
-    fc_b: Vec<f32>,
-    norm_w: Option<Vec<f32>>,
-    norm_b: Option<Vec<f32>>,
+    fc_w: LinearWeight,
+    fc_b: F32Buf,
+    norm_w: Option<F32Buf>,
+    norm_b: Option<F32Buf>,
 }
 
 impl AdaIn1dLayer {
@@ -328,13 +492,13 @@ impl AdaIn1dLayer {
         style_dim: usize,
         channels: usize,
     ) -> Result<Self, TtsError> {
-        let fc_w = st.get_f32_shaped(&format!("{prefix}.fc.weight"), &[2 * channels, style_dim])?;
-        let fc_b = st.get_f32_shaped(&format!("{prefix}.fc.bias"), &[2 * channels])?;
+        let fc_w = LinearWeight::load(st, &format!("{prefix}.fc"), 2 * channels, style_dim)?;
+        let fc_b = st.get_f32_buf_shaped(&format!("{prefix}.fc.bias"), &[2 * channels])?;
         let nw_name = format!("{prefix}.norm.weight");
         let (norm_w, norm_b) = if st.contains(&nw_name) {
             (
-                Some(st.get_f32_shaped(&nw_name, &[channels])?),
-                Some(st.get_f32_shaped(&format!("{prefix}.norm.bias"), &[channels])?),
+                Some(st.get_f32_buf_shaped(&nw_name, &[channels])?),
+                Some(st.get_f32_buf_shaped(&format!("{prefix}.norm.bias"), &[channels])?),
             )
         } else {
             (None, None)
@@ -350,16 +514,10 @@ impl AdaIn1dLayer {
 
     #[allow(clippy::too_many_arguments)]
     fn forward(&self, x: &[f32], t: usize, style: &[f32]) -> Vec<f32> {
-        adain1d(
-            x,
-            self.channels,
-            t,
-            style,
-            &self.fc_w,
-            &self.fc_b,
-            self.norm_w.as_deref(),
-            self.norm_b.as_deref(),
-        )
+        let mut gb = vec![0.0f32; 2 * self.channels];
+        let mut out = vec![0.0f32; self.channels * t];
+        self.forward_into(x, t, style, &mut out, &mut gb);
+        out
     }
 
     fn forward_into(
@@ -372,32 +530,36 @@ impl AdaIn1dLayer {
     ) {
         let dst = ensure_len(out, self.channels * t);
         let gb_slice = ensure_len(gb, 2 * self.channels);
-        adain1d_into(
+        self.fc_w.matvec(Some(&self.fc_b), style, gb_slice);
+        let (gamma, beta) = gb_slice.split_at(self.channels);
+        let backend = crate::convt_adain_simd::detect_backend();
+        crate::convt_adain_simd::adain1d_rows_into_with_backend(
+            backend,
             x,
             self.channels,
             t,
-            style,
-            &self.fc_w,
-            &self.fc_b,
+            gamma,
+            beta,
             self.norm_w.as_deref(),
             self.norm_b.as_deref(),
             dst,
-            gb_slice,
         );
     }
 
     fn forward_inplace(&self, x: &mut [f32], t: usize, style: &[f32], gb: &mut Vec<f32>) {
         let gb_slice = ensure_len(gb, 2 * self.channels);
-        adain1d_inplace(
+        self.fc_w.matvec(Some(&self.fc_b), style, gb_slice);
+        let (gamma, beta) = gb_slice.split_at(self.channels);
+        let backend = crate::convt_adain_simd::detect_backend();
+        crate::convt_adain_simd::adain1d_rows_inplace_with_backend(
+            backend,
             x,
             self.channels,
             t,
-            style,
-            &self.fc_w,
-            &self.fc_b,
+            gamma,
+            beta,
             self.norm_w.as_deref(),
             self.norm_b.as_deref(),
-            gb_slice,
         );
     }
 }
@@ -597,8 +759,8 @@ struct AdaInResBlock1 {
     convs2: Vec<Conv1dLayer>,
     adain1: Vec<AdaIn1dLayer>,
     adain2: Vec<AdaIn1dLayer>,
-    alpha1: Vec<Vec<f32>>,
-    alpha2: Vec<Vec<f32>>,
+    alpha1: Vec<F32Buf>,
+    alpha2: Vec<F32Buf>,
 }
 
 impl AdaInResBlock1 {
@@ -654,8 +816,10 @@ impl AdaInResBlock1 {
                 style_dim,
                 channels,
             )?);
-            alpha1.push(st.get_f32_shaped(&format!("{prefix}.alpha1.{idx}"), &[1, channels, 1])?);
-            alpha2.push(st.get_f32_shaped(&format!("{prefix}.alpha2.{idx}"), &[1, channels, 1])?);
+            alpha1
+                .push(st.get_f32_buf_shaped(&format!("{prefix}.alpha1.{idx}"), &[1, channels, 1])?);
+            alpha2
+                .push(st.get_f32_buf_shaped(&format!("{prefix}.alpha2.{idx}"), &[1, channels, 1])?);
         }
 
         Ok(Self {
@@ -718,9 +882,9 @@ impl AdaInResBlock1 {
 
 struct TextEncoder {
     channels: usize,
-    embedding: Vec<f32>,
-    convs: Vec<(Conv1dLayer, Vec<f32>, Vec<f32>)>, // (conv, gamma, beta)
-    lstm: BiLstmWeights,
+    embedding: F32Buf,
+    convs: Vec<(Conv1dLayer, F32Buf, F32Buf)>, // (conv, gamma, beta)
+    lstm: ModelBiLstm,
 }
 
 impl TextEncoder {
@@ -729,7 +893,8 @@ impl TextEncoder {
         let h = cfg.hidden_dim;
         let k = cfg.text_encoder_kernel_size;
         let pad = (k - 1) / 2;
-        let embedding = st.get_f32_shaped("text_encoder.embedding.weight", &[cfg.n_token, h])?;
+        let embedding =
+            st.get_f32_buf_shaped("text_encoder.embedding.weight", &[cfg.n_token, h])?;
         let mut convs = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let conv = Conv1dLayer::load_weight_norm(
@@ -743,11 +908,11 @@ impl TextEncoder {
                 1,
                 true,
             )?;
-            let gamma = st.get_f32_shaped(&format!("text_encoder.cnn.{i}.1.gamma"), &[h])?;
-            let beta = st.get_f32_shaped(&format!("text_encoder.cnn.{i}.1.beta"), &[h])?;
+            let gamma = st.get_f32_buf_shaped(&format!("text_encoder.cnn.{i}.1.gamma"), &[h])?;
+            let beta = st.get_f32_buf_shaped(&format!("text_encoder.cnn.{i}.1.beta"), &[h])?;
             convs.push((conv, gamma, beta));
         }
-        let lstm = load_bilstm(st, "text_encoder.lstm", h, h / 2)?;
+        let lstm = ModelBiLstm::load(st, "text_encoder.lstm", h, h / 2)?;
         Ok(Self {
             channels: h,
             embedding,
@@ -776,7 +941,7 @@ impl TextEncoder {
             x = c_out;
         }
         let tc = transpose_2d(&x, h, t);
-        let lstm_out = bilstm(&tc, t, &self.lstm); // [T, H]
+        let lstm_out = self.lstm.forward(&tc, t); // [T, H]
         transpose_2d(&lstm_out, t, h) // [H, T]
     }
 
@@ -813,13 +978,8 @@ impl TextEncoder {
             &mut ws.bilstm_scratch,
             bilstm_scratch_len(t, self.lstm.hidden_size),
         );
-        bilstm_into(
-            &ws.buf_a[..n],
-            t,
-            &self.lstm,
-            ensure_len(&mut ws.buf_b, n),
-            scratch,
-        );
+        self.lstm
+            .forward_into(&ws.buf_a[..n], t, ensure_len(&mut ws.buf_b, n), scratch);
         transpose_2d_into(&ws.buf_b[..n], t, h, ensure_len(&mut ws.t_en, n));
     }
 }
@@ -830,21 +990,21 @@ struct Albert {
     num_layers: usize,
     num_heads: usize,
     eps: f32,
-    word_emb: Vec<f32>,
-    pos_emb: Vec<f32>,
-    type_emb: Vec<f32>,
-    emb_ln_w: Vec<f32>,
-    emb_ln_b: Vec<f32>,
+    word_emb: F32Buf,
+    pos_emb: F32Buf,
+    type_emb: F32Buf,
+    emb_ln_w: F32Buf,
+    emb_ln_b: F32Buf,
     emb_proj: LinearLayer,
     /// Fused `[Q; K; V]` projection (`[3 * H, H]` weight + `[3 * H]` bias).
     qkv_proj: LinearLayer,
     o_proj: LinearLayer,
-    attn_ln_w: Vec<f32>,
-    attn_ln_b: Vec<f32>,
+    attn_ln_w: F32Buf,
+    attn_ln_b: F32Buf,
     ffn: LinearLayer,
     ffn_out: LinearLayer,
-    full_ln_w: Vec<f32>,
-    full_ln_b: Vec<f32>,
+    full_ln_w: F32Buf,
+    full_ln_b: F32Buf,
 }
 
 impl Albert {
@@ -856,17 +1016,46 @@ impl Albert {
         let inter = a.intermediate_size;
         let p = "bert.encoder.albert_layer_groups.0.albert_layers.0";
 
-        let q_w = st.get_f32_shaped(&format!("{p}.attention.query.weight"), &[h, h])?;
-        let k_w = st.get_f32_shaped(&format!("{p}.attention.key.weight"), &[h, h])?;
-        let v_w = st.get_f32_shaped(&format!("{p}.attention.value.weight"), &[h, h])?;
-        let q_b = st.get_f32_shaped(&format!("{p}.attention.query.bias"), &[h])?;
-        let k_b = st.get_f32_shaped(&format!("{p}.attention.key.bias"), &[h])?;
-        let v_b = st.get_f32_shaped(&format!("{p}.attention.value.bias"), &[h])?;
+        let q_prefix = format!("{p}.attention.query");
+        let k_prefix = format!("{p}.attention.key");
+        let v_prefix = format!("{p}.attention.value");
 
-        let mut qkv_weight = Vec::with_capacity(3 * h * h);
-        qkv_weight.extend_from_slice(&q_w);
-        qkv_weight.extend_from_slice(&k_w);
-        qkv_weight.extend_from_slice(&v_w);
+        let qkv_weight = if st.is_int8(&format!("{q_prefix}.weight"))
+            && st.is_int8(&format!("{k_prefix}.weight"))
+            && st.is_int8(&format!("{v_prefix}.weight"))
+        {
+            let q_w = st.get_i8_buf_shaped(&format!("{q_prefix}.weight"), &[h, h])?;
+            let k_w = st.get_i8_buf_shaped(&format!("{k_prefix}.weight"), &[h, h])?;
+            let v_w = st.get_i8_buf_shaped(&format!("{v_prefix}.weight"), &[h, h])?;
+            let q_s = st.get_i8_scales_shaped(&q_prefix, h)?;
+            let k_s = st.get_i8_scales_shaped(&k_prefix, h)?;
+            let v_s = st.get_i8_scales_shaped(&v_prefix, h)?;
+            let mut w = Vec::with_capacity(3 * h * h);
+            w.extend_from_slice(&q_w);
+            w.extend_from_slice(&k_w);
+            w.extend_from_slice(&v_w);
+            let mut s = Vec::with_capacity(3 * h);
+            s.extend_from_slice(&q_s);
+            s.extend_from_slice(&k_s);
+            s.extend_from_slice(&v_s);
+            LinearWeight::Int8 {
+                weight: I8Buf::from_vec(w),
+                scales: F32Buf::from_vec(s),
+            }
+        } else {
+            let q_w = st.get_f32_buf_shaped(&format!("{q_prefix}.weight"), &[h, h])?;
+            let k_w = st.get_f32_buf_shaped(&format!("{k_prefix}.weight"), &[h, h])?;
+            let v_w = st.get_f32_buf_shaped(&format!("{v_prefix}.weight"), &[h, h])?;
+            let mut w = Vec::with_capacity(3 * h * h);
+            w.extend_from_slice(&q_w);
+            w.extend_from_slice(&k_w);
+            w.extend_from_slice(&v_w);
+            LinearWeight::Fp32(F32Buf::from_vec(w))
+        };
+
+        let q_b = st.get_f32_buf_shaped(&format!("{q_prefix}.bias"), &[h])?;
+        let k_b = st.get_f32_buf_shaped(&format!("{k_prefix}.bias"), &[h])?;
+        let v_b = st.get_f32_buf_shaped(&format!("{v_prefix}.bias"), &[h])?;
         let mut qkv_bias = Vec::with_capacity(3 * h);
         qkv_bias.extend_from_slice(&q_b);
         qkv_bias.extend_from_slice(&k_b);
@@ -875,7 +1064,7 @@ impl Albert {
             in_dim: h,
             out_dim: 3 * h,
             weight: qkv_weight,
-            bias: Some(qkv_bias),
+            bias: Some(F32Buf::from_vec(qkv_bias)),
         };
 
         Ok(Self {
@@ -885,17 +1074,17 @@ impl Albert {
             num_heads: a.num_attention_heads,
             eps: a.layer_norm_eps,
             word_emb: st
-                .get_f32_shaped("bert.embeddings.word_embeddings.weight", &[a.vocab_size, e])?,
-            pos_emb: st.get_f32_shaped(
+                .get_f32_buf_shaped("bert.embeddings.word_embeddings.weight", &[a.vocab_size, e])?,
+            pos_emb: st.get_f32_buf_shaped(
                 "bert.embeddings.position_embeddings.weight",
                 &[a.max_position_embeddings, e],
             )?,
-            type_emb: st.get_f32_shaped(
+            type_emb: st.get_f32_buf_shaped(
                 "bert.embeddings.token_type_embeddings.weight",
                 &[a.type_vocab_size, e],
             )?,
-            emb_ln_w: st.get_f32_shaped("bert.embeddings.LayerNorm.weight", &[e])?,
-            emb_ln_b: st.get_f32_shaped("bert.embeddings.LayerNorm.bias", &[e])?,
+            emb_ln_w: st.get_f32_buf_shaped("bert.embeddings.LayerNorm.weight", &[e])?,
+            emb_ln_b: st.get_f32_buf_shaped("bert.embeddings.LayerNorm.bias", &[e])?,
             emb_proj: LinearLayer::load(
                 st,
                 "bert.encoder.embedding_hidden_mapping_in",
@@ -905,12 +1094,12 @@ impl Albert {
             )?,
             qkv_proj,
             o_proj: LinearLayer::load(st, &format!("{p}.attention.dense"), h, h, true)?,
-            attn_ln_w: st.get_f32_shaped(&format!("{p}.attention.LayerNorm.weight"), &[h])?,
-            attn_ln_b: st.get_f32_shaped(&format!("{p}.attention.LayerNorm.bias"), &[h])?,
+            attn_ln_w: st.get_f32_buf_shaped(&format!("{p}.attention.LayerNorm.weight"), &[h])?,
+            attn_ln_b: st.get_f32_buf_shaped(&format!("{p}.attention.LayerNorm.bias"), &[h])?,
             ffn: LinearLayer::load(st, &format!("{p}.ffn"), inter, h, true)?,
             ffn_out: LinearLayer::load(st, &format!("{p}.ffn_output"), h, inter, true)?,
-            full_ln_w: st.get_f32_shaped(&format!("{p}.full_layer_layer_norm.weight"), &[h])?,
-            full_ln_b: st.get_f32_shaped(&format!("{p}.full_layer_layer_norm.bias"), &[h])?,
+            full_ln_w: st.get_f32_buf_shaped(&format!("{p}.full_layer_layer_norm.weight"), &[h])?,
+            full_ln_b: st.get_f32_buf_shaped(&format!("{p}.full_layer_layer_norm.bias"), &[h])?,
         })
     }
 
@@ -1096,10 +1285,10 @@ struct ProsodyPredictor {
     hidden_dim: usize,
     style_dim: usize,
     max_dur: usize,
-    dur_blocks: Vec<(BiLstmWeights, Vec<f32>, Vec<f32>)>, // (lstm, ada_ln_fc_w, ada_ln_fc_b)
-    lstm: BiLstmWeights,
+    dur_blocks: Vec<(ModelBiLstm, LinearWeight, F32Buf)>, // (lstm, ada_ln_fc_w, ada_ln_fc_b)
+    lstm: ModelBiLstm,
     duration_proj: LinearLayer,
-    shared: BiLstmWeights,
+    shared: ModelBiLstm,
     f0_blocks: Vec<AdainResBlk1d>,
     n_blocks: Vec<AdainResBlk1d>,
     f0_proj: Conv1dLayer,
@@ -1113,23 +1302,25 @@ impl ProsodyPredictor {
         let s = cfg.style_dim;
         let mut dur_blocks = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
-            let lstm = load_bilstm(
+            let lstm = ModelBiLstm::load(
                 st,
                 &format!("predictor.text_encoder.lstms.{}", 2 * i),
                 h + s,
                 h / 2,
             )?;
-            let fc_w = st.get_f32_shaped(
-                &format!("predictor.text_encoder.lstms.{}.fc.weight", 2 * i + 1),
-                &[2 * h, s],
+            let fc_w = LinearWeight::load(
+                st,
+                &format!("predictor.text_encoder.lstms.{}.fc", 2 * i + 1),
+                2 * h,
+                s,
             )?;
-            let fc_b = st.get_f32_shaped(
+            let fc_b = st.get_f32_buf_shaped(
                 &format!("predictor.text_encoder.lstms.{}.fc.bias", 2 * i + 1),
                 &[2 * h],
             )?;
             dur_blocks.push((lstm, fc_w, fc_b));
         }
-        let lstm = load_bilstm(st, "predictor.lstm", h + s, h / 2)?;
+        let lstm = ModelBiLstm::load(st, "predictor.lstm", h + s, h / 2)?;
         let duration_proj = LinearLayer::load(
             st,
             "predictor.duration_proj.linear_layer",
@@ -1137,7 +1328,7 @@ impl ProsodyPredictor {
             h,
             true,
         )?;
-        let shared = load_bilstm(st, "predictor.shared", h + s, h / 2)?;
+        let shared = ModelBiLstm::load(st, "predictor.shared", h + s, h / 2)?;
 
         let load_branch = |name: &str| -> Result<Vec<AdainResBlk1d>, TtsError> {
             Ok(vec![
@@ -1182,9 +1373,11 @@ impl ProsodyPredictor {
         };
 
         let mut x = concat_style(&d_en_tc);
+        let mut gb = vec![0.0f32; 2 * h];
         for (lstm, fc_w, fc_b) in &self.dur_blocks {
-            let mut h_out = bilstm(&x, t, lstm); // [T, H]
-            ada_layer_norm_inplace(&mut h_out, t, h, sp, fc_w, fc_b);
+            let mut h_out = lstm.forward(&x, t); // [T, H]
+            fc_w.matvec(Some(fc_b), sp, &mut gb);
+            ada_layer_norm_with_gb_inplace(&mut h_out, t, h, &gb);
             x = concat_style(&h_out);
         }
         x
@@ -1192,7 +1385,7 @@ impl ProsodyPredictor {
 
     /// Predict integer durations `[T]` from `d: [T, H + 128]`.
     fn predict_durations(&self, d: &[f32], t: usize, speed: f32) -> Vec<usize> {
-        let x = bilstm(d, t, &self.lstm); // [T, H]
+        let x = self.lstm.forward(d, t); // [T, H]
         let logits = self.duration_proj.forward_batch(&x, t); // [T, max_dur]
         let mut durations = Vec::with_capacity(t);
         for i in 0..t {
@@ -1207,7 +1400,7 @@ impl ProsodyPredictor {
     /// `en: [H + 128, T_dur]`, `sp: [128]` -> `(f0: [2*T_dur], n: [2*T_dur])`.
     fn f0_n_train(&self, en: &[f32], t_dur: usize, sp: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let en_tc = transpose_2d(en, self.hidden_dim + self.style_dim, t_dur);
-        let shared_tc = bilstm(&en_tc, t_dur, &self.shared); // [T_dur, H]
+        let shared_tc = self.shared.forward(&en_tc, t_dur); // [T_dur, H]
         let shared_ct = transpose_2d(&shared_tc, t_dur, self.hidden_dim); // [H, T_dur]
 
         let mut f0 = shared_ct.clone();
@@ -1238,15 +1431,15 @@ impl ProsodyPredictor {
                 &mut ws.bilstm_scratch,
                 bilstm_scratch_len(t, lstm.hidden_size),
             );
-            bilstm_into(
+            lstm.forward_into(
                 &ws.buf_a[..t * hs],
                 t,
-                lstm,
                 ensure_len(&mut ws.buf_b, t * h),
                 scratch,
             );
             let gb = ensure_len(&mut ws.gb_scratch, 2 * h);
-            ada_layer_norm_inplace_with_scratch(&mut ws.buf_b[..t * h], t, h, sp, fc_w, fc_b, gb);
+            fc_w.matvec(Some(fc_b), sp, gb);
+            ada_layer_norm_with_gb_inplace(&mut ws.buf_b[..t * h], t, h, gb);
             concat_style_into(&ws.buf_b[..t * h], t, h, sp, &mut ws.buf_a);
         }
     }
@@ -1259,10 +1452,9 @@ impl ProsodyPredictor {
             &mut ws.bilstm_scratch,
             bilstm_scratch_len(t, self.lstm.hidden_size),
         );
-        bilstm_into(
+        self.lstm.forward_into(
             &ws.buf_a[..t * hs],
             t,
-            &self.lstm,
             ensure_len(&mut ws.buf_b, t * h),
             scratch,
         );
@@ -1294,10 +1486,9 @@ impl ProsodyPredictor {
             &mut ws.bilstm_scratch,
             bilstm_scratch_len(t_dur, self.shared.hidden_size),
         );
-        bilstm_into(
+        self.shared.forward_into(
             &ws.buf_b[..t_dur * hs],
             t_dur,
-            &self.shared,
             ensure_len(&mut ws.buf_a, t_dur * h),
             scratch,
         );
@@ -2196,4 +2387,325 @@ fn repeat_frames_ct(
     let mut out = Vec::with_capacity(channels * t_out);
     repeat_frames_ct_into(src, channels, t_in, durations, t_out, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::weights::{quantize_per_channel_i8, quantize_safetensors_to_int8};
+
+    struct TestStBuilder {
+        entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+    }
+
+    impl TestStBuilder {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+            }
+        }
+
+        fn add_f32(&mut self, name: &str, shape: &[usize], vals: &[f32]) {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.entries
+                .push((name.to_owned(), "F32", shape.to_vec(), bytes));
+        }
+
+        fn add_i8(&mut self, name: &str, shape: &[usize], vals: &[i8]) {
+            let bytes: Vec<u8> = vals.iter().map(|v| v.to_ne_bytes()[0]).collect();
+            self.entries
+                .push((name.to_owned(), "I8", shape.to_vec(), bytes));
+        }
+
+        fn finish_bytes(self) -> Vec<u8> {
+            let mut header_map = BTreeMap::new();
+            let mut off = 0usize;
+            for (name, dtype, shape, bytes) in &self.entries {
+                header_map.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [off, off + bytes.len()],
+                    }),
+                );
+                off += bytes.len();
+            }
+            let mut header = serde_json::to_vec(&header_map).expect("header json");
+            let rem = (8 + header.len()) % 64;
+            if rem != 0 {
+                header.resize(header.len() + (64 - rem), b' ');
+            }
+            let mut out = Vec::with_capacity(8 + header.len() + off);
+            out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            out.extend_from_slice(&header);
+            for (_, _, _, bytes) in self.entries {
+                out.extend_from_slice(&bytes);
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn linear_and_conv1d_int8_match_dequantized_fp32() {
+        let out_dim = 24;
+        let in_dim = 32;
+        let w_fp32: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.02)
+            .collect();
+        let bias: Vec<f32> = (0..out_dim).map(|i| (i as f32 - 12.0) * 0.03).collect();
+        let (w_q, scales) = quantize_per_channel_i8(&w_fp32, out_dim);
+        let w_deq: Vec<f32> = (0..out_dim)
+            .flat_map(|o| {
+                let s = scales[o];
+                w_q[o * in_dim..(o + 1) * in_dim]
+                    .iter()
+                    .map(move |&q| f32::from(q) * s)
+            })
+            .collect();
+
+        // LinearLayer INT8 vs dequantized FP32
+        let mut b_i8 = TestStBuilder::new();
+        b_i8.add_i8("lin.weight", &[out_dim, in_dim], &w_q);
+        b_i8.add_f32("lin.weight_scale", &[out_dim], &scales);
+        b_i8.add_f32("lin.bias", &[out_dim], &bias);
+        let st_i8 = SafeTensors::from_bytes(b_i8.finish_bytes()).expect("parse i8");
+
+        let mut b_f32 = TestStBuilder::new();
+        b_f32.add_f32("lin.weight", &[out_dim, in_dim], &w_deq);
+        b_f32.add_f32("lin.bias", &[out_dim], &bias);
+        let st_f32 = SafeTensors::from_bytes(b_f32.finish_bytes()).expect("parse f32");
+
+        let lin_i8 = LinearLayer::load(&st_i8, "lin", out_dim, in_dim, true).expect("load lin i8");
+        let lin_f32 =
+            LinearLayer::load(&st_f32, "lin", out_dim, in_dim, true).expect("load lin f32");
+
+        let rows = 7;
+        let x: Vec<f32> = (0..rows * in_dim)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.1)
+            .collect();
+        let y_i8 = lin_i8.forward_batch(&x, rows);
+        let y_f32 = lin_f32.forward_batch(&x, rows);
+        for (a, b) in y_i8.iter().zip(y_f32.iter()) {
+            assert!((a - b).abs() < 1e-4, "linear mismatch: i8={a} f32={b}");
+        }
+        let mut y_i8_into = Vec::new();
+        lin_i8.forward_batch_into(&x, rows, &mut y_i8_into);
+        assert_eq!(y_i8, y_i8_into);
+
+        // Conv1dLayer INT8 (via both load_weight_norm and load_plain) vs dequantized FP32
+        let c_out = 20;
+        let c_in = 16;
+        let k = 3;
+        let cw_fp32: Vec<f32> = (0..c_out * c_in * k)
+            .map(|i| (((i * 53 + 7) % 97) as f32 - 48.0) * 0.015)
+            .collect();
+        let cbias: Vec<f32> = (0..c_out).map(|i| (i as f32 - 10.0) * 0.02).collect();
+        let (cw_q, cscales) = quantize_per_channel_i8(&cw_fp32, c_out);
+        let cw_deq: Vec<f32> = (0..c_out)
+            .flat_map(|o| {
+                let s = cscales[o];
+                cw_q[o * c_in * k..(o + 1) * c_in * k]
+                    .iter()
+                    .map(move |&q| f32::from(q) * s)
+            })
+            .collect();
+
+        let mut cb_i8 = TestStBuilder::new();
+        cb_i8.add_i8("conv.weight", &[c_out, c_in, k], &cw_q);
+        cb_i8.add_f32("conv.weight_scale", &[c_out], &cscales);
+        cb_i8.add_f32("conv.bias", &[c_out], &cbias);
+        let cst_i8 = SafeTensors::from_bytes(cb_i8.finish_bytes()).expect("parse conv i8");
+
+        let mut cb_f32 = TestStBuilder::new();
+        cb_f32.add_f32("conv.weight", &[c_out, c_in, k], &cw_deq);
+        cb_f32.add_f32("conv.bias", &[c_out], &cbias);
+        let cst_f32 = SafeTensors::from_bytes(cb_f32.finish_bytes()).expect("parse conv f32");
+
+        let conv_i8_wn =
+            Conv1dLayer::load_weight_norm(&cst_i8, "conv", c_out, c_in, k, 1, 2, 2, true)
+                .expect("load conv i8 wn");
+        let conv_i8_plain = Conv1dLayer::load_plain(&cst_i8, "conv", c_out, c_in, k, 1, 2, 2, true)
+            .expect("load conv i8 plain");
+        let conv_f32 = Conv1dLayer::load_plain(&cst_f32, "conv", c_out, c_in, k, 1, 2, 2, true)
+            .expect("load conv f32");
+
+        let t_in = 19;
+        let cx: Vec<f32> = (0..c_in * t_in)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.08)
+            .collect();
+        let (cy_i8, t_i8) = conv_i8_wn.forward(&cx, t_in);
+        let (cy_plain, t_plain) = conv_i8_plain.forward(&cx, t_in);
+        let (cy_f32, t_f32) = conv_f32.forward(&cx, t_in);
+        assert_eq!(t_i8, t_f32);
+        assert_eq!(t_plain, t_f32);
+        assert_eq!(cy_i8, cy_plain);
+        for (a, b) in cy_i8.iter().zip(cy_f32.iter()) {
+            assert!((a - b).abs() < 1e-4, "conv1d mismatch: i8={a} f32={b}");
+        }
+        let mut cy_into = Vec::new();
+        let t_into = conv_i8_wn.forward_into(&cx, t_in, &mut cy_into);
+        assert_eq!(t_into, t_f32);
+        assert_eq!(cy_i8, cy_into);
+    }
+
+    #[test]
+    fn quantize_safetensors_to_int8_folds_weight_norm_and_roundtrips() {
+        let mut b = TestStBuilder::new();
+        let c_out = 32;
+        let c_in = 16;
+        let k = 3;
+        let g: Vec<f32> = (0..c_out).map(|i| 0.5 + 0.02 * (i as f32)).collect();
+        let v: Vec<f32> = (0..c_out * c_in * k)
+            .map(|i| (((i * 19 + 5) % 83) as f32 - 41.0) * 0.03)
+            .collect();
+        let bias: Vec<f32> = vec![0.1; c_out];
+
+        b.add_f32("decoder.encode.conv1.weight_g", &[c_out, 1, 1], &g);
+        b.add_f32("decoder.encode.conv1.weight_v", &[c_out, c_in, k], &v);
+        b.add_f32("decoder.encode.conv1.bias", &[c_out], &bias);
+        // ConvTranspose1d weight_norm must stay FP32
+        b.add_f32("decoder.encode.pool.weight_g", &[c_out, 1, 1], &g);
+        b.add_f32(
+            "decoder.encode.pool.weight_v",
+            &[c_out, 1, k],
+            &v[..c_out * k],
+        );
+        b.add_f32("decoder.encode.pool.bias", &[c_out], &bias);
+        // Plain linear weight must be quantized
+        let lw: Vec<f32> = (0..32 * 32)
+            .map(|i| (((i * 23 + 3) % 79) as f32 - 39.0) * 0.02)
+            .collect();
+        b.add_f32("bert_encoder.weight", &[32, 32], &lw);
+        b.add_f32("bert_encoder.bias", &[32], &bias);
+
+        let fp32_bytes = b.finish_bytes();
+        let fp32_st = SafeTensors::from_bytes(fp32_bytes.clone()).expect("parse fp32");
+        let int8_bytes = quantize_safetensors_to_int8(&fp32_st).expect("quantize to int8");
+        assert!(
+            int8_bytes.len() < fp32_bytes.len(),
+            "INT8 bytes ({}) should be smaller than FP32 bytes ({})",
+            int8_bytes.len(),
+            fp32_bytes.len()
+        );
+
+        let int8_st = SafeTensors::from_bytes(int8_bytes).expect("parse int8");
+        assert!(int8_st.is_int8("decoder.encode.conv1.weight"));
+        assert!(int8_st.contains("decoder.encode.conv1.weight_scale"));
+        assert!(!int8_st.contains("decoder.encode.conv1.weight_g"));
+        assert!(int8_st.contains("decoder.encode.pool.weight_g"));
+        assert!(int8_st.is_int8("bert_encoder.weight"));
+        assert!(int8_st.contains("bert_encoder.weight_scale"));
+
+        let conv_fp32 = Conv1dLayer::load_weight_norm(
+            &fp32_st,
+            "decoder.encode.conv1",
+            c_out,
+            c_in,
+            k,
+            1,
+            1,
+            1,
+            true,
+        )
+        .expect("load fp32 conv");
+        let conv_i8 = Conv1dLayer::load_weight_norm(
+            &int8_st,
+            "decoder.encode.conv1",
+            c_out,
+            c_in,
+            k,
+            1,
+            1,
+            1,
+            true,
+        )
+        .expect("load i8 conv");
+        let x: Vec<f32> = (0..c_in * 11)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.1)
+            .collect();
+        let (y_fp32, _) = conv_fp32.forward(&x, 11);
+        let (y_i8, _) = conv_i8.forward(&x, 11);
+        let max_err = y_fp32
+            .iter()
+            .zip(y_i8.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 0.05,
+            "conv1d INT8 vs FP32 max_err too large: {max_err}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local FP32 KittenTTS 2 checkpoints in /tmp/kitten_ref/{pico,nano}"]
+    fn real_pico_and_nano_mmap_and_int8_roundtrip() {
+        use std::path::Path;
+
+        use crate::config::RepoConfig;
+        use crate::weights::load_voices_npz;
+
+        for variant in ["pico", "nano"] {
+            let dir = Path::new("/tmp/kitten_ref").join(variant);
+            let cfg = RepoConfig::load(&dir).expect("load config.json");
+            let lang = cfg.languages.get("en").expect("en lang");
+            let model_cfg = &cfg.models.get(&lang.model).expect("model cfg").architecture;
+            let st_path = dir.join(&lang.weights_file);
+
+            let t0 = std::time::Instant::now();
+            let fp32_st = SafeTensors::load(&st_path).expect("mmap load fp32");
+            let fp32_model = KittenModel::load(&fp32_st, model_cfg).expect("load fp32 model");
+            let fp32_load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let int8_bytes = quantize_safetensors_to_int8(&fp32_st).expect("quantize to int8");
+            let fp32_size = std::fs::metadata(&st_path).expect("stat fp32").len() as usize;
+            let int8_size = int8_bytes.len();
+            assert!(
+                int8_size < fp32_size / 2,
+                "{variant}: INT8 size {int8_size} should be < 50% of FP32 size {fp32_size}"
+            );
+
+            let int8_st = SafeTensors::from_bytes(int8_bytes).expect("parse int8");
+            let int8_model = KittenModel::load(&int8_st, model_cfg).expect("load int8 model");
+
+            let voices = load_voices_npz(&dir.join(&lang.voices)).expect("load voices");
+            let pack = voices.values().next().expect("at least one voice");
+            let tokens = vec![0usize, 50, 83, 54, 156, 43, 10, 0];
+            let style = pack.style_for_tokens(tokens.len());
+
+            let (wav_fp32, dur_fp32) = fp32_model.forward(&tokens, style, 1.0, true, 42);
+            let (wav_int8, dur_int8) = int8_model.forward(&tokens, style, 1.0, true, 42);
+
+            assert_ne!(wav_int8.len(), 0);
+            assert!(wav_int8.iter().all(|v| v.is_finite()));
+            assert_eq!(
+                dur_fp32.len(),
+                dur_int8.len(),
+                "{variant}: duration length mismatch"
+            );
+            let n = wav_fp32.len().min(wav_int8.len());
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for i in 0..n {
+                let a = f64::from(wav_fp32[i]);
+                let b = f64::from(wav_int8[i]);
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt() + 1e-12);
+            eprintln!(
+                "{variant}: fp32_load={fp32_load_ms:.1}ms fp32={:.2}MB int8={:.2}MB ({:.1}%) dur_fp32={dur_fp32:?} dur_int8={dur_int8:?} wav_cos={cos:.4}",
+                fp32_size as f64 / 1e6,
+                int8_size as f64 / 1e6,
+                100.0 * (int8_size as f64) / (fp32_size as f64),
+            );
+        }
+    }
 }

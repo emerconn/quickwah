@@ -8,6 +8,7 @@ pub(crate) mod conv1d_simd;
 pub(crate) mod convt_adain_simd;
 pub mod frontend;
 pub(crate) mod gemm_simd;
+pub(crate) mod int8_simd;
 pub mod kernels;
 pub mod model;
 pub(crate) mod simd_math;
@@ -225,45 +226,77 @@ impl TtsEngine {
         voice: Option<&str>,
         speed: f32,
     ) -> Result<SynthesisOutput, TtsError> {
+        let mut samples = Vec::new();
+        let mut durations = Vec::new();
+        self.synthesize_chunks_inner(text, voice, speed, |pcm, durs| {
+            samples.extend_from_slice(pcm);
+            durations.extend_from_slice(durs);
+            true
+        })?;
+        Ok(SynthesisOutput {
+            samples,
+            sample_rate: self.sample_rate,
+            durations,
+        })
+    }
+
+    /// Synthesize English text incrementally, invoking `on_chunk` with each
+    /// post-processed `f32` PCM chunk (24 kHz mono in `[-1.0, 1.0]`) as soon as
+    /// that chunk finishes synthesizing.
+    ///
+    /// Returning `false` from `on_chunk` cancels synthesis immediately so
+    /// remaining chunks are not synthesized (for example, when a streaming
+    /// client disconnects).
+    ///
+    /// Concatenating all slices passed to `on_chunk` is bit-identical to
+    /// [`Self::synthesize`]'s `samples`. Returns the total number of samples
+    /// accepted by `on_chunk` (those for which `on_chunk` returned `true`).
+    pub fn synthesize_streaming<F>(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+        mut on_chunk: F,
+    ) -> Result<usize, TtsError>
+    where
+        F: FnMut(&[f32]) -> bool,
+    {
+        self.synthesize_chunks_inner(text, voice, speed, |pcm, _durs| {
+            if pcm.is_empty() { true } else { on_chunk(pcm) }
+        })
+    }
+
+    fn synthesize_chunks_inner<F>(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+        mut on_chunk: F,
+    ) -> Result<usize, TtsError>
+    where
+        F: FnMut(&[f32], &[usize]) -> bool,
+    {
         if !speed.is_finite() || speed <= 0.0 {
             return Err(TtsError::InvalidParameter(format!(
                 "speed must be positive and finite, got {speed}"
             )));
         }
         let pack = self.voice_pack(voice)?;
-        let chunks = self.frontend.phonemize_chunks(text);
+        let trimmed = text.trim();
+        let mut chunks = Vec::new();
+        if !trimmed.is_empty() {
+            for sent in crate::frontend::split_sentences(trimmed) {
+                chunks.extend(self.frontend.phonemize_chunks(sent));
+            }
+        }
         if chunks.is_empty() {
-            return Ok(SynthesisOutput {
-                samples: Vec::new(),
-                sample_rate: self.sample_rate,
-                durations: Vec::new(),
-            });
+            return Ok(0);
         }
 
         let mut ws_guard = WorkspaceGuard::acquire(&self.workspaces);
-
-        if chunks.len() == 1 {
-            let tokens = self.frontend.tokenize_phonemes(&chunks[0]);
-            let style = pack.style_for_tokens(tokens.len());
-            let (raw_wav, durations) = self.model.forward_with_workspace(
-                &tokens,
-                style,
-                speed,
-                false,
-                0x517C_C1B7_2722_0A95,
-                ws_guard.get_mut(),
-            );
-            let samples = postprocess_chunk(&raw_wav, &durations, true);
-            return Ok(SynthesisOutput {
-                samples,
-                sample_rate: self.sample_rate,
-                durations,
-            });
-        }
-
         let gap_samples = ((self.sample_rate as f32) * INTER_CHUNK_GAP_SECS).round() as usize;
-        let mut all_samples = Vec::new();
-        let mut all_durations = Vec::new();
+        let mut gap_buf = Vec::new();
+        let mut total_samples = 0_usize;
 
         for (idx, ps) in chunks.iter().enumerate() {
             let tokens = self.frontend.tokenize_phonemes(ps);
@@ -277,18 +310,21 @@ impl TtsEngine {
                 ws_guard.get_mut(),
             );
             let chunk_wav = postprocess_chunk(&raw_wav, &durs, idx == 0);
-            if idx > 0 && !chunk_wav.is_empty() {
-                all_samples.resize(all_samples.len() + gap_samples, 0.0);
+            let slice: &[f32] = if idx > 0 && !chunk_wav.is_empty() {
+                gap_buf.clear();
+                gap_buf.resize(gap_samples, 0.0);
+                gap_buf.extend_from_slice(&chunk_wav);
+                &gap_buf
+            } else {
+                &chunk_wav
+            };
+            if !on_chunk(slice, &durs) {
+                break;
             }
-            all_samples.extend_from_slice(&chunk_wav);
-            all_durations.extend_from_slice(&durs);
+            total_samples += slice.len();
         }
 
-        Ok(SynthesisOutput {
-            samples: all_samples,
-            sample_rate: self.sample_rate,
-            durations: all_durations,
-        })
+        Ok(total_samples)
     }
 
     /// Low-level synthesis directly from pre-tokenized IDs (`[0] + ids + [10, 0]`) with
@@ -856,10 +892,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn concurrent_tts_engine_synthesis_and_bounded_pool() {
-        let cfg = synthetic_arch(2);
-        let model = build_synthetic_model(&cfg, 77);
+    fn build_synthetic_engine(seed: u64) -> TtsEngine {
+        let mut cfg = synthetic_arch(2);
+        cfg.albert.max_position_embeddings = 512;
+        let model = build_synthetic_model(&cfg, seed);
 
         let mut vocab = HashMap::new();
         for (i, ch) in "abcdefghijklmnop ".chars().enumerate() {
@@ -879,7 +915,7 @@ mod tests {
                 ],
             },
         );
-        let engine = TtsEngine {
+        TtsEngine {
             config: RepoConfig {
                 name: "synthetic".to_owned(),
                 version: "0".to_owned(),
@@ -902,7 +938,12 @@ mod tests {
             default_voice: "test".to_owned(),
             sample_rate: 24_000,
             workspaces: Mutex::new(Vec::new()),
-        };
+        }
+    }
+
+    #[test]
+    fn concurrent_tts_engine_synthesis_and_bounded_pool() {
+        let engine = build_synthetic_engine(77);
 
         let text = "Hello world.";
         let ref_out = engine
@@ -931,5 +972,87 @@ mod tests {
             (1..=MAX_POOLED_WORKSPACES).contains(&pool_len),
             "expected pool size in 1..={MAX_POOLED_WORKSPACES}, got {pool_len}"
         );
+    }
+
+    #[test]
+    fn synthesize_streaming_multi_sentence_is_bit_identical_to_synthesize() {
+        let engine = build_synthetic_engine(101);
+        // Short 2-sentence HA reply (< 350 phonemes) must still stream per sentence for TTFA.
+        let text = "Timer set for fifteen minutes. I will let you know when it finishes.";
+
+        let ref_out = engine
+            .synthesize(text, Some("test"), 1.0)
+            .expect("non-streaming synthesize");
+
+        let mut streamed = Vec::new();
+        let mut chunk_count = 0_usize;
+        let total = engine
+            .synthesize_streaming(text, Some("test"), 1.0, |pcm| {
+                assert_ne!(pcm.len(), 0);
+                chunk_count += 1;
+                streamed.extend_from_slice(pcm);
+                true
+            })
+            .expect("streaming synthesize");
+
+        assert_eq!(
+            chunk_count, 2,
+            "expected 2 per-sentence streaming chunks for 2-sentence reply, got {chunk_count}"
+        );
+        assert_eq!(total, ref_out.samples.len());
+        assert_bit_identical(&streamed, &ref_out.samples, "streaming-vs-non-streaming");
+    }
+
+    #[test]
+    fn synthesize_streaming_early_stop_cancels_remaining_chunks() {
+        let engine = build_synthetic_engine(102);
+        let text = "Timer set for fifteen minutes. I will let you know when it finishes.";
+
+        let mut calls = 0_usize;
+        let accepted = engine
+            .synthesize_streaming(text, Some("test"), 1.0, |_pcm| {
+                calls += 1;
+                false
+            })
+            .expect("streaming cancel");
+
+        assert_eq!(
+            calls, 1,
+            "callback should stop immediately after returning false"
+        );
+        assert_eq!(
+            accepted, 0,
+            "rejected chunk should not be counted as accepted"
+        );
+    }
+
+    #[test]
+    fn synthesize_streaming_validates_inputs_and_empty_text() {
+        let engine = build_synthetic_engine(103);
+
+        let err = engine
+            .synthesize_streaming("Hello.", Some("test"), 0.0, |_| true)
+            .unwrap_err();
+        assert!(matches!(err, TtsError::InvalidParameter(_)));
+
+        let err = engine
+            .synthesize_streaming("Hello.", Some("test"), f32::NAN, |_| true)
+            .unwrap_err();
+        assert!(matches!(err, TtsError::InvalidParameter(_)));
+
+        let err = engine
+            .synthesize_streaming("Hello.", Some("nonexistent"), 1.0, |_| true)
+            .unwrap_err();
+        assert!(matches!(err, TtsError::UnknownVoice(_)));
+
+        let mut called = false;
+        let total = engine
+            .synthesize_streaming("   ", Some("test"), 1.0, |_| {
+                called = true;
+                true
+            })
+            .expect("empty text");
+        assert_eq!(total, 0);
+        assert!(!called);
     }
 }

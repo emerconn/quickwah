@@ -532,6 +532,15 @@ pub fn matvec(w: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
     }
 }
 
+/// Symmetric per-output-channel INT8 weight-only matrix-vector product:
+/// `out[m] = scales[m] * dot(w_q[m, :], x) + bias[m]`.
+///
+/// Uses runtime-dispatched SIMD (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`, scalar fallback) with
+/// in-register `i8 -> f32` dequantization.
+pub fn matvec_int8(w_q: &[i8], scales: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
+    crate::int8_simd::matvec_int8(w_q, scales, bias, x, out);
+}
+
 /// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`, writing into `out[..m * n]`.
 ///
 /// Uses a runtime-dispatched 4x8 register-tiled FP32 GEMM (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`,
@@ -546,6 +555,42 @@ pub fn linear_batch_into(
     out: &mut [f32],
 ) {
     crate::gemm_simd::linear_batch_gemm_into(a, m, k, w, n, bias, out);
+}
+
+/// Batched symmetric per-output-channel INT8 weight-only linear layer:
+/// `C[M, N] = A[M, K] * (W_q[N, K] * scales[N])^T + bias[N]`, writing into `out[..m * n]`.
+///
+/// Uses a runtime-dispatched 4x8 register-tiled INT8 GEMM (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`,
+/// scalar fallback) with in-register dequantization and Rayon row-block parallelism.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_batch_int8_into(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    w_q: &[i8],
+    scales: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    crate::int8_simd::linear_batch_int8_into(a, m, k, w_q, scales, n, bias, out);
+}
+
+/// Batched symmetric per-output-channel INT8 weight-only linear layer.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn linear_batch_int8(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    w_q: &[i8],
+    scales: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; m * n];
+    linear_batch_int8_into(a, m, k, w_q, scales, n, bias, &mut out);
+    out
 }
 
 /// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`.
@@ -662,6 +707,82 @@ pub fn conv1d(
     (output, out_t)
 }
 
+/// 1D convolution with symmetric per-output-channel INT8 weights on channel-first
+/// `[C_in, T_in]` -> `[C_out, T_out]`, writing into `output[..c_out * t_out]`.
+///
+/// Uses L1-time-tiled runtime-dispatched SIMD (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`, scalar
+/// fallback) with in-register `i8 -> f32` dequantization.
+#[allow(clippy::too_many_arguments)]
+pub fn conv1d_int8_into(
+    input: &[f32],
+    c_in: usize,
+    t_in: usize,
+    w_q: &[i8],
+    scales: &[f32],
+    bias: Option<&[f32]>,
+    c_out: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    groups: usize,
+    output: &mut [f32],
+) -> usize {
+    crate::int8_simd::conv1d_int8_into(
+        input,
+        c_in,
+        t_in,
+        w_q,
+        scales,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        output,
+    )
+}
+
+/// 1D convolution with symmetric per-output-channel INT8 weights on channel-first
+/// `[C_in, T_in]` -> `[C_out, T_out]`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn conv1d_int8(
+    input: &[f32],
+    c_in: usize,
+    t_in: usize,
+    w_q: &[i8],
+    scales: &[f32],
+    bias: Option<&[f32]>,
+    c_out: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    groups: usize,
+) -> (Vec<f32>, usize) {
+    let t_out = conv1d_out_len(t_in, kernel_size, stride, padding, dilation);
+    let mut output = vec![0.0f32; c_out * t_out];
+    let out_t = conv1d_int8_into(
+        input,
+        c_in,
+        t_in,
+        w_q,
+        scales,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+        &mut output,
+    );
+    (output, out_t)
+}
+
 /// 1D transposed convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`,
 /// writing into `output[..c_out * t_out]`.
 ///
@@ -773,12 +894,14 @@ pub const fn bilstm_scratch_len(seq_len: usize, hidden_size: usize) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lstm_dir_pass_into(
+fn lstm_dir_slices_into(
     x: &[f32],
     seq_len: usize,
     in_size: usize,
     h_size: usize,
-    w: &LstmDirWeights,
+    w_ih: &[f32],
+    w_hh: &[f32],
+    bias: &[f32],
     reverse: bool,
     out: &mut [f32],
     out_offset: usize,
@@ -791,13 +914,13 @@ fn lstm_dir_pass_into(
     let h_proj = &mut rest[..g4];
 
     // Batched input projection for all timesteps at once: [seq_len, 4 * h_size]
-    linear_batch_into(x, seq_len, in_size, &w.w_ih, g4, Some(&w.bias), x_proj);
+    linear_batch_into(x, seq_len, in_size, w_ih, g4, Some(bias), x_proj);
     h.fill(0.0);
     c.fill(0.0);
 
     for step in 0..seq_len {
         let t = if reverse { seq_len - 1 - step } else { step };
-        matvec(&w.w_hh, None, h, h_proj);
+        matvec(w_hh, None, h, h_proj);
         let xp = &x_proj[t * g4..(t + 1) * g4];
         let out_slice =
             &mut out[t * (2 * h_size) + out_offset..t * (2 * h_size) + out_offset + h_size];
@@ -815,6 +938,52 @@ fn lstm_dir_pass_into(
     }
 }
 
+/// Run a 1-layer bidirectional LSTM from borrowed weight slices on `[T, input_size]` ->
+/// `out[..T * 2 * hidden_size]`, using `scratch[..bilstm_scratch_len(seq_len, hidden_size)]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bilstm_slices_into(
+    x: &[f32],
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    fwd_w_ih: &[f32],
+    fwd_w_hh: &[f32],
+    fwd_bias: &[f32],
+    rev_w_ih: &[f32],
+    rev_w_hh: &[f32],
+    rev_bias: &[f32],
+    out: &mut [f32],
+    scratch: &mut [f32],
+) {
+    let out = &mut out[..seq_len * 2 * hidden_size];
+    lstm_dir_slices_into(
+        x,
+        seq_len,
+        input_size,
+        hidden_size,
+        fwd_w_ih,
+        fwd_w_hh,
+        fwd_bias,
+        false,
+        out,
+        0,
+        scratch,
+    );
+    lstm_dir_slices_into(
+        x,
+        seq_len,
+        input_size,
+        hidden_size,
+        rev_w_ih,
+        rev_w_hh,
+        rev_bias,
+        true,
+        out,
+        hidden_size,
+        scratch,
+    );
+}
+
 /// Run a 1-layer bidirectional LSTM on `[T, input_size]` -> `out[..T * 2 * hidden_size]`,
 /// using `scratch[..bilstm_scratch_len(seq_len, weights.hidden_size)]`.
 pub fn bilstm_into(
@@ -824,27 +993,18 @@ pub fn bilstm_into(
     out: &mut [f32],
     scratch: &mut [f32],
 ) {
-    let out = &mut out[..seq_len * 2 * weights.hidden_size];
-    lstm_dir_pass_into(
+    bilstm_slices_into(
         x,
         seq_len,
         weights.input_size,
         weights.hidden_size,
-        &weights.fwd,
-        false,
+        &weights.fwd.w_ih,
+        &weights.fwd.w_hh,
+        &weights.fwd.bias,
+        &weights.rev.w_ih,
+        &weights.rev.w_hh,
+        &weights.rev.bias,
         out,
-        0,
-        scratch,
-    );
-    lstm_dir_pass_into(
-        x,
-        seq_len,
-        weights.input_size,
-        weights.hidden_size,
-        &weights.rev,
-        true,
-        out,
-        weights.hidden_size,
         scratch,
     );
 }
@@ -983,6 +1143,18 @@ pub fn adain1d(
     out
 }
 
+/// Apply `AdaLayerNorm` on `[T, C]` given precomputed `(gamma, beta)` of length `2 * c`.
+pub(crate) fn ada_layer_norm_with_gb_inplace(x: &mut [f32], t: usize, c: usize, gb: &[f32]) {
+    let (gamma, beta) = gb.split_at(c);
+    layer_norm_inplace(x, t, c, None, None, 1e-5);
+    for r in 0..t {
+        let row = &mut x[r * c..(r + 1) * c];
+        for j in 0..c {
+            row[j] = (1.0 + gamma[j]) * row[j] + beta[j];
+        }
+    }
+}
+
 /// `AdaLayerNorm` on `[T, C]`: `LayerNorm(no affine, eps=1e-5)` then `(1 + gamma) * y + beta`,
 /// using `gb_scratch[..2 * c]`.
 pub fn ada_layer_norm_inplace_with_scratch(
@@ -996,14 +1168,7 @@ pub fn ada_layer_norm_inplace_with_scratch(
 ) {
     let gb = &mut gb_scratch[..2 * c];
     matvec(fc_w, Some(fc_b), style, gb);
-    let (gamma, beta) = gb.split_at(c);
-    layer_norm_inplace(x, t, c, None, None, 1e-5);
-    for r in 0..t {
-        let row = &mut x[r * c..(r + 1) * c];
-        for j in 0..c {
-            row[j] = (1.0 + gamma[j]) * row[j] + beta[j];
-        }
-    }
+    ada_layer_norm_with_gb_inplace(x, t, c, gb);
 }
 
 /// `AdaLayerNorm` on `[T, C]`: `LayerNorm(no affine, eps=1e-5)` then `(1 + gamma) * y + beta`.
