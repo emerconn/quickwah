@@ -5,10 +5,15 @@ on:
     branches:
       - main
   pull_request:
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'edited' && 'pr-meta' || 'code' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -20,8 +25,21 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  pr-title:
+    name: Conventional Commit
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Validate PR title
+        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   changes:
     name: Changes [CI]
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -225,6 +243,7 @@ jobs:
 
   gitleaks:
     name: Gitleaks
+    if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
