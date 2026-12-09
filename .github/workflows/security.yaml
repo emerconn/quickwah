@@ -19,7 +19,7 @@ permissions: {}
 
 jobs:
   changes:
-    name: Changes [Security]
+    name: Changes [security]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -150,7 +150,7 @@ jobs:
           category: opengrep-python
 
   zizmor:
-    name: Zizmor [Actions]
+    name: Zizmor [actions]
     needs: changes
     if: needs.changes.outputs.actions == 'true'
     runs-on: ubuntu-latest

@@ -60,7 +60,7 @@ jobs:
           comment: "false"
 
   pytest:
-    name: Pytest [HA Integration]
+    name: Pytest [ha integration]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

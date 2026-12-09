@@ -54,7 +54,7 @@ jobs:
           GITLEAKS_CONFIG: .github/gitleaks.toml
 
   changes:
-    name: Changes [CI]
+    name: Changes [ci]
     if: github.event_name != 'pull_request' || github.event.action != 'edited'
     runs-on: ubuntu-latest
     outputs:
