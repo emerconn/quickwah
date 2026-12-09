@@ -42,7 +42,7 @@ jobs:
         uses: home-assistant/actions/hassfest@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
 
   hacs:
-    name: HACS Validation
+    name: HACS
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -60,7 +60,7 @@ jobs:
           comment: "false"
 
   pytest:
-    name: Pytest [ha integration]
+    name: Pytest
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
