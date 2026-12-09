@@ -1008,7 +1008,11 @@ mod tests {
             vec![8191],
         ];
 
-        for bonus in [crate::keywords::DEFAULT_BONUS, 0.3, 4.0] {
+        #[cfg(not(miri))]
+        let bonuses: &[f32] = &[crate::keywords::DEFAULT_BONUS, 0.3, 4.0];
+        #[cfg(miri)]
+        let bonuses: &[f32] = &[crate::keywords::DEFAULT_BONUS];
+        for &bonus in bonuses {
             let ac = KeywordAutomaton::from_token_sequences_with_bonus(&patterns, bonus);
             // Collect several distinct automaton states: root, partial match, completed match, fallback.
             let s0 = ac.initial_state();
