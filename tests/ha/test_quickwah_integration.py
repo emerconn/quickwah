@@ -1234,10 +1234,27 @@ def test_update_split_entities_across_integration_and_services(
     assert stt._attr_supported_features == features.RELEASE_NOTES
     assert tts._attr_supported_features == features.RELEASE_NOTES
 
-    # DeviceInfo exposes agent_version as sw_version (no model) matching AdGuard Home's layout.
-    assert agent._attr_device_info["sw_version"] == "v0.12.0"
-    assert "model" not in agent._attr_device_info
+    # Each component gets its own service device row with its own name and live sw_version.
+    assert integ._attr_device_info["name"] == "Integration"
+    assert integ._attr_device_info["identifiers"] == {("quickwah", "upd-entry_integration")}
     assert integ._attr_device_info["sw_version"] == "v0.12.0"
+    assert agent._attr_device_info["name"] == "Agent"
+    assert agent._attr_device_info["identifiers"] == {("quickwah", "upd-entry_agent")}
+    assert agent._attr_device_info["sw_version"] == "v0.12.0"
+    assert agent._attr_unique_id == "upd-entry_update_agent"
+    assert stt._attr_device_info["name"] == "STT"
+    assert stt._attr_device_info["identifiers"] == {("quickwah", "upd-entry_stt")}
+    assert stt._attr_device_info["sw_version"] == "v0.11.0"
+    assert tts._attr_device_info["name"] == "TTS"
+    assert tts._attr_device_info["identifiers"] == {("quickwah", "upd-entry_tts")}
+    assert tts._attr_device_info["sw_version"] == "v0.12.1"
+    for entity in added:
+        assert "model" not in entity._attr_device_info
+        assert entity._attr_has_entity_name is False
+    assert integ._attr_name == "Quickwah Integration"
+    assert agent._attr_name == "Quickwah Agent"
+    assert stt._attr_name == "Quickwah STT"
+    assert tts._attr_name == "Quickwah TTS"
 
     # Each entity independently reports its own running version against the shared latest release.
     assert integ.installed_version == "0.12.0"
@@ -1296,8 +1313,8 @@ def test_update_llm_api_only_registers_only_integration_entity(
     asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
     assert len(added) == 1
     assert added[0]._attr_title == "Quickwah Integration"
-    # sw_version is strictly agent_version and must not fall back to integration_version.
-    assert added[0]._attr_device_info["sw_version"] is None
+    assert added[0]._attr_device_info["name"] == "Integration"
+    assert added[0]._attr_device_info["sw_version"] == "v0.12.0"
     assert "model" not in added[0]._attr_device_info
 
 
@@ -1401,33 +1418,47 @@ def test_integration_install_rejects_symlinks_and_bad_semver(
         asyncio.run(coord.async_install_integration("../0.12.1"))
 
 
-def test_sync_device_registry_uses_identifier_lookup_and_clears_stale_model(
+def test_sync_device_registry_updates_each_service_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify _sync_device_registry uses async_get_device_by_identifier and updates sw_version."""
+    """Verify _sync_device_registry updates name/sw_version per service row."""
     _install_ha_stubs(monkeypatch)
     upd_mod = importlib.import_module("custom_components.quickwah.update")
 
-    lookup_calls: list[tuple[tuple[str, str], str]] = []
-    update_calls: list[tuple[str, dict[str, Any]]] = []
-    fake_device = types.SimpleNamespace(
-        id="dev-1",
-        model="quickwah-agent",
-        sw_version=None,
-    )
+    devices = {
+        ("quickwah", "entry-7_integration"): types.SimpleNamespace(
+            id="dev-integ", name="Integration", sw_version="v0.12.0"
+        ),
+        ("quickwah", "entry-7_agent"): types.SimpleNamespace(
+            id="dev-agent", name="Quickwah", sw_version=None
+        ),
+        ("quickwah", "entry-7_stt"): types.SimpleNamespace(
+            id="dev-stt", name="STT", sw_version="v0.11.0"
+        ),
+    }
+    updates: list[tuple[str, dict[str, Any]]] = []
 
     class FakeDevReg:
         def async_get_device_by_identifier(
             self, identifier: tuple[str, str], config_entry_id: str
         ) -> Any:
-            lookup_calls.append((identifier, config_entry_id))
-            return fake_device
+            assert config_entry_id == "entry-7"
+            return devices.get(identifier)
 
         def async_update_device(self, device_id: str, **kwargs: Any) -> None:
-            update_calls.append((device_id, kwargs))
+            updates.append((device_id, kwargs))
 
     monkeypatch.setattr(upd_mod.dr, "async_get", lambda _hass: FakeDevReg(), raising=False)
 
-    upd_mod._sync_device_registry(_make_fake_hass(), "entry-42", "0.13.0")
-    assert lookup_calls == [(("quickwah", "entry-42"), "entry-42")]
-    assert update_calls == [("dev-1", {"model": None, "sw_version": "v0.13.0"})]
+    data = upd_mod.QuickwahUpdateData(
+        integration_version="0.13.0",
+        agent_version="0.12.0",
+        stt_version="0.12.0",
+        tts_version=None,
+    )
+    upd_mod._sync_device_registry(_make_fake_hass(), "entry-7", data)
+    assert updates == [
+        ("dev-integ", {"name": "Integration", "sw_version": "v0.13.0"}),
+        ("dev-agent", {"name": "Agent", "sw_version": "v0.12.0"}),
+        ("dev-stt", {"name": "STT", "sw_version": "v0.12.0"}),
+    ]

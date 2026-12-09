@@ -53,11 +53,19 @@ _WYOMING_MAX_DATA_BYTES = 256 * 1024
 _COMPONENT_SUBPATH = ("custom_components", "quickwah")
 
 ServiceKind = Literal["agent", "stt", "tts"]
+ComponentKind = Literal["integration", "agent", "stt", "tts"]
 
-_SERVICE_META: dict[ServiceKind, tuple[str, str, str]] = {
-    "agent": ("Agent", "Quickwah Agent", "_update"),
-    "stt": ("STT", "Quickwah STT", "_update_stt"),
-    "tts": ("TTS", "Quickwah TTS", "_update_tts"),
+_SERVICE_TITLES: dict[ServiceKind, str] = {
+    "agent": "Quickwah Agent",
+    "stt": "Quickwah STT",
+    "tts": "Quickwah TTS",
+}
+
+_DEVICE_NAMES: dict[ComponentKind, str] = {
+    "integration": "Integration",
+    "agent": "Agent",
+    "stt": "STT",
+    "tts": "TTS",
 }
 
 
@@ -480,9 +488,7 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
             self._integration_version or "unknown",
         )
 
-        _sync_device_registry(self.hass, self.entry.entry_id, agent_version)
-
-        return QuickwahUpdateData(
+        data = QuickwahUpdateData(
             integration_version=self._integration_version,
             agent_version=agent_version,
             agent_endpoint=agent_endpoint,
@@ -496,6 +502,8 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
             release_summary=release_summary,
             restart_required=self._restart_required,
         )
+        _sync_device_registry(self.hass, self.entry.entry_id, data)
+        return data
 
     async def async_install_integration(self, target_version: str) -> str:
         """Download and install custom_components/quickwah from the GitHub release tag."""
@@ -570,6 +578,7 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
             self.async_set_updated_data(updated)
         else:
             self.data = updated
+        _sync_device_registry(self.hass, self.entry.entry_id, updated)
 
         ir.async_create_issue(
             self.hass,
@@ -585,43 +594,64 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
         return installed_version
 
 
+def _component_version(data: QuickwahUpdateData | None, component: ComponentKind) -> str | None:
+    """Return the installed version for a specific Quickwah component."""
+    if data is None:
+        return None
+    if component == "integration":
+        return data.integration_version
+    if component == "agent":
+        return data.agent_version
+    if component == "stt":
+        return data.stt_version
+    return data.tts_version
+
+
 def _sync_device_registry(
     hass: HomeAssistant,
     entry_id: str,
-    agent_version: str | None,
+    data: QuickwahUpdateData,
 ) -> None:
-    """Keep the Quickwah service device sw_version synced to agent_version and clear stale model."""
+    """Keep each Quickwah service device name and sw_version synced."""
     get_reg = getattr(dr, "async_get", None)
     if not callable(get_reg):
         return
     try:
         dev_reg = get_reg(hass)
         by_ident = getattr(dev_reg, "async_get_device_by_identifier", None)
-        if callable(by_ident):
-            device = by_ident((DOMAIN, entry_id), entry_id)
-        else:
-            device = dev_reg.async_get_device(identifiers={(DOMAIN, entry_id)})
-        if device is None:
-            return
-        sw_version = f"v{agent_version}" if agent_version else None
-        if (
-            getattr(device, "model", None) is not None
-            or getattr(device, "sw_version", None) != sw_version
-        ):
-            dev_reg.async_update_device(device.id, model=None, sw_version=sw_version)
+        for component, device_name in _DEVICE_NAMES.items():
+            identifier = (DOMAIN, f"{entry_id}_{component}")
+            if callable(by_ident):
+                device = by_ident(identifier, entry_id)
+            else:
+                device = dev_reg.async_get_device(identifiers={identifier})
+            if device is None:
+                continue
+            version = _component_version(data, component)
+            sw_version = f"v{version}" if version else None
+            if (
+                getattr(device, "name", None) != device_name
+                or getattr(device, "sw_version", None) != sw_version
+            ):
+                dev_reg.async_update_device(
+                    device.id,
+                    name=device_name,
+                    sw_version=sw_version,
+                )
     except Exception:
         _LOGGER.debug("Could not sync Quickwah device registry metadata", exc_info=True)
 
 
 def _build_device_info(
     entry: ConfigEntry,
-    agent_version: str | None = None,
+    component: ComponentKind,
+    version: str | None = None,
 ) -> dr.DeviceInfo:
-    """Return shared DeviceInfo for the Quickwah service device."""
-    sw_version = f"v{agent_version}" if agent_version else None
+    """Return DeviceInfo for an individual Quickwah service device row."""
+    sw_version = f"v{version}" if version else None
     return dr.DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name="Quickwah",
+        identifiers={(DOMAIN, f"{entry.entry_id}_{component}")},
+        name=_DEVICE_NAMES[component],
         manufacturer="Quickwah",
         sw_version=sw_version,
         entry_type=dr.DeviceEntryType.SERVICE,
@@ -655,17 +685,18 @@ async def async_setup_entry(
 class _BaseQuickwahUpdateEntity(CoordinatorEntity[QuickwahUpdateCoordinator], UpdateEntity):
     """Shared release metadata properties for Quickwah update entities."""
 
-    _attr_has_entity_name = True
+    _attr_has_entity_name = False
 
     def __init__(
         self,
         coordinator: QuickwahUpdateCoordinator,
         entry: ConfigEntry,
+        component: ComponentKind,
     ) -> None:
-        """Initialize shared coordinator and device metadata."""
+        """Initialize shared coordinator and per-component service device metadata."""
         super().__init__(coordinator)
-        agent_version = coordinator.data.agent_version if coordinator.data is not None else None
-        self._attr_device_info = _build_device_info(entry, agent_version)
+        version = _component_version(coordinator.data, component)
+        self._attr_device_info = _build_device_info(entry, component, version)
 
     @property
     def latest_version(self) -> str | None:
@@ -694,7 +725,7 @@ class _BaseQuickwahUpdateEntity(CoordinatorEntity[QuickwahUpdateCoordinator], Up
 class QuickwahIntegrationUpdateEntity(_BaseQuickwahUpdateEntity):
     """Installable update entity for the Home Assistant Quickwah custom integration."""
 
-    _attr_name = "Integration"
+    _attr_name = "Quickwah Integration"
     _attr_title = "Quickwah Integration"
     _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.RELEASE_NOTES
 
@@ -704,7 +735,7 @@ class QuickwahIntegrationUpdateEntity(_BaseQuickwahUpdateEntity):
         entry: ConfigEntry,
     ) -> None:
         """Initialize the Quickwah Integration update entity."""
-        super().__init__(coordinator, entry)
+        super().__init__(coordinator, entry, "integration")
         self._attr_unique_id = f"{entry.entry_id}_update_integration"
 
     @property
@@ -757,12 +788,12 @@ class QuickwahServiceUpdateEntity(_BaseQuickwahUpdateEntity):
         service: ServiceKind,
     ) -> None:
         """Initialize a Quickwah running-service update entity."""
-        super().__init__(coordinator, entry)
-        name, title, suffix = _SERVICE_META[service]
+        super().__init__(coordinator, entry, service)
+        title = _SERVICE_TITLES[service]
         self._service: ServiceKind = service
-        self._attr_name = name
+        self._attr_name = title
         self._attr_title = title
-        self._attr_unique_id = f"{entry.entry_id}{suffix}"
+        self._attr_unique_id = f"{entry.entry_id}_update_{service}"
 
     @property
     def installed_version(self) -> str | None:
