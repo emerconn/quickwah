@@ -23,20 +23,20 @@
 
 ## Why Quickwah?
 
-- **No GPU required.** Built to fly on modest hardware like a fanless NAS or Raspberry Pi—**under 1 second** end-to-end on a Celeron J4125, and **~0.13s** on a desktop CPU.
+- **No GPU required.** Built to fly on modest hardware like a Raspberry Pi—**under 1 second** end-to-end.
 - **Ridiculously small.** All three AI models fit in a single **86 MB** pull using **~250 MB RAM** total—no multi-GB weights, no Python, no bloat.
 - **100% local & private.** No cloud APIs, no subscriptions, no audio ever leaving your network.
 - **Home Assistant aware.** Automatically syncs your devices and rooms so speech recognition hears your names right and the agent controls your home accurately.
 - **Minutes to set up.** Drop in one Docker Compose service and run the guided Home Assistant wizard—STT, TTS, Conversation Agent, and your Assist pipeline wire themselves up.
 
-## Speed & Size at a Glance
+## Speed & Size (matters)
 
 | Metric | Quickwah (All-in-One) |
 | --- | --- |
 | **Download size** *(all 3 models baked in)* | **85.8 MB** *(100 MB unpacked)* |
 | **Memory usage** | **~250 MB RAM** |
-| **End-to-end response** *(low-power Celeron J4125)* | **~0.9 s** *(speech → action → spoken reply)* |
-| **End-to-end response** *(desktop Ryzen 9 5950X)* | **~0.13 s** *(speech → action → spoken reply)* |
+| **End-to-end response** *(low-power Celeron J4125)* | **~0.9 s** |
+| **End-to-end response** *(desktop Ryzen 9 5950X)* | **~0.13 s** |
 | **Speech-to-Text vs `faster-whisper`** | **7–70× faster** (~0.1 s vs 1–8 s) |
 | **Voice reply generation** | **~0.05–0.4 s** *(24 kHz audio)* |
 
@@ -78,5 +78,5 @@ Full guides and technical specs live at **[emerconn.github.io/quickwah](https://
 - [Usage & Configuration](https://emerconn.github.io/quickwah/usage.html) — Tuning languages, voices, model depth, and environment variables.
 - [Home Assistant Integration](https://emerconn.github.io/quickwah/ha-llm-api.html) — Compact local tool-calling API and pipeline details.
 - [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Full latency, CPU, memory, and comparison benchmarks.
-- [Architecture & Specs](https://emerconn.github.io/quickwah/architecture.html) — Deep dives on [Whistle STT](https://emerconn.github.io/quickwah/whistle-spec.html), [Needle 3 Agent](https://emerconn.github.io/quickwah/needle-spec.html), and [KittenTTS 2](https://emerconn.github.io/quickwah/tts-spec.html).
+- [Development & Specs](https://emerconn.github.io/quickwah/development.html) — Architecture, workspace layout, and specs for [Whistle STT](https://emerconn.github.io/quickwah/whistle-spec.html), [Needle 3 Agent](https://emerconn.github.io/quickwah/needle-spec.html), and [KittenTTS 2](https://emerconn.github.io/quickwah/tts-spec.html).
 - [Changelog](https://emerconn.github.io/quickwah/changelog.html) — Release history.

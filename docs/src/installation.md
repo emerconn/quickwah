@@ -230,4 +230,4 @@ printf '%s  models/whistle.cact\n' \
   "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb" | sha256sum -c -
 ```
 
-See [Needle 3 Specification](needle-spec.md) and [TTS Specification](tts-spec.md) for `needle3.cact` and `kitten-tts-2-pico` / `kitten-tts-2-nano` URLs and checksums.
+See [Needle 3 Specs](needle-spec.md) and [KittenTTS 2 Specs](tts-spec.md) for `needle3.cact` and `kitten-tts-2-pico` / `kitten-tts-2-nano` URLs and checksums.
