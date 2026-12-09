@@ -2,6 +2,9 @@ name: CI
 
 on:
   pull_request:
+  schedule:
+    # Nightly full Miri suite across all unsafe-code crates (08:00 UTC).
+    - cron: "0 8 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -23,6 +26,9 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       docker: ${{ steps.filter.outputs.docker }}
+      miri_crates: ${{ steps.filter.outputs.miri_crates }}
+      miri_mode: ${{ steps.filter.outputs.miri_mode }}
+      miri_run: ${{ steps.filter.outputs.miri_run }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -36,14 +42,27 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
+          all_miri_crates='["cact-core","whistle-engine","needle-engine","tts-engine"]'
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+            echo "miri_mode=full" >> "$GITHUB_OUTPUT"
+            echo "miri_crates=${all_miri_crates}" >> "$GITHUB_OUTPUT"
+            echo "miri_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "docker=true" >> "$GITHUB_OUTPUT"
+            echo "miri_mode=full" >> "$GITHUB_OUTPUT"
+            echo "miri_crates=${all_miri_crates}" >> "$GITHUB_OUTPUT"
+            echo "miri_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
-          if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+          if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|\.config/nextest\.toml$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -52,6 +71,53 @@ jobs:
             echo "docker=true" >> "$GITHUB_OUTPUT"
           else
             echo "docker=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "miri_mode=fast" >> "$GITHUB_OUTPUT"
+          if [[ "$HEAD_REF" == release-please--* ]]; then
+            echo "miri_crates=[]" >> "$GITHUB_OUTPUT"
+            echo "miri_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          miri_all=false
+          if grep -Eq '^(\.config/nextest\.toml$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+            miri_all=true
+          fi
+
+          cact_core=false
+          whistle_engine=false
+          needle_engine=false
+          tts_engine=false
+
+          if [[ "$miri_all" == "true" ]] || grep -Eq '^crates/cact-core/' <<< "$changed"; then
+            cact_core=true
+            whistle_engine=true
+            needle_engine=true
+          fi
+          if [[ "$miri_all" == "true" ]] || grep -Eq '^crates/whistle-engine/' <<< "$changed"; then
+            whistle_engine=true
+          fi
+          if [[ "$miri_all" == "true" ]] || grep -Eq '^crates/needle-engine/' <<< "$changed"; then
+            needle_engine=true
+          fi
+          if [[ "$miri_all" == "true" ]] || grep -Eq '^crates/tts-engine/' <<< "$changed"; then
+            tts_engine=true
+          fi
+
+          crates=()
+          if [[ "$cact_core" == "true" ]]; then crates+=('"cact-core"'); fi
+          if [[ "$whistle_engine" == "true" ]]; then crates+=('"whistle-engine"'); fi
+          if [[ "$needle_engine" == "true" ]]; then crates+=('"needle-engine"'); fi
+          if [[ "$tts_engine" == "true" ]]; then crates+=('"tts-engine"'); fi
+
+          if [[ "${#crates[@]}" -eq 0 ]]; then
+            echo "miri_crates=[]" >> "$GITHUB_OUTPUT"
+            echo "miri_run=false" >> "$GITHUB_OUTPUT"
+          else
+            IFS=,
+            echo "miri_crates=[${crates[*]}]" >> "$GITHUB_OUTPUT"
+            echo "miri_run=true" >> "$GITHUB_OUTPUT"
           fi
 
   fmt:
@@ -150,16 +216,15 @@ jobs:
         run: cargo test --doc --workspace
 
   miri:
-    name: Miri [${{ matrix.crate }} / AMD64]
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      startsWith(github.head_ref, 'release-please--')
+    name: Miri [${{ matrix.crate }} / ${{ needs.changes.outputs.miri_mode }} / AMD64]
+    needs: changes
+    if: needs.changes.outputs.miri_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        crate: [cact-core, whistle-engine, needle-engine, tts-engine]
+        crate: ${{ fromJson(needs.changes.outputs.miri_crates) }}
     env:
       RAYON_NUM_THREADS: "1"
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-deterministic-floats -Zmiri-ignore-leaks"
@@ -183,20 +248,25 @@ jobs:
           key: miri-${{ matrix.crate }}
       - name: Setup Miri sysroot
         run: cargo miri setup
-      - name: Run Miri on ${{ matrix.crate }}
+      - name: Run Miri on ${{ matrix.crate }} (${{ needs.changes.outputs.miri_mode }})
         shell: bash
         env:
           CRATE: ${{ matrix.crate }}
+          MIRI_MODE: ${{ needs.changes.outputs.miri_mode }}
         run: |
           set -euo pipefail
           ARGS=(-p "${CRATE}" --lib)
           if [[ "${CRATE}" == "tts-engine" ]]; then
-            ARGS+=(--test int8_simd)
+            ARGS+=(--test int8_simd --test unit_tests)
+          fi
+          if [[ "${MIRI_MODE}" == "fast" ]]; then
+            ARGS=(--profile miri "${ARGS[@]}")
           fi
           cargo miri nextest run --no-fail-fast "${ARGS[@]}"
 
   gitleaks:
     name: Gitleaks
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -230,6 +300,7 @@ jobs:
   image-amd64:
     name: Image [${{ matrix.variant }} / AMD64]
     needs: changes
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -253,6 +324,7 @@ jobs:
   image-arm64:
     name: Image [${{ matrix.variant }} / ARM64]
     needs: changes
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-26.04-arm
     strategy:
       fail-fast: false

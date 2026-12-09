@@ -1,0 +1,23 @@
+# Fast Miri profile targeting only tests that exercise `unsafe` code across the
+# four unsafe-code crates (cact-core, whistle-engine, needle-engine, tts-engine).
+#
+# Used on pull requests for affected crates; nightly scheduled runs and manual
+# `workflow_dispatch` runs omit `--profile miri` to execute the full Miri suite.
+[profile.miri]
+default-filter = """
+  (package(cact-core) & kind(lib) & (test(/^hada_1024::/) | test(/^kernels::/))) |
+  (package(whistle-engine) & kind(lib) & (
+    test(/^attn_simd::/) |
+    test(/^audio::/) |
+    test(/^(decoder|encoder)::tests::.*(self_attention_4q_int8|cross_attention_head_batch)/)
+  )) |
+  (package(needle-engine) & kind(lib) & test(/^kv_cache::/)) |
+  (package(tts-engine) & (
+    (kind(lib) & (
+      test(/^(conv1d_simd|convt_adain_simd|gemm_simd|kernels|simd_math|stft)::/) |
+      test(/^model::tests::linear_and_conv1d_int8_match_dequantized_fp32$/)
+    )) |
+    binary(int8_simd) |
+    (binary(unit_tests) & test(/^simd_dot_and_axpy_match_scalar$/))
+  ))
+"""
