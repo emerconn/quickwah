@@ -19,14 +19,6 @@ If you only run standalone Wyoming containers or prefer wiring Home Assistant ma
 - **TTS:** **Settings → Devices & services → + Add integration → Wyoming Protocol** → host + port `10200` → select `quickwah-tts` and a voice in your Assist pipeline.
 - **Agent:** Point any OpenAI-compatible conversation integration at `http://<host>:8080/v1` with model `quickwah-agent` (and your `QUICKWAH_AGENT_API_KEY` if set).
 
-### Health Check & Dry-Run Testing
-
-- **Health & version:** `GET http://<host>:8080/healthz` returns `{"status":"ok","version":"X.Y.Z"}` (no auth required).
-- **Safe dry-run testing:** Test tool calling directly against `quickwah-agent` without changing any Home Assistant devices:
-  ```bash
-  ./scripts/test_ha_assist.py --dry-run --agent-url http://127.0.0.1:8080
-  ```
-
 ## Built-in TTS Voices
 
 KittenTTS 2 ships 4 English voices (`QUICKWAH_TTS_VOICE` or selectable in your HA Assist pipeline):

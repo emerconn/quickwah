@@ -78,5 +78,5 @@ Full guides and technical specs live at **[emerconn.github.io/quickwah](https://
 - [Usage & Configuration](https://emerconn.github.io/quickwah/usage.html) — Tuning languages, voices, model depth, and environment variables.
 - [Home Assistant Integration](https://emerconn.github.io/quickwah/ha-llm-api.html) — Compact local tool-calling API and pipeline details.
 - [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Full latency, CPU, memory, and comparison benchmarks.
-- [Architecture & Specs](https://emerconn.github.io/quickwah/architecture.html) — Deep dives on [Whistle STT](https://emerconn.github.io/quickwah/whistle-spec.html), [Needle 3 Agent](https://emerconn.github.io/quickwah/needle-spec.html), and [KittenTTS 2](https://emerconn.github.io/quickwah/tts-spec.html).
+- [Development & Specs](https://emerconn.github.io/quickwah/development.html) — Architecture, workspace layout, and specs for [Whistle STT](https://emerconn.github.io/quickwah/whistle-spec.html), [Needle 3 Agent](https://emerconn.github.io/quickwah/needle-spec.html), and [KittenTTS 2](https://emerconn.github.io/quickwah/tts-spec.html).
 - [Changelog](https://emerconn.github.io/quickwah/changelog.html) — Release history.

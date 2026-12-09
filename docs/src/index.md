@@ -35,4 +35,4 @@ Deploy everything in one **All-in-One** container (`ghcr.io/emerconn/quickwah`, 
 - [Usage & Configuration](usage.md) — Connect to Home Assistant, choose voices/languages, and tune environment variables.
 - [Home Assistant Integration](ha-llm-api.md) — Compact `Quickwah` LLM API tools, setup wizard, and built-in updates.
 - [Benchmarks](benchmarks.md) — Full NAS (Celeron J4125) and Desktop (Ryzen 9 5950X) latency, CPU, and memory benchmarks.
-- [Architecture & Roadmap](architecture.md) — Workspace crate layout, wire protocols, and technical specifications.
+- [Development](development.md) — Architecture, workspace crate layout, testing helpers, and roadmap.
