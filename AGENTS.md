@@ -9,6 +9,7 @@ Pure-Rust local voice assistant suite for Home Assistant (`quickwah` all-in-one,
 - `crates/tts-engine`: Pure-Rust KittenTTS 2 (Pico / Nano) 24 kHz TTS inference engine (sync, network-free, no FFI).
 - `crates/wyoming`: Shared pure-Rust Wyoming TCP protocol & server helpers.
 - `crates/ha-client`: Shared Home Assistant WebSocket registry client (`rustls` only) and hybrid lexical/embedding shortlisting.
+- `crates/quickwah-stt`: Wyoming TCP STT server library powered by `whistle-engine`, `ha-client`, and `wyoming`.
 - `crates/quickwah-agent`: OpenAI-compatible `/v1/chat/completions` HA Conversation Agent library powered by `needle-engine` and `ha-client`.
 - `crates/quickwah-tts`: Wyoming TCP TTS server library powered by `tts-engine` and `wyoming`.
 - `crates/quickwah`: Feature-gated binary targets (`quickwah` [`all`, default], `quickwah-stt` [`stt`], `quickwah-agent` [`agent`], `quickwah-tts` [`tts`]).

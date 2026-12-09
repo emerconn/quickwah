@@ -10,7 +10,7 @@ use arc_swap::ArcSwap;
 use futures_util::{SinkExt, StreamExt};
 use ha_client::{HaClientConfig, HaRegistry};
 use quickwah::all_cli::{run_shared_ha_sync_loop, sync_shared_ha_once};
-use quickwah::ha_keywords::KeywordCompiler;
+use quickwah_stt::ha_keywords::KeywordCompiler;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;

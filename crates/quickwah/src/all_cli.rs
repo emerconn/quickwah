@@ -21,6 +21,10 @@ use quickwah_agent::{
     DEFAULT_CONFIRM_THRESHOLD, DEFAULT_MAX_TOOLS, DEFAULT_PREFIX_CACHE_CAPACITY, HARD_MAX_TOOLS,
     HttpServerState, NeedleBackend, run_http_server,
 };
+use quickwah_stt::{
+    KeywordCompiler, ServerState as SttServerState, ServerStreamConfig, WhistleTranscriber,
+    clean_and_dedupe_keywords, run_server as run_stt_server,
+};
 use quickwah_tts::{
     DEFAULT_CHUNK_SAMPLES, DEFAULT_MAX_CONCURRENT as DEFAULT_TTS_MAX_CONCURRENT,
     DEFAULT_MODEL_DIR as DEFAULT_TTS_MODEL_DIR, DEFAULT_SPEED as DEFAULT_TTS_SPEED,
@@ -36,14 +40,9 @@ use whistle_engine::{
 };
 use wyoming::parse_wyoming_uri;
 
-use crate::ha_keywords::{KeywordCompiler, clean_and_dedupe_keywords};
 use crate::runtime::{init_rayon, init_tracing, wait_for_shutdown_signal};
 use crate::stt_cli::{DEFAULT_STREAM_INTERVAL_MS, MIN_STREAM_INTERVAL_MS};
 use crate::tts_cli::parse_speed;
-use crate::wyoming::{
-    ServerState as SttServerState, ServerStreamConfig, WhistleTranscriber,
-    run_server as run_stt_server,
-};
 
 /// Default Wyoming STT bind URI in `quickwah`.
 pub const DEFAULT_STT_URI: &str = "tcp://0.0.0.0:10300";

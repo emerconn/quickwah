@@ -91,6 +91,7 @@ crates/
 ├── tts-engine/            # Pure-Rust KittenTTS 2 (Nano / Pico) TTS engine (sync, network-free)
 ├── wyoming/               # Shared pure-Rust Wyoming TCP protocol & server helpers
 ├── ha-client/             # Shared HA WebSocket client (entity/area/alias cache)
+├── quickwah-stt/          # Wyoming TCP STT server library
 ├── quickwah-agent/        # OpenAI-compatible /v1/chat/completions agent library
 ├── quickwah-tts/          # Wyoming TCP TTS server library
 └── quickwah/              # Feature-gated binary targets (`stt`, `agent`, `tts`, `all`)
