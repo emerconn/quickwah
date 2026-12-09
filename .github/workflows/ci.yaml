@@ -117,7 +117,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Install cargo-deny
         if: github.event_name != 'push'
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-deny
       - name: Check dependencies
@@ -160,7 +160,7 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: nextest
       - name: Cache Cargo
