@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.8.1](https://github.com/emerconn/quickwah/compare/v0.8.0...v0.8.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **agent:** resolve v0.8.0 Home Assistant agent reliability issues ([#208](https://github.com/emerconn/quickwah/issues/208)) ([c6594ae](https://github.com/emerconn/quickwah/commit/c6594ae3317fb4b0d79cacd8d86d87a6258ccb49))
+* **security:** use tempfile::NamedTempFile in tts-engine tests ([#206](https://github.com/emerconn/quickwah/issues/206)) ([7c1528c](https://github.com/emerconn/quickwah/commit/7c1528cf1e93c486dccf66c5ec69444169777326))
+
+
+### Refactoring
+
+* **quickwah-stt:** extract Wyoming STT server library from quickwah ([#204](https://github.com/emerconn/quickwah/issues/204)) ([faa708f](https://github.com/emerconn/quickwah/commit/faa708f9d1b24caad49d73cab593b3daf0b119bb))
+
+
+### CI
+
+* consolidate image variants into one job per arch ([#210](https://github.com/emerconn/quickwah/issues/210)) ([262aa10](https://github.com/emerconn/quickwah/commit/262aa1039fd8d2a1fd8a35ebcbe27a3629d8dcde))
+* move Miri to dedicated sharded nightly workflow ([#207](https://github.com/emerconn/quickwah/issues/207)) ([bbe3551](https://github.com/emerconn/quickwah/commit/bbe355187993a4b339364becf1cbc9a2ab9d8217))
+* warm caches on main and use cached musl builds for PR images ([#211](https://github.com/emerconn/quickwah/issues/211)) ([3436844](https://github.com/emerconn/quickwah/commit/34368446a41a553f38aa5b1e88a47c7df95e894c))
+
+
+### Chores
+
+* **deps:** update github actions ([#209](https://github.com/emerconn/quickwah/issues/209)) ([72fa66b](https://github.com/emerconn/quickwah/commit/72fa66b451437e129c6943c9b618250b029929c7))
+
 ## [0.8.0](https://github.com/emerconn/quickwah/compare/v0.7.2...v0.8.0) (2026-12-09)
 
 
