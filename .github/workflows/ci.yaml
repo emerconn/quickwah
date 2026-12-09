@@ -98,25 +98,8 @@ jobs:
             echo "python=false" >> "$GITHUB_OUTPUT"
           fi
 
-  fmt:
-    name: Format [rs]
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy [rs]
+  rust-lint:
+    name: Lint [rs]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -128,7 +111,18 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: clippy
+          components: rustfmt, clippy
+      - name: Check formatting
+        if: github.event_name != 'push'
+        run: cargo fmt --all -- --check
+      - name: Install cargo-deny
+        if: github.event_name != 'push'
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-deny
+      - name: Check dependencies
+        if: github.event_name != 'push'
+        run: cargo-deny check
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run Clippy (default features)
@@ -142,23 +136,6 @@ jobs:
           cargo check --locked -p quickwah --no-default-features --features agent --bin quickwah-agent
           cargo check --locked -p quickwah --no-default-features --features tts --bin quickwah-tts
           cargo check --locked -p quickwah --no-default-features --features all --bin quickwah
-
-  deny:
-    name: Cargo Deny [rs]
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
-        with:
-          tool: cargo-deny
-      - name: Check dependencies
-        run: cargo-deny check
 
   test:
     name: Test [rs / ${{ matrix.arch }}]
@@ -199,26 +176,6 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo test --doc --workspace
 
-  python-fmt:
-    name: Format [py]
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15"
-      - name: Install Ruff
-        run: python -m pip install --no-cache-dir ruff
-      - name: Check Python formatting
-        run: ruff format --check custom_components scripts tests
-
   python-lint:
     name: Lint [py]
     needs: changes
@@ -234,27 +191,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
-      - name: Install Ruff
-        run: python -m pip install --no-cache-dir ruff
+      - name: Install Ruff and Mypy
+        run: python -m pip install --no-cache-dir ruff mypy
+      - name: Check Python formatting
+        run: ruff format --check custom_components scripts tests
       - name: Lint Python
         run: ruff check custom_components scripts tests
-
-  python-typecheck:
-    name: Typecheck [py]
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15"
-      - name: Install Mypy
-        run: python -m pip install --no-cache-dir mypy
       - name: Type-check Python
         run: mypy custom_components scripts tests
