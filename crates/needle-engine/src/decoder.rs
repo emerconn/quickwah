@@ -57,10 +57,12 @@ pub struct GenerateOptions {
     /// (inside `<think>...</think>` and plain-text replies, never penalizing control/stop tokens)
     /// (default `1.0` = disabled, preserving exact greedy parity).
     pub think_repetition_penalty: f32,
-    /// When `true` and a [`crate::TokenGrammarMask`] is active, forces `<tool_call>` immediately
-    /// after `</think>` and terminates immediately upon `</tool_call>` so tool-calling turns never
-    /// drift into unconstrained plain-text repetition loops (default `false`, preserving exact
-    /// greedy parity). Refusals remain supported via `<tool_call>[]</tool_call>`.
+    /// When `true` and a [`crate::TokenGrammarMask`] is active, forces `\n<tool_call>` (matching
+    /// Needle 3's trained `</think>\n<tool_call>` wire format, or `<tool_call>` directly if the
+    /// tokenizer has no single `\n` token) immediately after `</think>` and terminates immediately
+    /// upon `</tool_call>` so tool-calling turns never drift into unconstrained plain-text
+    /// repetition loops (default `false`, preserving exact greedy parity). Refusals remain
+    /// supported via `<tool_call>[]</tool_call>`.
     pub force_tool_call_after_think: bool,
 }
 
