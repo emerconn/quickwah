@@ -3,7 +3,8 @@
 use rayon::prelude::*;
 
 use crate::attn_simd::{
-    axpy_f32_i8, axpy_f32_i8_4q, dot_i8_i8, dot_i8_i8_4q, quantize_symmetric_i8,
+    attn_scores_i8_1q, attn_scores_i8_4q, attn_weighted_sum_i8_1q, attn_weighted_sum_i8_4q,
+    quantize_symmetric_i8,
 };
 use crate::cact::{CactModel, TEXT_VOCAB_SIZE};
 use crate::encoder::CrossAttentionCache;
@@ -1075,7 +1076,6 @@ fn attend_self_causal(
     let v_stride = num_kv_heads * v_dim;
     let seq_len = pos + 1;
 
-    attn_out.fill(0.0);
     if group_rep == 4 {
         let q_group_stride = 4 * qk_dim;
         let out_group_stride = 4 * v_dim;
@@ -1093,16 +1093,20 @@ fn attend_self_causal(
                 q_scales[qs_base + 3] * attn_scale,
             ];
 
-            for t in 0..seq_len {
-                let k_off = t * k_stride + kh * qk_dim;
-                let k_head = &lcache.k[k_off..k_off + qk_dim];
-                let k_scale = lcache.k_scales[t * num_kv_heads + kh];
-                let dots = dot_i8_i8_4q(q4, k_head);
-                s0[t] = (dots[0] as f32) * (q_scale_attn[0] * k_scale);
-                s1[t] = (dots[1] as f32) * (q_scale_attn[1] * k_scale);
-                s2[t] = (dots[2] as f32) * (q_scale_attn[2] * k_scale);
-                s3[t] = (dots[3] as f32) * (q_scale_attn[3] * k_scale);
-            }
+            attn_scores_i8_4q(
+                q4,
+                q_scale_attn,
+                &lcache.k[kh * qk_dim..],
+                k_stride,
+                &lcache.k_scales[kh..],
+                num_kv_heads,
+                seq_len,
+                qk_dim,
+                s0,
+                s1,
+                s2,
+                s3,
+            );
 
             softmax_inplace(s0);
             softmax_inplace(s1);
@@ -1110,21 +1114,19 @@ fn attend_self_causal(
             softmax_inplace(s3);
 
             let out_group = &mut attn_out[kh * out_group_stride..(kh + 1) * out_group_stride];
-            for t in 0..seq_len {
-                let v_off = t * v_stride + kh * v_dim;
-                let v_head = &lcache.v[v_off..v_off + v_dim];
-                let v_scale = lcache.v_scales[t * num_kv_heads + kh];
-                axpy_f32_i8_4q(
-                    out_group,
-                    v_head,
-                    [
-                        s0[t] * v_scale,
-                        s1[t] * v_scale,
-                        s2[t] * v_scale,
-                        s3[t] * v_scale,
-                    ],
-                );
-            }
+            attn_weighted_sum_i8_4q(
+                out_group,
+                &lcache.v[kh * v_dim..],
+                v_stride,
+                &lcache.v_scales[kh..],
+                num_kv_heads,
+                s0,
+                s1,
+                s2,
+                s3,
+                seq_len,
+                v_dim,
+            );
         }
         return;
     }
@@ -1134,18 +1136,29 @@ fn attend_self_causal(
         let kh = qh / group_rep;
         let q_head = &q_i8[qh * qk_dim..(qh + 1) * qk_dim];
         let q_scale_attn = q_scales[qh] * attn_scale;
-        for (t, score) in sc.iter_mut().enumerate() {
-            let k_head = &lcache.k[t * k_stride + kh * qk_dim..t * k_stride + (kh + 1) * qk_dim];
-            let k_scale = lcache.k_scales[t * num_kv_heads + kh];
-            *score = (dot_i8_i8(q_head, k_head) as f32) * (q_scale_attn * k_scale);
-        }
+        attn_scores_i8_1q(
+            q_head,
+            q_scale_attn,
+            &lcache.k[kh * qk_dim..],
+            k_stride,
+            &lcache.k_scales[kh..],
+            num_kv_heads,
+            seq_len,
+            qk_dim,
+            sc,
+        );
         softmax_inplace(sc);
         let out_head = &mut attn_out[qh * v_dim..(qh + 1) * v_dim];
-        for (t, &w) in sc.iter().enumerate() {
-            let v_head = &lcache.v[t * v_stride + kh * v_dim..t * v_stride + (kh + 1) * v_dim];
-            let v_scale = lcache.v_scales[t * num_kv_heads + kh];
-            axpy_f32_i8(out_head, v_head, w * v_scale);
-        }
+        attn_weighted_sum_i8_1q(
+            out_head,
+            &lcache.v[kh * v_dim..],
+            v_stride,
+            &lcache.v_scales[kh..],
+            num_kv_heads,
+            sc,
+            seq_len,
+            v_dim,
+        );
     }
 }
 
@@ -1181,37 +1194,43 @@ fn run_cross_attention_head_batch(
         let (s0, rest) = head_scores[b_base * t_enc..(b_base + 4) * t_enc].split_at_mut(t_enc);
         let (s1, rest) = rest.split_at_mut(t_enc);
         let (s2, s3) = rest.split_at_mut(t_enc);
-        for (t, (k_frame, &k_scale)) in k_head_all
-            .chunks_exact(qk_dim)
-            .zip(k_scales_all.iter())
-            .enumerate()
-        {
-            let dots = dot_i8_i8_4q(q4, k_frame);
-            s0[t] = (dots[0] as f32) * (q_scale_attn[0] * k_scale);
-            s1[t] = (dots[1] as f32) * (q_scale_attn[1] * k_scale);
-            s2[t] = (dots[2] as f32) * (q_scale_attn[2] * k_scale);
-            s3[t] = (dots[3] as f32) * (q_scale_attn[3] * k_scale);
-        }
+        attn_scores_i8_4q(
+            q4,
+            q_scale_attn,
+            k_head_all,
+            qk_dim,
+            k_scales_all,
+            1,
+            t_enc,
+            qk_dim,
+            s0,
+            s1,
+            s2,
+            s3,
+        );
         b_base += 4;
     }
     for b in b_base..b_len {
         let q_head = &q_head_beams[b * qk_dim..(b + 1) * qk_dim];
         let q_scale_attn = q_scales_beams[b] * attn_scale;
         let sb = &mut head_scores[b * t_enc..(b + 1) * t_enc];
-        for (t, (k_frame, &k_scale)) in k_head_all
-            .chunks_exact(qk_dim)
-            .zip(k_scales_all.iter())
-            .enumerate()
-        {
-            sb[t] = (dot_i8_i8(q_head, k_frame) as f32) * (q_scale_attn * k_scale);
-        }
+        attn_scores_i8_1q(
+            q_head,
+            q_scale_attn,
+            k_head_all,
+            qk_dim,
+            k_scales_all,
+            1,
+            t_enc,
+            qk_dim,
+            sb,
+        );
     }
 
     for b in 0..b_len {
         softmax_inplace(&mut head_scores[b * t_enc..(b + 1) * t_enc]);
     }
 
-    head_out.fill(0.0);
     let mut b_base = 0usize;
     while b_base + 4 <= b_len {
         let out4 = &mut head_out[b_base * v_dim..(b_base + 4) * v_dim];
@@ -1219,34 +1238,25 @@ fn run_cross_attention_head_batch(
         let s1 = &head_scores[(b_base + 1) * t_enc..(b_base + 2) * t_enc];
         let s2 = &head_scores[(b_base + 2) * t_enc..(b_base + 3) * t_enc];
         let s3 = &head_scores[(b_base + 3) * t_enc..(b_base + 4) * t_enc];
-        for (t, (v_frame, &v_scale)) in v_head_all
-            .chunks_exact(v_dim)
-            .zip(v_scales_all.iter())
-            .enumerate()
-        {
-            axpy_f32_i8_4q(
-                out4,
-                v_frame,
-                [
-                    s0[t] * v_scale,
-                    s1[t] * v_scale,
-                    s2[t] * v_scale,
-                    s3[t] * v_scale,
-                ],
-            );
-        }
+        attn_weighted_sum_i8_4q(
+            out4,
+            v_head_all,
+            v_dim,
+            v_scales_all,
+            1,
+            s0,
+            s1,
+            s2,
+            s3,
+            t_enc,
+            v_dim,
+        );
         b_base += 4;
     }
     for b in b_base..b_len {
         let out_b = &mut head_out[b * v_dim..(b + 1) * v_dim];
         let sb = &head_scores[b * t_enc..(b + 1) * t_enc];
-        for (t, (v_frame, &v_scale)) in v_head_all
-            .chunks_exact(v_dim)
-            .zip(v_scales_all.iter())
-            .enumerate()
-        {
-            axpy_f32_i8(out_b, v_frame, sb[t] * v_scale);
-        }
+        attn_weighted_sum_i8_1q(out_b, v_head_all, v_dim, v_scales_all, 1, sb, t_enc, v_dim);
     }
 }
 
@@ -1555,31 +1565,41 @@ fn decoder_step_inner(
         let head_key_stride = t_enc * qk_dim;
         let head_val_stride = t_enc * v_dim;
 
-        ws.attn_out.fill(0.0);
-        for head in 0..num_heads {
-            let q_head = &ws.q_i8[head * qk_dim..(head + 1) * qk_dim];
-            let q_scale_attn = ws.q_scales[head] * attn_scale;
-            let k_base = head * head_key_stride;
-            let k_head_all = &cross_keys[k_base..k_base + head_key_stride];
-            let k_scales_head = &cross_key_scales[head * t_enc..(head + 1) * t_enc];
-            for (t, (k_frame, &k_scale)) in k_head_all
-                .chunks_exact(qk_dim)
-                .zip(k_scales_head.iter())
-                .enumerate()
-            {
-                ws.scores[t] = (dot_i8_i8(q_head, k_frame) as f32) * (q_scale_attn * k_scale);
-            }
-            softmax_inplace(&mut ws.scores[..t_enc]);
-            let out_head = &mut ws.attn_out[head * v_dim..(head + 1) * v_dim];
-            let v_base = head * head_val_stride;
-            let v_head_all = &cross_vals[v_base..v_base + head_val_stride];
-            let v_scales_head = &cross_val_scales[head * t_enc..(head + 1) * t_enc];
-            for ((&w, v_frame), &v_scale) in ws.scores[..t_enc]
-                .iter()
-                .zip(v_head_all.chunks_exact(v_dim))
-                .zip(v_scales_head.iter())
-            {
-                axpy_f32_i8(out_head, v_frame, w * v_scale);
+        if t_enc == 0 {
+            ws.attn_out.fill(0.0);
+        } else {
+            for head in 0..num_heads {
+                let q_head = &ws.q_i8[head * qk_dim..(head + 1) * qk_dim];
+                let q_scale_attn = ws.q_scales[head] * attn_scale;
+                let k_base = head * head_key_stride;
+                let k_head_all = &cross_keys[k_base..k_base + head_key_stride];
+                let k_scales_head = &cross_key_scales[head * t_enc..(head + 1) * t_enc];
+                attn_scores_i8_1q(
+                    q_head,
+                    q_scale_attn,
+                    k_head_all,
+                    qk_dim,
+                    k_scales_head,
+                    1,
+                    t_enc,
+                    qk_dim,
+                    &mut ws.scores[..t_enc],
+                );
+                softmax_inplace(&mut ws.scores[..t_enc]);
+                let out_head = &mut ws.attn_out[head * v_dim..(head + 1) * v_dim];
+                let v_base = head * head_val_stride;
+                let v_head_all = &cross_vals[v_base..v_base + head_val_stride];
+                let v_scales_head = &cross_val_scales[head * t_enc..(head + 1) * t_enc];
+                attn_weighted_sum_i8_1q(
+                    out_head,
+                    v_head_all,
+                    v_dim,
+                    v_scales_head,
+                    1,
+                    &ws.scores[..t_enc],
+                    t_enc,
+                    v_dim,
+                );
             }
         }
 
@@ -1769,6 +1789,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cross_attention_head_batch_matches_single_beam_bit_exact() {
         let num_heads = 8usize;
         let t_enc = 37usize;
@@ -1847,23 +1868,28 @@ mod tests {
                 for b in 0..b_len {
                     let q_head = &q_head_beams[b * qk_dim..(b + 1) * qk_dim];
                     let q_scale_attn = q_scales_beams[b] * attn_scale;
-                    for (t, (k_frame, &k_scale)) in k_head_all
-                        .chunks_exact(qk_dim)
-                        .zip(k_scales_all.iter())
-                        .enumerate()
-                    {
-                        ref_scores[t] =
-                            (dot_i8_i8(q_head, k_frame) as f32) * (q_scale_attn * k_scale);
-                    }
+                    attn_scores_i8_1q(
+                        q_head,
+                        q_scale_attn,
+                        k_head_all,
+                        qk_dim,
+                        k_scales_all,
+                        1,
+                        t_enc,
+                        qk_dim,
+                        &mut ref_scores,
+                    );
                     softmax_inplace(&mut ref_scores);
-                    ref_out.fill(0.0);
-                    for ((&w, v_frame), &v_scale) in ref_scores
-                        .iter()
-                        .zip(v_head_all.chunks_exact(v_dim))
-                        .zip(v_scales_all.iter())
-                    {
-                        axpy_f32_i8(&mut ref_out, v_frame, w * v_scale);
-                    }
+                    attn_weighted_sum_i8_1q(
+                        &mut ref_out,
+                        v_head_all,
+                        v_dim,
+                        v_scales_all,
+                        1,
+                        &ref_scores,
+                        t_enc,
+                        v_dim,
+                    );
                     let got = &head_out[b * v_dim..(b + 1) * v_dim];
                     for (i, (&g, &r)) in got.iter().zip(ref_out.iter()).enumerate() {
                         assert_eq!(

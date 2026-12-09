@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rayon::prelude::*;
 
 use crate::attn_simd::{
-    axpy_f32_i8, axpy_f32_i8_4q, dot_i8_i8, dot_i8_i8_4q, quantize_symmetric_i8,
+    attn_scores_i8_1q, attn_scores_i8_4q, attn_weighted_sum_i8_1q, attn_weighted_sum_i8_4q,
+    quantize_symmetric_i8,
 };
 use crate::audio::MEL_BINS;
 use crate::cact::{CactModel, QMat};
@@ -1034,7 +1035,6 @@ fn run_block_attn_and_pw1_batch(
 
     for b in 0..m {
         let t = t_base + b;
-        scratch.attn_out.fill(0.0);
         if group_rep == 4 {
             let q_group_stride = 4 * qk_dim;
             let out_group_stride = 4 * v_dim;
@@ -1053,16 +1053,20 @@ fn run_block_attn_and_pw1_batch(
                     q_scales_all[q_scale_base + 3] * attn_scale,
                 ];
 
-                for s in 0..t_enc {
-                    let k_off = s * k_stride + kh * qk_dim;
-                    let k_vec = &k_all[k_off..k_off + qk_dim];
-                    let k_scale = k_scales_all[s * num_kv_heads + kh];
-                    let dots = dot_i8_i8_4q(q4, k_vec);
-                    s0[s] = (dots[0] as f32) * (q_scale_attn[0] * k_scale);
-                    s1[s] = (dots[1] as f32) * (q_scale_attn[1] * k_scale);
-                    s2[s] = (dots[2] as f32) * (q_scale_attn[2] * k_scale);
-                    s3[s] = (dots[3] as f32) * (q_scale_attn[3] * k_scale);
-                }
+                attn_scores_i8_4q(
+                    q4,
+                    q_scale_attn,
+                    &k_all[kh * qk_dim..],
+                    k_stride,
+                    &k_scales_all[kh..],
+                    num_kv_heads,
+                    t_enc,
+                    qk_dim,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                );
 
                 softmax_inplace(s0);
                 softmax_inplace(s1);
@@ -1071,21 +1075,19 @@ fn run_block_attn_and_pw1_batch(
 
                 let out_group =
                     &mut scratch.attn_out[kh * out_group_stride..(kh + 1) * out_group_stride];
-                for s in 0..t_enc {
-                    let v_off = s * v_stride + kh * v_dim;
-                    let v_vec = &v_all[v_off..v_off + v_dim];
-                    let v_scale = v_scales_all[s * num_kv_heads + kh];
-                    axpy_f32_i8_4q(
-                        out_group,
-                        v_vec,
-                        [
-                            s0[s] * v_scale,
-                            s1[s] * v_scale,
-                            s2[s] * v_scale,
-                            s3[s] * v_scale,
-                        ],
-                    );
-                }
+                attn_weighted_sum_i8_4q(
+                    out_group,
+                    &v_all[kh * v_dim..],
+                    v_stride,
+                    &v_scales_all[kh..],
+                    num_kv_heads,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    t_enc,
+                    v_dim,
+                );
             }
         } else {
             let scores = &mut scratch.scores[..t_enc];
@@ -1093,20 +1095,30 @@ fn run_block_attn_and_pw1_batch(
                 let kh = qh / group_rep;
                 let q_vec = &q_all[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
                 let q_scale_attn = q_scales_all[t * num_heads + qh] * attn_scale;
-                for (s, score) in scores.iter_mut().enumerate() {
-                    let k_vec =
-                        &k_all[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
-                    let k_scale = k_scales_all[s * num_kv_heads + kh];
-                    *score = (dot_i8_i8(q_vec, k_vec) as f32) * (q_scale_attn * k_scale);
-                }
+                attn_scores_i8_1q(
+                    q_vec,
+                    q_scale_attn,
+                    &k_all[kh * qk_dim..],
+                    k_stride,
+                    &k_scales_all[kh..],
+                    num_kv_heads,
+                    t_enc,
+                    qk_dim,
+                    scores,
+                );
                 softmax_inplace(scores);
 
                 let out_head = &mut scratch.attn_out[qh * v_dim..(qh + 1) * v_dim];
-                for (s, &w) in scores.iter().enumerate() {
-                    let v_vec = &v_all[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
-                    let v_scale = v_scales_all[s * num_kv_heads + kh];
-                    axpy_f32_i8(out_head, v_vec, w * v_scale);
-                }
+                attn_weighted_sum_i8_1q(
+                    out_head,
+                    &v_all[kh * v_dim..],
+                    v_stride,
+                    &v_scales_all[kh..],
+                    num_kv_heads,
+                    scores,
+                    t_enc,
+                    v_dim,
+                );
             }
         }
 
@@ -1952,34 +1964,38 @@ mod tests {
                     q_scales[q_scale_base + 2] * attn_scale,
                     q_scales[q_scale_base + 3] * attn_scale,
                 ];
-                for s in 0..t_enc {
-                    let k_off = s * k_stride + kh * qk_dim;
-                    let k_scale = k_scales[s * num_kv_heads + kh];
-                    let dots = dot_i8_i8_4q(q4, &k_i8[k_off..k_off + qk_dim]);
-                    s0[s] = (dots[0] as f32) * (q_scale_attn[0] * k_scale);
-                    s1[s] = (dots[1] as f32) * (q_scale_attn[1] * k_scale);
-                    s2[s] = (dots[2] as f32) * (q_scale_attn[2] * k_scale);
-                    s3[s] = (dots[3] as f32) * (q_scale_attn[3] * k_scale);
-                }
+                attn_scores_i8_4q(
+                    q4,
+                    q_scale_attn,
+                    &k_i8[kh * qk_dim..],
+                    k_stride,
+                    &k_scales[kh..],
+                    num_kv_heads,
+                    t_enc,
+                    qk_dim,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                );
                 softmax_inplace(s0);
                 softmax_inplace(s1);
                 softmax_inplace(s2);
                 softmax_inplace(s3);
                 let out_group = &mut out_4q[kh * out_group_stride..(kh + 1) * out_group_stride];
-                for s in 0..t_enc {
-                    let v_off = s * v_stride + kh * v_dim;
-                    let v_scale = v_scales[s * num_kv_heads + kh];
-                    axpy_f32_i8_4q(
-                        out_group,
-                        &v_i8[v_off..v_off + v_dim],
-                        [
-                            s0[s] * v_scale,
-                            s1[s] * v_scale,
-                            s2[s] * v_scale,
-                            s3[s] * v_scale,
-                        ],
-                    );
-                }
+                attn_weighted_sum_i8_4q(
+                    out_group,
+                    &v_i8[kh * v_dim..],
+                    v_stride,
+                    &v_scales[kh..],
+                    num_kv_heads,
+                    s0,
+                    s1,
+                    s2,
+                    s3,
+                    t_enc,
+                    v_dim,
+                );
             }
 
             // Single-head int8 path (must be bit-exact with 4:1 GQA path)
@@ -1988,17 +2004,29 @@ mod tests {
                 let kh = qh / group_rep;
                 let q_vec = &q_i8[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
                 let q_scale_attn = q_scales[t * num_heads + qh] * attn_scale;
-                for (s, sc) in scores_1q.iter_mut().enumerate() {
-                    let k_vec = &k_i8[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
-                    *sc = (dot_i8_i8(q_vec, k_vec) as f32)
-                        * (q_scale_attn * k_scales[s * num_kv_heads + kh]);
-                }
+                attn_scores_i8_1q(
+                    q_vec,
+                    q_scale_attn,
+                    &k_i8[kh * qk_dim..],
+                    k_stride,
+                    &k_scales[kh..],
+                    num_kv_heads,
+                    t_enc,
+                    qk_dim,
+                    &mut scores_1q,
+                );
                 softmax_inplace(&mut scores_1q);
                 let oh = &mut out_1q[qh * v_dim..(qh + 1) * v_dim];
-                for (s, &w) in scores_1q.iter().enumerate() {
-                    let v_vec = &v_i8[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
-                    axpy_f32_i8(oh, v_vec, w * v_scales[s * num_kv_heads + kh]);
-                }
+                attn_weighted_sum_i8_1q(
+                    oh,
+                    &v_i8[kh * v_dim..],
+                    v_stride,
+                    &v_scales[kh..],
+                    num_kv_heads,
+                    &scores_1q,
+                    t_enc,
+                    v_dim,
+                );
             }
 
             for (i, (&a, &b)) in out_4q.iter().zip(out_1q.iter()).enumerate() {

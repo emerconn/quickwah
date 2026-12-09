@@ -441,9 +441,9 @@ pub struct AudioFeatures {
 }
 
 /// Minimum frame count at which STFT + mel extraction parallelizes across Rayon workers.
-const PARALLEL_FRAME_THRESHOLD: usize = 64;
-/// Frames processed per Rayon task.
-const PARALLEL_CHUNK_FRAMES: usize = 16;
+const PARALLEL_FRAME_THRESHOLD: usize = 256;
+/// Frames processed per Rayon task (~100 µs/chunk with SIMD radix-4 FFT + `ln_ps`).
+const PARALLEL_CHUNK_FRAMES: usize = 128;
 
 /// Non-zero FFT bin span and packed weight offset for one mel filterbank channel.
 #[derive(Debug, Clone, Copy)]
