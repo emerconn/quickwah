@@ -533,6 +533,9 @@ pub fn matvec(w: &[f32], bias: Option<&[f32]>, x: &[f32], out: &mut [f32]) {
 }
 
 /// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`, writing into `out[..m * n]`.
+///
+/// Uses a runtime-dispatched 4x8 register-tiled FP32 GEMM (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`,
+/// scalar fallback) with Rayon row-block parallelism for large batches.
 pub fn linear_batch_into(
     a: &[f32],
     m: usize,
@@ -542,28 +545,7 @@ pub fn linear_batch_into(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    let out = &mut out[..m * n];
-    let ops = m * n * k;
-    if ops >= 65_536 && m >= 4 {
-        out.par_chunks_mut(n)
-            .enumerate()
-            .for_each(|(row_idx, out_row)| {
-                let a_row = &a[row_idx * k..(row_idx + 1) * k];
-                for col in 0..n {
-                    let w_row = &w[col * k..(col + 1) * k];
-                    out_row[col] = dot_f32(a_row, w_row) + bias.map_or(0.0, |b| b[col]);
-                }
-            });
-    } else {
-        for row_idx in 0..m {
-            let a_row = &a[row_idx * k..(row_idx + 1) * k];
-            let out_row = &mut out[row_idx * n..(row_idx + 1) * n];
-            for col in 0..n {
-                let w_row = &w[col * k..(col + 1) * k];
-                out_row[col] = dot_f32(a_row, w_row) + bias.map_or(0.0, |b| b[col]);
-            }
-        }
-    }
+    crate::gemm_simd::linear_batch_gemm_into(a, m, k, w, n, bias, out);
 }
 
 /// Batched linear layer `C[M, N] = A[M, K] * B[N, K]^T + bias[N]`.
@@ -612,9 +594,9 @@ pub const fn conv_transpose1d_out_len(
 
 /// 1D convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`, writing into `output[..c_out * t_out]`.
 ///
-/// Uses zero-copy, 4-channel-unrolled SIMD AXPY for `stride == 1` (covering >95% of
-/// generator & decoder FLOPs) and direct SIMD loops for `stride > 1`.
-/// Returns `t_out`.
+/// Uses L1-time-tiled (`T_tile = 256`) 4-output-channel × 8/16-frame runtime-dispatched SIMD
+/// microkernels (`AVX2+FMA`, `SSE4.1`, `ARM64 NEON`, scalar fallback) so `[C_in, T_tile]` stays
+/// hot in L1d cache across output channels. Returns `t_out`.
 #[allow(clippy::too_many_arguments)]
 pub fn conv1d_into(
     input: &[f32],
@@ -629,84 +611,19 @@ pub fn conv1d_into(
     dilation: usize,
     output: &mut [f32],
 ) -> usize {
-    let t_out = conv1d_out_len(t_in, kernel_size, stride, padding, dilation);
-    let output = &mut output[..c_out * t_out];
-
-    let work = c_out * c_in * kernel_size * t_out;
-    let use_par = work >= 32_768 && c_out >= 8;
-
-    let compute_channel = |co: usize, out_ch: &mut [f32]| {
-        if let Some(b) = bias {
-            out_ch.fill(b[co]);
-        } else {
-            out_ch.fill(0.0);
-        }
-        let w_co = &weight[co * c_in * kernel_size..(co + 1) * c_in * kernel_size];
-
-        if stride == 1 {
-            for k in 0..kernel_size {
-                let k_off = k * dilation;
-                // Valid t_out satisfies: 0 <= t_out + k_off - padding < t_in
-                let t_start = padding.saturating_sub(k_off);
-                let t_end = (t_in + padding).saturating_sub(k_off).min(t_out);
-                if t_start >= t_end {
-                    continue;
-                }
-                let in_start = t_start + k_off - padding;
-                let span = t_end - t_start;
-                let dst = &mut out_ch[t_start..t_end];
-
-                let mut ci = 0usize;
-                while ci + 4 <= c_in {
-                    let w0 = w_co[ci * kernel_size + k];
-                    let w1 = w_co[(ci + 1) * kernel_size + k];
-                    let w2 = w_co[(ci + 2) * kernel_size + k];
-                    let w3 = w_co[(ci + 3) * kernel_size + k];
-                    let s0 = &input[ci * t_in + in_start..ci * t_in + in_start + span];
-                    let s1 = &input[(ci + 1) * t_in + in_start..(ci + 1) * t_in + in_start + span];
-                    let s2 = &input[(ci + 2) * t_in + in_start..(ci + 2) * t_in + in_start + span];
-                    let s3 = &input[(ci + 3) * t_in + in_start..(ci + 3) * t_in + in_start + span];
-                    axpy4_f32(dst, s0, w0, s1, w1, s2, w2, s3, w3);
-                    ci += 4;
-                }
-                while ci < c_in {
-                    let w = w_co[ci * kernel_size + k];
-                    let src = &input[ci * t_in + in_start..ci * t_in + in_start + span];
-                    axpy_f32(dst, src, w);
-                    ci += 1;
-                }
-            }
-        } else {
-            for ci in 0..c_in {
-                let in_ch = &input[ci * t_in..(ci + 1) * t_in];
-                let w_ci = &w_co[ci * kernel_size..(ci + 1) * kernel_size];
-                for (t, out_val) in out_ch.iter_mut().enumerate() {
-                    let base = (t * stride) as isize - padding as isize;
-                    let mut sum = 0.0f32;
-                    for (k, &wk) in w_ci.iter().enumerate() {
-                        let idx = base + (k * dilation) as isize;
-                        if idx >= 0 && (idx as usize) < t_in {
-                            sum += wk * in_ch[idx as usize];
-                        }
-                    }
-                    *out_val += sum;
-                }
-            }
-        }
-    };
-
-    if use_par {
-        output
-            .par_chunks_mut(t_out)
-            .enumerate()
-            .for_each(|(co, out_ch)| compute_channel(co, out_ch));
-    } else {
-        for (co, out_ch) in output.chunks_mut(t_out).enumerate() {
-            compute_channel(co, out_ch);
-        }
-    }
-
-    t_out
+    crate::conv1d_simd::conv1d_into(
+        input,
+        c_in,
+        t_in,
+        weight,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        output,
+    )
 }
 
 /// 1D convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`.
@@ -748,7 +665,8 @@ pub fn conv1d(
 /// 1D transposed convolution on channel-first `[C_in, T_in]` -> `[C_out, T_out]`,
 /// writing into `output[..c_out * t_out]`.
 ///
-/// Supports `groups == 1` (standard) and `groups == c_in` (depthwise, e.g. `AdainResBlk1d.pool`).
+/// Supports `groups == 1` (standard), `groups == c_in` (depthwise, e.g. `AdainResBlk1d.pool`),
+/// and general grouped transposed convolutions.
 /// Weight layout matches `PyTorch`: `[C_in, C_out / groups, K]`.
 /// Returns `t_out`.
 #[allow(clippy::too_many_arguments)]
@@ -767,78 +685,22 @@ pub fn conv_transpose1d_into(
     output: &mut [f32],
 ) -> usize {
     let t_out = conv_transpose1d_out_len(t_in, kernel_size, stride, padding, output_padding);
-    let output = &mut output[..c_out * t_out];
-
-    if groups == c_in && c_in == c_out {
-        // Depthwise ConvTranspose1d (e.g. AdainResBlk1d.pool)
-        output
-            .par_chunks_mut(t_out)
-            .enumerate()
-            .for_each(|(c, out_ch)| {
-                if let Some(b) = bias {
-                    out_ch.fill(b[c]);
-                } else {
-                    out_ch.fill(0.0);
-                }
-                let in_ch = &input[c * t_in..(c + 1) * t_in];
-                let w_c = &weight[c * kernel_size..(c + 1) * kernel_size];
-                for (ti, &x) in in_ch.iter().enumerate() {
-                    let base = (ti * stride) as isize - padding as isize;
-                    for (k, &wk) in w_c.iter().enumerate() {
-                        let to = base + k as isize;
-                        if to >= 0 && (to as usize) < t_out {
-                            out_ch[to as usize] += x * wk;
-                        }
-                    }
-                }
-            });
-        return t_out;
-    }
-
-    debug_assert_eq!(groups, 1);
-    let work = c_out * c_in * kernel_size * t_in;
-    let use_par = work >= 32_768 && c_out >= 8;
-
-    let compute_co = |co: usize, out_ch: &mut [f32]| {
-        if let Some(b) = bias {
-            out_ch.fill(b[co]);
-        } else {
-            out_ch.fill(0.0);
-        }
-        // Group by k so inner loop over ti writes strided with good cache locality on input[ci]
-        for ci in 0..c_in {
-            let in_ch = &input[ci * t_in..(ci + 1) * t_in];
-            let w_base = (ci * c_out + co) * kernel_size;
-            let w_slice = &weight[w_base..w_base + kernel_size];
-            for (ti, &x) in in_ch.iter().enumerate() {
-                let base = (ti * stride) as isize - padding as isize;
-                if base >= 0 && (base as usize) + kernel_size <= t_out {
-                    let b = base as usize;
-                    let dst = &mut out_ch[b..b + kernel_size];
-                    axpy_f32(dst, w_slice, x);
-                } else {
-                    for (k, &wk) in w_slice.iter().enumerate() {
-                        let to = base + k as isize;
-                        if to >= 0 && (to as usize) < t_out {
-                            out_ch[to as usize] += x * wk;
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    if use_par {
-        output
-            .par_chunks_mut(t_out)
-            .enumerate()
-            .for_each(|(co, out_ch)| compute_co(co, out_ch));
-    } else {
-        for (co, out_ch) in output.chunks_mut(t_out).enumerate() {
-            compute_co(co, out_ch);
-        }
-    }
-
+    let backend = crate::convt_adain_simd::detect_backend();
+    crate::convt_adain_simd::conv_transpose1d_with_backend(
+        backend,
+        input,
+        c_in,
+        t_in,
+        weight,
+        bias,
+        c_out,
+        kernel_size,
+        stride,
+        padding,
+        groups,
+        t_out,
+        output,
+    );
     t_out
 }
 
@@ -1036,6 +898,18 @@ pub fn layer_norm_inplace(
     }
 }
 
+/// Channel-first `LayerNorm` over `channels` (`H`) for `[H, T]` without transposing.
+pub fn layer_norm_channel_first_inplace(
+    x: &mut [f32],
+    channels: usize,
+    t: usize,
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    eps: f32,
+) {
+    crate::gemm_simd::layer_norm_channel_first_inplace(x, channels, t, weight, bias, eps);
+}
+
 /// Channel-first `AdaIN1d`: `InstanceNorm1d(eps=1e-5)` (optional affine `norm_w`/`norm_b`)
 /// followed by `(1 + gamma) * y + beta` where `(gamma, beta) = split(fc(style))`,
 /// writing into `out[..c * t]` using `gb_scratch[..2 * c]`.
@@ -1056,32 +930,10 @@ pub fn adain1d_into(
     matvec(fc_w, Some(fc_b), style, gb);
     let (gamma, beta) = gb.split_at(c);
 
-    let inv_t = 1.0 / (t as f64);
-    for ch in 0..c {
-        let src = &x[ch * t..(ch + 1) * t];
-        let dst = &mut out[ch * t..(ch + 1) * t];
-        let mean: f64 = src.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_t;
-        let var: f64 = src
-            .iter()
-            .map(|&v| {
-                let d = f64::from(v) - mean;
-                d * d
-            })
-            .sum::<f64>()
-            * inv_t;
-        let inv_std = (1.0 / (var + 1e-5_f64).sqrt()) as f32;
-        let mean_f32 = mean as f32;
-        let g = 1.0 + gamma[ch];
-        let b = beta[ch];
-        let nw = norm_w.map_or(1.0, |w| w[ch]);
-        let nb = norm_b.map_or(0.0, |bb| bb[ch]);
-        // Combined affine: g * (nw * (v - mean) * inv_std + nb) + b
-        let scale = g * nw * inv_std;
-        let shift = g * nb + b;
-        for (d, &v) in dst.iter_mut().zip(src.iter()) {
-            *d = (v - mean_f32) * scale + shift;
-        }
-    }
+    let backend = crate::convt_adain_simd::detect_backend();
+    crate::convt_adain_simd::adain1d_rows_into_with_backend(
+        backend, x, c, t, gamma, beta, norm_w, norm_b, out,
+    );
 }
 
 /// In-place channel-first `AdaIN1d`: `InstanceNorm1d(eps=1e-5)` (optional affine `norm_w`/`norm_b`)
@@ -1103,31 +955,10 @@ pub fn adain1d_inplace(
     matvec(fc_w, Some(fc_b), style, gb);
     let (gamma, beta) = gb.split_at(c);
 
-    let inv_t = 1.0 / (t as f64);
-    for ch in 0..c {
-        let row = &mut x[ch * t..(ch + 1) * t];
-        let mean: f64 = row.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_t;
-        let var: f64 = row
-            .iter()
-            .map(|&v| {
-                let d = f64::from(v) - mean;
-                d * d
-            })
-            .sum::<f64>()
-            * inv_t;
-        let inv_std = (1.0 / (var + 1e-5_f64).sqrt()) as f32;
-        let mean_f32 = mean as f32;
-        let g = 1.0 + gamma[ch];
-        let b = beta[ch];
-        let nw = norm_w.map_or(1.0, |w| w[ch]);
-        let nb = norm_b.map_or(0.0, |bb| bb[ch]);
-        // Combined affine: g * (nw * (v - mean) * inv_std + nb) + b
-        let scale = g * nw * inv_std;
-        let shift = g * nb + b;
-        for v in row.iter_mut() {
-            *v = (*v - mean_f32) * scale + shift;
-        }
-    }
+    let backend = crate::convt_adain_simd::detect_backend();
+    crate::convt_adain_simd::adain1d_rows_inplace_with_backend(
+        backend, x, c, t, gamma, beta, norm_w, norm_b,
+    );
 }
 
 /// Channel-first `AdaIN1d`: `InstanceNorm1d(eps=1e-5)` (optional affine `norm_w`/`norm_b`)
