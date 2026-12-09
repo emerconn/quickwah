@@ -413,7 +413,15 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if tts_voices:
             voice_options = [
-                SelectOptionDict(value=vid, label=vname) for vid, vname in tts_voices
+                SelectOptionDict(
+                    value=vid,
+                    label=(
+                        vname
+                        if vid.lower() in vname.lower()
+                        else f"{vid} — {vname}"
+                    ),
+                )
+                for vid, vname in tts_voices
             ]
             schema_dict[probatio.Optional(CONF_TTS_VOICE, default=default_voice)] = (
                 SelectSelector(

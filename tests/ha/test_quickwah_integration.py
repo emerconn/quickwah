@@ -96,6 +96,11 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             self.tool_name = tool_name
             self.tool_args = tool_args or {}
 
+    class FakeToolResult:
+        def __init__(self, data: dict[str, Any], error: bool = False) -> None:
+            self.data = data
+            self.error = error
+
     class FakeAPI:
         def __init__(self, hass: Any, id: str, name: str) -> None:  # noqa: A002
             self.hass = hass
@@ -276,6 +281,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     ha_llm.Tool = FakeTool  # type: ignore[attr-defined]
     ha_llm.ToolAnnotations = FakeToolAnnotations  # type: ignore[attr-defined]
     ha_llm.ToolInput = FakeToolInput  # type: ignore[attr-defined]
+    ha_llm.ToolResult = FakeToolResult  # type: ignore[attr-defined]
     ha_llm.async_register_api = fake_register_api  # type: ignore[attr-defined]
     ha_llm.async_get_apis = fake_get_apis  # type: ignore[attr-defined]
 
@@ -404,6 +410,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "AssistantContent": FakeAssistantContent,
         "ToolResultContent": FakeToolResultContent,
         "ToolInput": FakeToolInput,
+        "ToolResult": FakeToolResult,
         "session": session,
         "updated_pipelines": updated_pipelines,
     }
@@ -891,14 +898,104 @@ def test_options_flow_updates_agent_options(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_llm_api_enum_and_speech_invariants(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify small-model enum caps and speech payload helper in llm_api.py."""
-    _install_ha_stubs(monkeypatch)
+    """Verify small-model enum caps and ToolResult helpers in llm_api.py."""
+    stubs = _install_ha_stubs(monkeypatch)
     llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
 
     assert llm_mod.MAX_ENUM_ITEMS == 12
     assert len(llm_mod.COLOR_SERVICE_DATA) <= llm_mod.MAX_ENUM_ITEMS
     assert len(llm_mod.DEFAULT_HVAC_MODES) <= llm_mod.MAX_ENUM_ITEMS
-    assert llm_mod._speech("Done.") == {
+
+    ok = llm_mod._speech("Done.")
+    assert isinstance(ok, stubs["ToolResult"])
+    assert ok.error is False
+    assert ok.data == {
         "result": "Done.",
         "speech": {"plain": {"speech": "Done."}},
     }
+
+    err = llm_mod._error("Unknown target")
+    assert isinstance(err, stubs["ToolResult"])
+    assert err.error is True
+    assert err.data == {"error": "Unknown target"}
+
+
+def test_pipeline_entity_labels_deduplicated_and_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify STT/TTS dropdowns show clean names and only append entity_id on duplicates."""
+    _install_ha_stubs(monkeypatch)
+    pipe_mod = importlib.import_module("custom_components.quickwah.pipeline")
+
+    hass = _make_fake_hass(
+        states={
+            "stt": [
+                types.SimpleNamespace(
+                    entity_id="stt.quickwah_stt",
+                    attributes={"friendly_name": "quickwah-stt"},
+                ),
+            ],
+            "tts": [
+                types.SimpleNamespace(
+                    entity_id="tts.piper_1",
+                    attributes={"friendly_name": "Piper"},
+                ),
+                types.SimpleNamespace(
+                    entity_id="tts.piper_2",
+                    attributes={"friendly_name": "Piper"},
+                ),
+                types.SimpleNamespace(
+                    entity_id="tts.quickwah_tts",
+                    attributes={"friendly_name": "quickwah-tts"},
+                ),
+            ],
+        }
+    )
+
+    assert pipe_mod.list_stt_entities(hass) == [("stt.quickwah_stt", "quickwah-stt")]
+    assert pipe_mod.list_tts_entities(hass) == [
+        ("tts.piper_1", "Piper (tts.piper_1)"),
+        ("tts.piper_2", "Piper (tts.piper_2)"),
+        ("tts.quickwah_tts", "quickwah-tts"),
+    ]
+
+
+def test_pipeline_step_prefixes_voice_name_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Step 3 voice dropdown prepends voice_id unless already present in label."""
+    _install_ha_stubs(monkeypatch)
+    cf_mod = importlib.import_module("custom_components.quickwah.config_flow")
+
+    monkeypatch.setattr(
+        cf_mod,
+        "list_tts_voices",
+        lambda hass, eid, lang="en": [
+            ("Eleanor", "Eleanor — Somber historian (female)"),
+            ("Otis", "Rumbling blues musician (male)"),
+        ],
+    )
+
+    flow = cf_mod.QuickwahConfigFlow()
+    flow.hass = _make_fake_hass(
+        states={
+            "tts": [
+                types.SimpleNamespace(
+                    entity_id="tts.quickwah_tts",
+                    attributes={"friendly_name": "quickwah-tts"},
+                )
+            ]
+        }
+    )
+    res = asyncio.run(flow.async_step_pipeline(None))
+    voice_selector = res["data_schema"]["tts_voice"]
+    assert voice_selector["options"] == [
+        {"value": "Eleanor", "label": "Eleanor — Somber historian (female)"},
+        {"value": "Otis", "label": "Otis — Rumbling blues musician (male)"},
+    ]
+
+
+def test_brand_assets_transparent_marks_no_wide_logo() -> None:
+    """Verify brand/ uses transparent light/dark icon marks without the wide banner logo."""
+    brand_dir = COMPONENT_DIR / "brand"
+    assert (brand_dir / "icon.png").is_file()
+    assert (brand_dir / "icon@2x.png").is_file()
+    assert (brand_dir / "dark_icon.png").is_file()
+    assert (brand_dir / "dark_icon@2x.png").is_file()
+    assert not (brand_dir / "logo.png").exists()

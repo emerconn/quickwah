@@ -31,24 +31,35 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _list_domain_entities(hass: HomeAssistant, domain: str) -> list[tuple[str, str]]:
-    """Return sorted (entity_id, display_name) pairs for a domain."""
-    items: list[tuple[str, str]] = []
+    """Return sorted (entity_id, display_name) pairs for a domain.
+
+    Shows the entity's name cleanly without repeating the entity_id, appending
+    ``(entity_id)`` only when two entities share the exact same display name.
+    """
+    raw_items: list[tuple[str, str]] = []
     seen: set[str] = set()
 
     for state in hass.states.async_all(domain):
         eid = state.entity_id
         seen.add(eid)
         label = str(state.attributes.get("friendly_name") or eid)
-        items.append((eid, f"{label} ({eid})"))
+        raw_items.append((eid, label))
 
     ent_reg = er.async_get(hass)
     for entry in ent_reg.entities.values():
         if entry.domain == domain and entry.entity_id not in seen and not entry.disabled:
             label = entry.name or entry.original_name or entry.entity_id
-            items.append((entry.entity_id, f"{label} ({entry.entity_id})"))
+            raw_items.append((entry.entity_id, label))
 
-    items.sort(key=lambda pair: pair[0])
-    return items
+    raw_items.sort(key=lambda pair: pair[0])
+    counts: dict[str, int] = {}
+    for _, label in raw_items:
+        counts[label] = counts.get(label, 0) + 1
+
+    return [
+        (eid, f"{label} ({eid})" if counts[label] > 1 else label)
+        for eid, label in raw_items
+    ]
 
 
 def list_stt_entities(hass: HomeAssistant) -> list[tuple[str, str]]:

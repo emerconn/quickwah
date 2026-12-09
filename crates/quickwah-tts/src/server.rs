@@ -193,6 +193,30 @@ impl ServerState {
     }
 }
 
+/// Formats a Wyoming TTS voice description so UI dropdowns display the voice name
+/// alongside a clean summary (e.g. `Edith — Elderly grandmother (female)`).
+fn format_voice_description(name: &str, raw_description: &str) -> String {
+    let trimmed = raw_description.trim();
+    if trimmed.is_empty() {
+        return format!("{name} English voice");
+    }
+
+    let cleaned = match (name.to_ascii_lowercase().as_str(), trimmed) {
+        ("frank", s) => s.replace(" gravelly ", " "),
+        ("edith", s) => s.replace(" soft ", " "),
+        _ => trimmed.to_owned(),
+    };
+
+    if cleaned
+        .to_ascii_lowercase()
+        .starts_with(&name.to_ascii_lowercase())
+    {
+        cleaned
+    } else {
+        format!("{name} — {cleaned}")
+    }
+}
+
 /// Builds the Wyoming [`Info`] descriptor advertising the loaded `KittenTTS` 2 model and voices.
 #[must_use]
 pub fn build_tts_info(synth: &dyn Synthesizer) -> Info {
@@ -211,11 +235,7 @@ pub fn build_tts_info(synth: &dyn Synthesizer) -> Info {
             } else {
                 meta.name.clone()
             };
-            let description = if meta.description.is_empty() {
-                format!("{name} English voice")
-            } else {
-                meta.description.clone()
-            };
+            let description = format_voice_description(&name, &meta.description);
             TtsVoice {
                 name,
                 description,
@@ -591,7 +611,17 @@ mod tests {
                 VoiceMeta {
                     key: "eleanor".to_owned(),
                     name: "Eleanor".to_owned(),
-                    description: "Warm female voice".to_owned(),
+                    description: "Somber historian (female)".to_owned(),
+                },
+                VoiceMeta {
+                    key: "edith".to_owned(),
+                    name: "Edith".to_owned(),
+                    description: "Elderly grandmother soft (female)".to_owned(),
+                },
+                VoiceMeta {
+                    key: "frank".to_owned(),
+                    name: "Frank".to_owned(),
+                    description: "Grizzled war veteran gravelly (male)".to_owned(),
                 },
                 VoiceMeta {
                     key: "otis".to_owned(),
@@ -611,13 +641,26 @@ mod tests {
         assert_eq!(prog.attribution.url, KITTEN_ATTRIBUTION_URL);
         assert!(prog.description.contains("Kitten TTS 2 Pico"));
         assert!(prog.description.contains("Apache-2.0"));
-        assert_eq!(prog.voices.len(), 2);
+        assert_eq!(prog.voices.len(), 4);
         assert_eq!(prog.voices[0].name, "Eleanor");
-        assert_eq!(prog.voices[0].description, "Warm female voice");
+        assert_eq!(
+            prog.voices[0].description,
+            "Eleanor — Somber historian (female)"
+        );
         assert_eq!(prog.voices[0].languages, vec!["en"]);
         assert!(prog.voices[0].installed);
-        assert_eq!(prog.voices[1].name, "Otis");
-        assert_eq!(prog.voices[1].description, "Otis English voice");
+        assert_eq!(prog.voices[1].name, "Edith");
+        assert_eq!(
+            prog.voices[1].description,
+            "Edith — Elderly grandmother (female)"
+        );
+        assert_eq!(prog.voices[2].name, "Frank");
+        assert_eq!(
+            prog.voices[2].description,
+            "Frank — Grizzled war veteran (male)"
+        );
+        assert_eq!(prog.voices[3].name, "Otis");
+        assert_eq!(prog.voices[3].description, "Otis English voice");
     }
 
     #[test]
