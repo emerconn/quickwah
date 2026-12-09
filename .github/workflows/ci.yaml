@@ -182,47 +182,107 @@ jobs:
         run: cargo-deny check
 
   image-amd64:
-    name: Image [${{ matrix.variant }} / AMD64]
+    name: Image [AMD64]
     needs: changes
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [stt, agent, tts, all]
     steps:
       - name: Checkout
         if: needs.changes.outputs.docker == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Build & smoke test image
+      - name: Set up Buildx
+        if: needs.changes.outputs.docker == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build & smoke test image [all]
         if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
           arch: amd64
           platform: linux/amd64
-          variant: ${{ matrix.variant }}
-          target: ${{ matrix.variant }}
+          variant: all
+          target: all
+          setup-buildx: "false"
+      - name: Build & smoke test image [stt]
+        if: needs.changes.outputs.docker == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: stt
+          target: stt
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [agent]
+        if: needs.changes.outputs.docker == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: agent
+          target: agent
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [tts]
+        if: needs.changes.outputs.docker == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: tts
+          target: tts
+          setup-buildx: "false"
+          use-gha-cache: "false"
 
   image-arm64:
-    name: Image [${{ matrix.variant }} / ARM64]
+    name: Image [ARM64]
     needs: changes
     runs-on: ubuntu-26.04-arm
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [stt, agent, tts, all]
     steps:
       - name: Checkout
         if: needs.changes.outputs.docker == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Build & smoke test image
+      - name: Set up Buildx
+        if: needs.changes.outputs.docker == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build & smoke test image [all]
         if: needs.changes.outputs.docker == 'true'
         uses: $/.github/actions/image
         with:
           arch: arm64
           platform: linux/arm64
-          variant: ${{ matrix.variant }}
-          target: ${{ matrix.variant }}
+          variant: all
+          target: all
+          setup-buildx: "false"
+      - name: Build & smoke test image [stt]
+        if: needs.changes.outputs.docker == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: stt
+          target: stt
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [agent]
+        if: needs.changes.outputs.docker == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: agent
+          target: agent
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [tts]
+        if: needs.changes.outputs.docker == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: tts
+          target: tts
+          setup-buildx: "false"
+          use-gha-cache: "false"

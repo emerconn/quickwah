@@ -24,11 +24,20 @@ inputs:
     description: GitHub Actions BuildKit cache scope
     required: false
     default: ""
+  setup-buildx:
+    description: Whether to run docker/setup-buildx-action (set to false when sharing a builder across steps)
+    required: false
+    default: "true"
+  use-gha-cache:
+    description: Whether to import/export GitHub Actions BuildKit cache
+    required: false
+    default: "true"
 
 runs:
   using: composite
   steps:
     - name: Set up Buildx
+      if: inputs.setup-buildx == 'true'
       uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
     - name: Build image
@@ -40,8 +49,8 @@ runs:
         build-args: ${{ inputs.prebuilt-bin != '' && format('PREBUILT_BIN={0}', inputs.prebuilt-bin) || '' }}
         load: true
         tags: ${{ inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch) }}
-        cache-from: type=gha,scope=${{ inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch) }}
-        cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch) }}
+        cache-from: ${{ inputs.use-gha-cache == 'true' && format('type=gha,scope={0}', inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch)) || '' }}
+        cache-to: ${{ inputs.use-gha-cache == 'true' && format('type=gha,mode=max,scope={0}', inputs.cache-scope || format('ci-docker-{0}-{1}', inputs.variant, inputs.arch)) || '' }}
 
     - name: Smoke test container
       shell: bash
