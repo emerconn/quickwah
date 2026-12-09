@@ -671,6 +671,13 @@ async fn entity_context_preserves_prefix_cache_and_caches_tool_embeddings() {
         backend
             .inner
             .last_request()
+            .prefix_text
+            .contains("<context>")
+    );
+    assert!(
+        !backend
+            .inner
+            .last_request()
             .turn_suffix
             .contains("<context>")
     );
@@ -839,9 +846,25 @@ async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache() {
     let last = backend.last_request();
     assert!(!last.prefix_text.contains("Current time is"));
     assert!(!last.prefix_text.contains("Static Context:"));
-    assert!(last.turn_suffix.contains("Current time is 17:14:05"));
-    assert!(last.turn_suffix.contains("<context>"));
-    assert!(last.turn_suffix.contains("Living Room Vacuum"));
+    assert!(!last.turn_suffix.contains("Current time is"));
+    assert!(last.prefix_text.contains("<context>"));
+    assert!(last.prefix_text.contains("Living Room Vacuum"));
+    assert!(!last.turn_suffix.contains("<context>"));
+
+    // Time-related utterances include the live clock in the `system` turn (never in `turn_suffix`).
+    let time_turn = json!({
+        "model": "needle3",
+        "messages": [
+            {"role": "system", "content": make_ha_system("17:15:30")},
+            {"role": "user", "content": "what time is it today"}
+        ],
+        "tools": ha_assist_tools()
+    });
+    let (s3, _, _) = post_chat(addr, &time_turn, None).await;
+    assert_eq!(s3, 200);
+    let time_req = backend.last_request();
+    assert!(time_req.prefix_text.contains("Current time is 17:15:30"));
+    assert!(!time_req.turn_suffix.contains("Current time is"));
 
     let _ = shutdown.send(true);
 }
@@ -1015,8 +1038,9 @@ async fn ha_registry_shares_precomputed_entity_summaries_and_shortlists_zero_clo
     .await;
     assert_eq!(s1, 200);
     let req1 = backend.last_request();
-    assert!(req1.turn_suffix.contains("<context>"));
-    assert!(req1.turn_suffix.contains("Kitchen Pendant (Kitchen)"));
+    assert!(req1.prefix_text.contains("<context>"));
+    assert!(req1.prefix_text.contains("Kitchen Pendant"));
+    assert!(!req1.turn_suffix.contains("<context>"));
 
     // Hot-swap the HaRegistry snapshot and verify the next turn sees updated entities
     // while still hitting the static prefix KV cache.
@@ -1048,8 +1072,25 @@ async fn ha_registry_shares_precomputed_entity_summaries_and_shortlists_zero_clo
     .await;
     assert_eq!(s2, 200);
     let req2 = backend.last_request();
-    assert!(req2.turn_suffix.contains("Office Lamp (Kitchen)"));
-    assert_eq!(backend.prefix_cache_stats().misses, 1);
+    assert!(req2.prefix_text.contains("Office Lamp"));
+    assert!(!req2.turn_suffix.contains("<context>"));
+    // Hot-swapping the registry updates the static system `<context>` prefix (new miss),
+    // and a subsequent utterance against the swapped registry hits the cache.
+    assert_eq!(backend.prefix_cache_stats().misses, 2);
+    assert_eq!(backend.prefix_cache_stats().hits, 0);
+
+    let (s3, _, _) = post_chat(
+        addr,
+        &json!({
+            "model": "needle3",
+            "messages": [{"role": "user", "content": "turn off the desk lamp"}],
+            "tools": ha_assist_tools()
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s3, 200);
+    assert_eq!(backend.prefix_cache_stats().misses, 2);
     assert_eq!(backend.prefix_cache_stats().hits, 1);
 
     let _ = shutdown.send(true);

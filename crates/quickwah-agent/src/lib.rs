@@ -34,7 +34,8 @@ pub use shortlist::{
 };
 pub use templates::{
     ExecutedToolCall, FollowupResolution, IntentKind, classify_intent, format_action_confirmation,
-    format_query_reply, resolve_tool_followup,
+    format_query_reply, looks_like_raw_json_or_markup, resolve_tool_followup,
+    safe_query_followup_fallback,
 };
 
 /// Errors produced by `quickwah-agent`.

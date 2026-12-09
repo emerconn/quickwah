@@ -31,9 +31,11 @@ use crate::openai::{
 };
 use crate::shortlist::{
     EntitySummary, HybridShortlister, ShortlistConfig, ToolShortlister, extract_tool_search_text,
-    shortlist_entities,
 };
-use crate::templates::{ExecutedToolCall, FollowupResolution, resolve_tool_followup};
+use crate::templates::{
+    ExecutedToolCall, FollowupResolution, looks_like_raw_json_or_markup, resolve_tool_followup,
+    safe_query_followup_fallback,
+};
 
 /// Maximum cached tool search-text embeddings retained in [`ConversationAgent`].
 const MAX_CACHED_TOOL_EMBEDDINGS: usize = 256;
@@ -210,10 +212,35 @@ impl ConversationAgent {
         let entity_context = if system.as_deref().is_some_and(system_has_entity_context) {
             None
         } else if let Some(ref reg) = live_registry {
-            format_ha_registry_entity_context(reg, &utterance, &self.config)
+            format_ha_registry_entity_context(reg, &self.config)
         } else {
-            format_entity_context(&self.entities, &utterance, &self.config)
+            format_entity_context(&self.entities, &self.config)
         };
+        // Place entity/area `<context>` (and time/date context, only when the utterance is
+        // time/date-sensitive) inside the `system` turn — NEVER inside the open `user` turn
+        // after `</tools>`. Needle 3 treats everything after `</tools>` in the `user` turn as
+        // part of the user's query, so injecting `<context>` or `Current time is 17:13:20` there
+        // causes multi-entity hallucinations, stray numeric arguments (e.g. `temperature: 17`),
+        // and `<think>` repetition loops.
+        let mut system = system;
+        if let Some(dyn_ctx) = dynamic_context.filter(|_| utterance_needs_clock(&utterance)) {
+            match system {
+                Some(ref mut sys) => {
+                    sys.push('\n');
+                    sys.push_str(dyn_ctx);
+                }
+                None => system = Some(dyn_ctx.to_owned()),
+            }
+        }
+        if let Some(ctx) = entity_context {
+            match system {
+                Some(ref mut sys) => {
+                    sys.push('\n');
+                    sys.push_str(&ctx);
+                }
+                None => system = Some(ctx),
+            }
+        }
 
         // 4. Shortlist tools when count exceeds cap (<= 20–24) using lexical + optional probe embeddings.
         let shortlist_start = Instant::now();
@@ -225,20 +252,24 @@ impl ConversationAgent {
         let mut normalized = normalize_openai_tools(&shortlisted_tools)?;
         compact_normalized_tools(&mut normalized.tools);
         let tools_used = normalized.tools.len();
+        let shortlisted_names: Vec<&str> = normalized
+            .tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .map(|n| normalized.aliases.restore_tool_name(n))
+            .collect();
+        debug!(
+            utterance = %utterance,
+            tools_in = raw_tools.len(),
+            tools_used,
+            shortlisted_tools = ?shortlisted_names,
+            "shortlisted tools for agent turn"
+        );
 
         // 6. Format static prefix (`<s>...<tools>[...]</tools>`) and compute deterministic PrefixKey.
         let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
-        let mut turn_suffix = String::new();
-        if let Some(dyn_ctx) = dynamic_context {
-            turn_suffix.push('\n');
-            turn_suffix.push_str(dyn_ctx);
-        }
-        if let Some(ctx) = entity_context {
-            turn_suffix.push('\n');
-            turn_suffix.push_str(&ctx);
-        }
-        turn_suffix.push_str(&format_first_user_turn(&utterance));
+        let turn_suffix = format_first_user_turn(&utterance);
 
         let max_new_tokens = req
             .requested_max_tokens()
@@ -286,6 +317,18 @@ impl ConversationAgent {
             elapsed_ms = format_args!("{:.1}", turn_start.elapsed().as_secs_f64() * 1000.0),
             "completed agent tool-calling turn"
         );
+        if result.completion_tokens >= max_new_tokens || result.parsed.tool_calls.is_empty() {
+            debug!(
+                utterance = %utterance,
+                prompt_tokens = result.prompt_tokens,
+                completion_tokens = result.completion_tokens,
+                max_new_tokens,
+                is_refusal = result.parsed.is_refusal(),
+                thinking = ?result.parsed.thinking,
+                raw_output = %result.raw_output,
+                "agent turn emitted no tool calls or hit max_new_tokens"
+            );
+        }
 
         // 7. Handle explicit refusal `<tool_call>[]</tool_call>` or plain text reply.
         if result.parsed.is_refusal() {
@@ -447,7 +490,8 @@ impl ConversationAgent {
             turn_suffix.push_str(&format_first_user_turn(utt));
         }
         for call in executed {
-            turn_suffix.push_str(&format_tool_result_turn_raw(&call.result_raw));
+            let truncated = truncate_for_followup(&call.result_raw, MAX_FOLLOWUP_TOOL_RESULT_CHARS);
+            turn_suffix.push_str(&format_tool_result_turn_raw(truncated));
         }
 
         let infer_req = InferenceRequest {
@@ -481,14 +525,20 @@ impl ConversationAgent {
         let reply = result
             .parsed
             .text
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| {
-                executed
-                    .iter()
-                    .map(|c| c.result_raw.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !looks_like_raw_json_or_markup(t))
+            .map_or_else(
+                || {
+                    debug!(
+                        raw_output = %result.raw_output,
+                        parsed_text = ?result.parsed.text,
+                        "tool follow-up model output was empty or raw JSON; using safe spoken fallback"
+                    );
+                    safe_query_followup_fallback(executed)
+                },
+                str::to_owned,
+            );
 
         Ok(ChatCompletionResponse::text_reply(
             completion_id,
@@ -734,6 +784,38 @@ fn is_dynamic_clock_line(trimmed: &str) -> bool {
         || lower.starts_with("current date is ")
 }
 
+/// Returns `true` when the user utterance explicitly references time, dates, or scheduling so
+/// Home Assistant's live clock line is relevant to include in the `system` turn.
+fn utterance_needs_clock(utterance: &str) -> bool {
+    let lower = utterance.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "time"
+                    | "clock"
+                    | "date"
+                    | "today"
+                    | "tomorrow"
+                    | "yesterday"
+                    | "tonight"
+                    | "morning"
+                    | "afternoon"
+                    | "evening"
+                    | "night"
+                    | "weekday"
+                    | "day"
+                    | "calendar"
+                    | "schedule"
+                    | "alarm"
+                    | "remind"
+                    | "reminder"
+                    | "when"
+            )
+        })
+}
+
 fn is_entity_catalog_header(trimmed: &str) -> bool {
     trimmed.starts_with("Static Context:")
         || trimmed.starts_with("Live Context:")
@@ -762,69 +844,145 @@ fn system_has_entity_context(system: &str) -> bool {
         || system.contains("<context>")
 }
 
-fn format_ha_registry_entity_context(
-    registry: &HaRegistry,
-    utterance: &str,
-    config: &AgentConfig,
-) -> Option<String> {
-    if registry.entity_summaries_slice().is_empty() {
-        return None;
+/// Maximum characters retained from a single tool result payload in a follow-up model pass
+/// so oversized `Live Context` dumps do not overflow Needle 3's 1,024-token sliding window.
+const MAX_FOLLOWUP_TOOL_RESULT_CHARS: usize = 1200;
+
+fn truncate_for_followup(raw: &str, max_chars: usize) -> &str {
+    match raw.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &raw[..byte_idx],
+        None => raw,
     }
-    let shortlist_cfg = ha_client::ShortlistConfig {
-        max_items: config.effective_max_entities(),
-        ..ha_client::ShortlistConfig::default()
-    };
-    let selected =
-        ha_client::shortlist_entity_summaries(registry, utterance, None, None, &shortlist_cfg);
-    if selected.is_empty() {
+}
+
+/// Home Assistant domains prioritized when building compact `<context>` device summaries
+/// so controllable devices are retained ahead of read-only sensors.
+fn is_controllable_domain(domain: &str) -> bool {
+    matches!(
+        domain,
+        "light"
+            | "switch"
+            | "climate"
+            | "fan"
+            | "cover"
+            | "lock"
+            | "media_player"
+            | "vacuum"
+            | "scene"
+            | "script"
+            | "input_boolean"
+            | "valve"
+            | "humidifier"
+            | "water_heater"
+            | "siren"
+            | "button"
+            | "select"
+            | "number"
+    )
+}
+
+fn format_compact_context(areas: &[&str], devices: &[&str]) -> Option<String> {
+    if areas.is_empty() && devices.is_empty() {
         return None;
     }
     let mut out = String::from("<context>");
-    for (idx, ent) in selected.iter().enumerate() {
-        if idx > 0 {
+    if !areas.is_empty() {
+        out.push_str("Areas: ");
+        out.push_str(&areas.join(", "));
+    }
+    if !devices.is_empty() {
+        if !areas.is_empty() {
             out.push_str("; ");
         }
-        out.push_str(&ent.name);
-        if let Some(area) = &ent.area {
-            out.push_str(" (");
-            out.push_str(area);
-            out.push(')');
-        }
+        out.push_str("Devices: ");
+        out.push_str(&devices.join(", "));
     }
     out.push_str("</context>");
     Some(out)
 }
 
-fn format_entity_context(
-    entities: &[EntitySummary],
-    utterance: &str,
+fn format_ha_registry_entity_context(
+    registry: &HaRegistry,
     config: &AgentConfig,
 ) -> Option<String> {
+    let summaries = registry.entity_summaries_slice();
+    if summaries.is_empty() && registry.areas.is_empty() {
+        return None;
+    }
+
+    let mut areas: Vec<&str> = Vec::new();
+    for area in &registry.areas {
+        let name = area.name.trim();
+        if !name.is_empty() && !areas.contains(&name) {
+            areas.push(name);
+        }
+    }
+
+    let cap = config.effective_max_entities();
+    let mut controllable: Vec<&str> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for ent in summaries {
+        let name = ent.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if is_controllable_domain(&ent.domain) {
+            if !controllable.contains(&name) {
+                controllable.push(name);
+            }
+        } else if !other.contains(&name) {
+            other.push(name);
+        }
+    }
+
+    let mut devices: Vec<&str> = Vec::with_capacity(cap.min(controllable.len() + other.len()));
+    for name in controllable.into_iter().chain(other) {
+        if devices.len() >= cap {
+            break;
+        }
+        devices.push(name);
+    }
+
+    format_compact_context(&areas, &devices)
+}
+
+fn format_entity_context(entities: &[EntitySummary], config: &AgentConfig) -> Option<String> {
     if entities.is_empty() {
         return None;
     }
-    let shortlist_cfg = ShortlistConfig {
-        max_items: config.effective_max_entities(),
-        ..ShortlistConfig::for_entities()
-    };
-    let selected = shortlist_entities(entities, utterance, None, None, &shortlist_cfg);
-    if selected.is_empty() {
-        return None;
-    }
-    let mut out = String::from("<context>");
-    for (idx, ent) in selected.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("; ");
+
+    let mut areas: Vec<&str> = Vec::new();
+    let mut controllable: Vec<&str> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for ent in entities {
+        if let Some(area) = ent.area.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !areas.contains(&area) {
+                areas.push(area);
+            }
         }
-        out.push_str(&ent.name);
-        if let Some(area) = &ent.area {
-            out.push_str(" (");
-            out.push_str(area);
-            out.push(')');
+        let name = ent.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if is_controllable_domain(&ent.domain) {
+            if !controllable.contains(&name) {
+                controllable.push(name);
+            }
+        } else if !other.contains(&name) {
+            other.push(name);
         }
     }
-    out.push_str("</context>");
-    Some(out)
+
+    let cap = config.effective_max_entities();
+    let mut devices: Vec<&str> = Vec::with_capacity(cap.min(controllable.len() + other.len()));
+    for name in controllable.into_iter().chain(other) {
+        if devices.len() >= cap {
+            break;
+        }
+        devices.push(name);
+    }
+
+    format_compact_context(&areas, &devices)
 }
 
 /// Removes hallucinated `area`/`floor` arguments that do not exist in the synced Home Assistant
