@@ -13,6 +13,7 @@ Pure-Rust local voice assistant suite for Home Assistant (`quickwah` all-in-one,
 - `crates/quickwah-agent`: OpenAI-compatible `/v1/chat/completions` HA Conversation Agent library powered by `needle-engine` and `ha-client`.
 - `crates/quickwah-tts`: Wyoming TCP TTS server library powered by `tts-engine` and `wyoming`.
 - `crates/quickwah`: Feature-gated binary targets (`quickwah` [`all`, default], `quickwah-stt` [`stt`], `quickwah-agent` [`agent`], `quickwah-tts` [`tts`]).
+- `custom_components/quickwah_assist`: Optional Home Assistant `llm.API` custom component (Python, source of truth for HA deployments) providing compact, enum-constrained tools optimized for small local models.
 - `docs/WHISTLE_SPEC.md`: Source of truth for `.cact` format, quantization, streaming, golden fixtures, and upstream model/blog references.
 - `docs/NEEDLE_SPEC.md`: Source of truth for Needle 3 container layout, sliding-window KV cache, 20-layer ladder, probe heads, and wire prompt contract.
 - `docs/TTS_SPEC.md`: Source of truth for KittenTTS 2 architecture, G2P, voice embeddings, and Wyoming TTS wire contract.
