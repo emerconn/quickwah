@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
 import probatio
-
 from homeassistant.config_entries import (
     SOURCE_USER,
     ConfigEntry,
@@ -127,10 +127,7 @@ async def _async_ensure_wyoming_entry(
     already matches (host, port) rather than creating a duplicate.
     """
     for existing in hass.config_entries.async_entries("wyoming"):
-        if (
-            existing.data.get(CONF_HOST) == host
-            and int(existing.data.get(CONF_PORT) or 0) == port
-        ):
+        if existing.data.get(CONF_HOST) == host and int(existing.data.get(CONF_PORT) or 0) == port:
             return False, None
 
     try:
@@ -149,14 +146,12 @@ async def _async_ensure_wyoming_entry(
 
     flow_id = result.get("flow_id")
     if flow_id:
-        try:
+        with contextlib.suppress(Exception):
             hass.config_entries.flow.async_abort(flow_id)
-        except Exception:
-            pass
     return False, "cannot_connect"
 
 
-class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
+class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):  # type: ignore[call-arg]
     """Handle the Quickwah config flow (Agent + LLM API + optional Wyoming & Pipeline)."""
 
     VERSION = 1
@@ -177,9 +172,7 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
     def _create_final_entry(self) -> ConfigFlowResult:
         return self.async_create_entry(title="Quickwah", data=self._data)
 
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Step 1: configure quickwah-agent connection (or leave URL blank for LLM API only)."""
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
@@ -220,9 +213,7 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
             else DEFAULT_AGENT_URL
         )
         suggested_model = (
-            user_input.get(CONF_MODEL, DEFAULT_MODEL)
-            if user_input is not None
-            else DEFAULT_MODEL
+            user_input.get(CONF_MODEL, DEFAULT_MODEL) if user_input is not None else DEFAULT_MODEL
         )
         schema = probatio.Schema(
             {
@@ -251,17 +242,13 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
             created_any = False
 
             if stt_host and stt_port > 0:
-                created, err = await _async_ensure_wyoming_entry(
-                    self.hass, stt_host, stt_port
-                )
+                created, err = await _async_ensure_wyoming_entry(self.hass, stt_host, stt_port)
                 created_any = created_any or created
                 if err:
                     errors[CONF_STT_PORT] = "wyoming_stt_cannot_connect"
 
             if tts_host and tts_port > 0:
-                created, err = await _async_ensure_wyoming_entry(
-                    self.hass, tts_host, tts_port
-                )
+                created, err = await _async_ensure_wyoming_entry(self.hass, tts_host, tts_port)
                 created_any = created_any or created
                 if err:
                     errors[CONF_TTS_PORT] = "wyoming_tts_cannot_connect"
@@ -308,9 +295,7 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
                         user_input.get(CONF_PIPELINE_NAME) or DEFAULT_PIPELINE_NAME
                     ).strip(),
                     CONF_TARGET_PIPELINE: user_input.get(CONF_TARGET_PIPELINE) or None,
-                    CONF_LANGUAGE: str(
-                        user_input.get(CONF_LANGUAGE) or DEFAULT_LANGUAGE
-                    ).strip(),
+                    CONF_LANGUAGE: str(user_input.get(CONF_LANGUAGE) or DEFAULT_LANGUAGE).strip(),
                     CONF_STT_ENGINE: user_input.get(CONF_STT_ENGINE) or None,
                     CONF_TTS_ENGINE: user_input.get(CONF_TTS_ENGINE) or None,
                     CONF_TTS_VOICE: (str(user_input.get(CONF_TTS_VOICE) or "").strip() or None),
@@ -411,21 +396,15 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
             voice_options = [
                 SelectOptionDict(
                     value=vid,
-                    label=(
-                        vname
-                        if vid.lower() in vname.lower()
-                        else f"{vid} — {vname}"
-                    ),
+                    label=(vname if vid.lower() in vname.lower() else f"{vid} — {vname}"),
                 )
                 for vid, vname in tts_voices
             ]
-            schema_dict[probatio.Optional(CONF_TTS_VOICE, default=default_voice)] = (
-                SelectSelector(
-                    SelectSelectorConfig(
-                        options=voice_options,
-                        mode=SelectSelectorMode.DROPDOWN,
-                        custom_value=True,
-                    )
+            schema_dict[probatio.Optional(CONF_TTS_VOICE, default=default_voice)] = SelectSelector(
+                SelectSelectorConfig(
+                    options=voice_options,
+                    mode=SelectSelectorMode.DROPDOWN,
+                    custom_value=True,
                 )
             )
         else:
@@ -443,9 +422,7 @@ class QuickwahConfigFlow(ConfigFlow, domain=DOMAIN):
 class QuickwahOptionsFlow(OptionsFlowWithReload):
     """Options flow for tuning Quickwah Agent URL, model, and enabled LLM APIs."""
 
-    async def async_step_init(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Manage Quickwah conversation agent options."""
         current = {**self.config_entry.data, **self.config_entry.options}
         errors: dict[str, str] = {}

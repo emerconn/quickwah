@@ -184,7 +184,6 @@ jobs:
   test:
     name: Test [rs / ${{ matrix.arch }}]
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -196,22 +195,29 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
+        if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install Rust
+        if: needs.changes.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install cargo-nextest
+        if: needs.changes.outputs.rust == 'true'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: nextest
       - name: Cache Cargo
+        if: needs.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run workspace tests
+        if: needs.changes.outputs.rust == 'true'
         run: cargo nextest run --workspace
       - name: Run quickwah all-features tests
+        if: needs.changes.outputs.rust == 'true'
         run: cargo nextest run -p quickwah --all-features
       - name: Run workspace doctests
+        if: needs.changes.outputs.rust == 'true'
         run: cargo test --doc --workspace
 
   python-fmt:
