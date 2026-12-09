@@ -186,15 +186,11 @@ fn normalize_pcm_into_capped(
         return Ok((0, false));
     }
 
-    // Fast path: 16 kHz, 16-bit signed LE, mono -> direct append, zero intermediate allocation.
+    // Fast path: 16 kHz, 16-bit signed LE, mono -> SIMD bulk append, zero intermediate allocation.
     if rate == TARGET_SAMPLE_RATE && width == 2 && channels == 1 {
         let take = num_frames.min(max_samples);
         let truncated = take < num_frames;
-        dst.reserve(take);
-        for chunk in raw[..take * 2].chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
-            dst.push(f32::from(sample) / 32_768.0);
-        }
+        whistle_engine::audio::extend_pcm_i16_le_bytes_as_f32(&raw[..take * 2], dst);
         return Ok((take, truncated));
     }
 
