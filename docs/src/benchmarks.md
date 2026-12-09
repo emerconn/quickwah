@@ -28,7 +28,7 @@
 
 Full `STT (L=8) → Agent (L=4..20) → TTS (Pico)` turn measured against the single all-in-one container. Running `quickwah` all-in-one saves **11–25 MiB peak RSS** at `L=4..12` compared to running the three standalone containers separately (`245.8–257.7 MiB` vs `268.4 MiB` on NAS; `243.5–254.7 MiB` vs `268.7 MiB` on Desktop) while sharing one `rayon` thread pool and one Home Assistant WebSocket connection.
 
-> **Note:** Container-to-container `quickwah-agent` timings include the full `ConversationAgent` pipeline (`PrefixKvCache` with in-place `working_kv` reuse, byte-level JSON grammar constraints, optional opt-in `confidence_head` probe scoring — skipped at default `0.0` thresholds, and HTTP JSON serialization), unlike the raw `bench_needle` engine microbenchmark below.
+> **Note:** Container-to-container `quickwah-agent` timings include the full `ConversationAgent` pipeline (`PrefixKvCache` with in-place `working_kv` reuse, byte-level JSON grammar constraints, optional opt-in `confidence_head` probe scoring — skipped at default `0.0` thresholds, and HTTP JSON serialization), unlike the raw `bench_needle` engine microbenchmark below. Because `ConversationAgent` uses `think_repetition_penalty = 1.15` and `force_tool_call_after_think = true`, `L=20` emits fewer tokens (an empty `[]` tool call on `ha_assist_multi`) than `L=16`, making its raw cached latency appear lower than `L=16` (see the apples-to-apples note under [Cached-Prefix `ProbeAccumulator` Off vs. On](#cached-prefix-probeaccumulator-off-vs-on)).
 
 #### NAS — Intel Celeron J4125 (4-core, SSE4.1 / no AVX, median of 3 runs)
 
@@ -252,6 +252,8 @@ When confidence gating is disabled (`QUICKWAH_AGENT_ACT_THRESHOLD=0.0` and `QUIC
 | **Desktop (5950X)** | `L=12` | **142.41** | 145.63 | +3.22 | +2.2% |
 | **Desktop (5950X)** | `L=16` | **198.38** | 199.77 | +1.38 | +0.7% |
 | **Desktop (5950X)** | `L=20` | **164.47** | 169.36 | +4.89 | +2.9% |
+
+> **Apples-to-apples note (`L=20`):** Both the Think-Token Budget Sweep and `ProbeAccumulator` Off vs. On tables run with `think_repetition_penalty = 1.15` and `force_tool_call_after_think = true`, whereas the Prefix KV Caching and Grammar-Constrained tables above use `GenerateOptions::default()` (`think_repetition_penalty = 1.0`, `force_tool_call_after_think = false`). At `L=12` both modes generate 54 tokens with the correct `set_temperature` tool call, but at `L=20` the `rep=1.15` + `force_tool_call_after_think=true` configuration emits an empty `[]` tool call in only 36 tokens (vs. 50 tokens for the full tool call under default options). As a result, `L=20` appears artificially faster than `L=16` (57 tokens) here; use the Grammar-Constrained or Prefix KV Caching tables for apples-to-apples `L=20` latency comparisons.
 
 ### Probe Heads (`forward_with_probe`, `probe_pool`, `cactus_embed`, `confidence_head`)
 
