@@ -84,7 +84,7 @@
         "step": {
           "confirm": {
             "title": "Restart Home Assistant",
-            "description": "Quickwah Integration v{version} has been installed to custom_components/quickwah. Submit to restart Home Assistant so the updated integration is loaded."
+            "description": "Quickwah Integration {version} has been installed to custom_components/quickwah. Submit to restart Home Assistant so the updated integration is loaded."
           }
         }
       }

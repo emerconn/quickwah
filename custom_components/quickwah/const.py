@@ -41,10 +41,10 @@ AGENT_PROBE_TIMEOUT_SECONDS = 10.0
 
 GITHUB_RELEASES_LATEST_URL = "https://api.github.com/repos/emerconn/quickwah/releases/latest"
 GITHUB_INTEGRATION_ZIP_URL_TEMPLATE = (
-    "https://github.com/emerconn/quickwah/releases/download/v{version}/quickwah-ha-integration.zip"
+    "https://github.com/emerconn/quickwah/releases/download/{version}/quickwah-ha-integration.zip"
 )
 GITHUB_ARCHIVE_URL_TEMPLATE = (
-    "https://github.com/emerconn/quickwah/archive/refs/tags/v{version}.tar.gz"
+    "https://github.com/emerconn/quickwah/archive/refs/tags/{version}.tar.gz"
 )
 UPDATE_SCAN_INTERVAL_HOURS = 6
 UPDATE_REQUEST_TIMEOUT_SECONDS = 15.0
