@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.8.0](https://github.com/emerconn/quickwah/compare/v0.7.2...v0.8.0) (2026-12-09)
+
+
+### Features
+
+* advertise uniform quickwah-stt and quickwah-agent names to Home Assistant ([#150](https://github.com/emerconn/quickwah/issues/150)) ([86e6b5e](https://github.com/emerconn/quickwah/commit/86e6b5e11fabb88bbe7f5b4e3957f502bca98bc2))
+* **stt:** normalize spoken English numbers to digits for Home Assistant Assist ([#151](https://github.com/emerconn/quickwah/issues/151)) ([b06bd10](https://github.com/emerconn/quickwah/commit/b06bd10f1208f00b1c83b41a9b0fd37755525292))
+* **tts:** add model-dir INT8 quantizer, parity tests, and e2e TTFA reporting ([657fd2e](https://github.com/emerconn/quickwah/commit/657fd2e29553ffab0ee41aef54a3f1a4c5d53b9d))
+* **tts:** add model-dir INT8 quantizer, parity tests, and e2e TTFA reporting ([#166](https://github.com/emerconn/quickwah/issues/166)) ([#190](https://github.com/emerconn/quickwah/issues/190)) ([657fd2e](https://github.com/emerconn/quickwah/commit/657fd2e29553ffab0ee41aef54a3f1a4c5d53b9d))
+
+
+### Bug Fixes
+
+* **agent:** cap tool_call array length, salvage truncated arrays, and include entity domains in context ([#148](https://github.com/emerconn/quickwah/issues/148)) ([3aa3e9b](https://github.com/emerconn/quickwah/commit/3aa3e9bfc0610d1c3e449daf3e8a693b22082715))
+* **agent:** force &lt;tool_call&gt; after &lt;/think&gt; on grammar turns and classify get_live_context as query ([#153](https://github.com/emerconn/quickwah/issues/153)) ([5428c9c](https://github.com/emerconn/quickwah/commit/5428c9c25b9edb1e3b87c1d6b1b01de07e96bef9))
+* **agent:** guard &lt;think&gt; repetition loops and make confidence gating opt-in by default ([#147](https://github.com/emerconn/quickwah/issues/147)) ([62206f5](https://github.com/emerconn/quickwah/commit/62206f52c9bb2f13be65921da963af0224ca0087))
+* **agent:** recover unclosed &lt;tool_call&gt; outputs instead of returning HTTP 500 ([#145](https://github.com/emerconn/quickwah/issues/145)) ([705f3ab](https://github.com/emerconn/quickwah/commit/705f3ab5cca25e45a5812d77616128e606e65fc5))
+* **agent:** sanitize HA tool args against live registry, handle HA error JSON, and deduplicate follow-ups ([#149](https://github.com/emerconn/quickwah/issues/149)) ([70be6e9](https://github.com/emerconn/quickwah/commit/70be6e9c3b6730df3c4176cc48768dd605c91c7a))
+* **needle:** force newline before &lt;tool_call&gt; after &lt;/think&gt; ([#196](https://github.com/emerconn/quickwah/issues/196)) ([b57ee64](https://github.com/emerconn/quickwah/commit/b57ee644f53df6a91bd97985e2e989957669938d))
+* **tts-engine:** resolve Miri UB in SIMD kernels and scale slow Miri tests ([#203](https://github.com/emerconn/quickwah/issues/203)) ([3df36a1](https://github.com/emerconn/quickwah/commit/3df36a1f593ac0c0ae434822c304212fa876a61f))
+
+
+### Performance
+
+* **agent:** gate think_repetition_penalty to reduced ladder depths (L &lt; 20) ([#198](https://github.com/emerconn/quickwah/issues/198)) ([0ba060f](https://github.com/emerconn/quickwah/commit/0ba060fa29700acdf2e87123baaa2658e0b36d3b))
+* **agent:** zero-alloc KvCache reuse, conditional ProbeAccumulator, cached EntitySummary & think-token budget ([#175](https://github.com/emerconn/quickwah/issues/175)) ([b9e9d06](https://github.com/emerconn/quickwah/commit/b9e9d06d0ecded9b3e5c6a9c8fffef2169ba7ab0))
+* **cact-core:** M=8 4x8-tiled qmat_mat microkernels & SIMD scale accumulation ([#182](https://github.com/emerconn/quickwah/issues/182)) ([f6d9930](https://github.com/emerconn/quickwah/commit/f6d99306d945a60e093fc7bab56a3cf552d462ae))
+* **cact-core:** SIMD qmat_row_float with folded FWHT scale & opt-level=3 hot-dep overrides ([#177](https://github.com/emerconn/quickwah/issues/177)) ([584f94f](https://github.com/emerconn/quickwah/commit/584f94f44338a5ea638f412ae0806f668f71a002))
+* **cact-core:** unpadded 24x32 Kronecker hada_mlp_768_1024, pre-transposed A^T & SIMD permute/SiLU ([#181](https://github.com/emerconn/quickwah/issues/181)) ([da6c6cd](https://github.com/emerconn/quickwah/commit/da6c6cd3fa9d65af300a2e16f74b2a624ef00196))
+* **needle:** deterministic grammar token fast-forwarding & single-pass mask ([#171](https://github.com/emerconn/quickwah/issues/171)) ([d2e2fef](https://github.com/emerconn/quickwah/commit/d2e2fef8c64ceb20bf8ac29362febeb1baaf4248))
+* **needle:** fuse QKVG/engram/mHC projections and shard decode rows ([#174](https://github.com/emerconn/quickwah/issues/174)) ([06c9051](https://github.com/emerconn/quickwah/commit/06c9051affd3a5562e8702f0b82df11f37bd2e35))
+* **needle:** parallel prefill norm/FWHT/mHC stages & 2D small-suffix qmat_mat sharding ([#183](https://github.com/emerconn/quickwah/issues/183)) ([d1ef6a6](https://github.com/emerconn/quickwah/commit/d1ef6a63bc935867b2ccc7e56b83cda84b94483a))
+* **needle:** SIMD int8 KV-cache attention, 6:1 GQA grouping, and cached f32 RoPE ([#159](https://github.com/emerconn/quickwah/issues/159)) ([#179](https://github.com/emerconn/quickwah/issues/179)) ([a4a66cb](https://github.com/emerconn/quickwah/commit/a4a66cbbbad72d9c6f088c1058347dec323d7cf4))
+* **stt:** int8 4:1-GQA attention, SIMD f32 FFT-512 mel & zero-alloc Wyoming chunks ([#168](https://github.com/emerconn/quickwah/issues/168)) ([#194](https://github.com/emerconn/quickwah/issues/194)) ([85a9a4f](https://github.com/emerconn/quickwah/commit/85a9a4fa06f59bb09929c57e702bca1bdd7703f4))
+* **stt:** lockstep M=5 batched beam decoder & fused encoder/decoder QKVG projections ([#191](https://github.com/emerconn/quickwah/issues/191)) ([42db940](https://github.com/emerconn/quickwah/commit/42db940c6bc4ae98b9c593949dec67132f2c535b))
+* **tts:** add zero-alloc TtsWorkspace ping-pong arena and fast non-trace forward ([#165](https://github.com/emerconn/quickwah/issues/165)) ([#178](https://github.com/emerconn/quickwah/issues/178)) ([604ced7](https://github.com/emerconn/quickwah/commit/604ced7c715f95c88a9a15a152926929b4a03da7))
+* **tts:** L1-time-tiled Conv1d/ConvTranspose1d, 4x8 GEMM & parallel AdaIN1d ([#188](https://github.com/emerconn/quickwah/issues/188)) ([66f83de](https://github.com/emerconn/quickwah/commit/66f83deb09afbfb053001f0fa65ceeafeee06d4f))
+* **tts:** sentence-streaming Wyoming TTFA, zero-copy mmap safetensors & INT8 weight-only SIMD ([#189](https://github.com/emerconn/quickwah/issues/189)) ([16f96ee](https://github.com/emerconn/quickwah/commit/16f96ee3fbbdcd99077ac06bd2c0bffab7ba60db))
+* **tts:** SIMD polynomial Snake1D/SourceModuleHnNsf/TorchStft & fast RNG ([#186](https://github.com/emerconn/quickwah/issues/186)) ([888b509](https://github.com/emerconn/quickwah/commit/888b509e1f094b23d1a3b06d8849c359109dfd81))
+
+
+### Documentation
+
+* **benchmarks:** clarify apples-to-apples L=20 comparison notes ([#154](https://github.com/emerconn/quickwah/issues/154)) ([c347faf](https://github.com/emerconn/quickwah/commit/c347faf5b7e74372cd3d2a603c6e9e593db77f9e))
+* **benchmarks:** clarify apples-to-apples L=20 comparison notes ([#195](https://github.com/emerconn/quickwah/issues/195)) ([c347faf](https://github.com/emerconn/quickwah/commit/c347faf5b7e74372cd3d2a603c6e9e593db77f9e))
+* note squash-merge commit body rule for Release Please ([#192](https://github.com/emerconn/quickwah/issues/192)) ([f2a4176](https://github.com/emerconn/quickwah/commit/f2a41767e0ba2d80b9f23e631c6cf0258d60177b))
+
+
+### CI
+
+* matrix Miri job across unsafe crates ([#202](https://github.com/emerconn/quickwah/issues/202)) ([d2a31e1](https://github.com/emerconn/quickwah/commit/d2a31e1a507e79a80753bc6447565333238daa62))
+* run full Miri unsafe-code checks on Release Please PRs ([#193](https://github.com/emerconn/quickwah/issues/193)) ([efcf902](https://github.com/emerconn/quickwah/commit/efcf90243bd81d922469016ad7fadcb6c4bd09cc))
+* run workspace tests with cargo-nextest ([#200](https://github.com/emerconn/quickwah/issues/200)) ([a9d66a5](https://github.com/emerconn/quickwah/commit/a9d66a55eec11dd7255d58aa0f769a4fdc1f664e))
+* skip redundant CI runs on push to main ([#199](https://github.com/emerconn/quickwah/issues/199)) ([c417bd9](https://github.com/emerconn/quickwah/commit/c417bd965a33b9e9eeb00a8798fd9f6613748235))
+* stop cancelling in-progress PR Title checks ([#201](https://github.com/emerconn/quickwah/issues/201)) ([ad8392f](https://github.com/emerconn/quickwah/commit/ad8392f0c652dc4a4af3eab4860b1b83c30f19be))
+
+
+### Chores
+
+* **deps:** update github actions ([#180](https://github.com/emerconn/quickwah/issues/180)) ([98be0ee](https://github.com/emerconn/quickwah/commit/98be0eea3100ad87cada23fe668a364777f51a25))
+* **deps:** update rust crate serde to v1.0.230 ([#184](https://github.com/emerconn/quickwah/issues/184)) ([db4f318](https://github.com/emerconn/quickwah/commit/db4f318a3a54cfd235b23af563e08c8236b9d714))
+
 ## [0.7.2](https://github.com/emerconn/quickwah/compare/v0.7.1...v0.7.2) (2026-12-08)
 
 
