@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.17.0](https://github.com/emerconn/quickwah/compare/v0.16.0...v0.17.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **ha:** standardize Quickwah HA integration versions on canonical vX.Y.Z ([#275](https://github.com/emerconn/quickwah/issues/275))
+
+### Bug Fixes
+
+* **ha:** format Quickwah Integration update row to match HA updates card ([#276](https://github.com/emerconn/quickwah/issues/276)) ([f1f0eea](https://github.com/emerconn/quickwah/commit/f1f0eea0fe78f4e3347478be8039cbef4721e33b))
+* **ha:** standardize Quickwah HA integration versions on canonical vX.Y.Z ([#275](https://github.com/emerconn/quickwah/issues/275)) ([3159ec1](https://github.com/emerconn/quickwah/commit/3159ec1bf49dedebe5f5e7981abc764fbdb69ab8))
+
+
+### Documentation
+
+* **readme:** add My Home Assistant integration setup button ([#274](https://github.com/emerconn/quickwah/issues/274)) ([a0ae897](https://github.com/emerconn/quickwah/commit/a0ae8972e2ffe0088d9159fde9ab4808050de39f))
+* rename spec tabs and consolidate internal docs into Development page ([#272](https://github.com/emerconn/quickwah/issues/272)) ([68169ad](https://github.com/emerconn/quickwah/commit/68169ad321fd697cc55792341bb40d834344e1bc))
+
 ## [0.16.0](https://github.com/emerconn/quickwah/compare/v0.15.1...v0.16.0) (2026-12-09)
 
 
