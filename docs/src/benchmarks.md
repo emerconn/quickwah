@@ -2,53 +2,53 @@
 
 ## End-to-End & Multi-Target Containers (`quickwah` / `quickwah-{stt,agent,tts}`)
 
-> Measured container-to-container over Wyoming TCP (`10300` STT, `10200` TTS) and HTTP `/v1/chat/completions` (`8080` Agent) using `scripts/bench-e2e-nas.sh` and `scripts/bench_e2e_client.py` (`jfk_short.wav` 3.75s, 6-tool `ha_assist_multi` / 438 prompt tokens, KittenTTS 2 Pico `eleanor` 3.08s reply; median of 3 runs on NAS and 5 runs on Desktop).
+> Measured container-to-container on `v0.9.0` over Wyoming TCP (`10300` STT, `10200` TTS) and HTTP `/v1/chat/completions` (`8080` Agent) using `scripts/bench-e2e-nas.sh` and `scripts/bench_e2e_client.py` (`jfk_short.wav` 3.75s, 6-tool `ha_assist_multi` / 368 prompt tokens, KittenTTS 2 Pico `eleanor` 3.08s reply; median of 3 runs on NAS and 5 runs on Desktop).
 
 ### Container Image Sizes (`linux/amd64`, `FROM scratch`, static musl, non-root)
 
 | Target | GHCR Package | Binary | Baked Models | Unpacked | Compressed (Pull) |
 | --- | --- | ---: | --- | ---: | ---: |
-| `stt` | `ghcr.io/emerconn/quickwah-stt` | 3.01 MB | `whistle.cact` (16.9 MB) | **20.1 MB** | **17.5 MB** |
-| `agent` | `ghcr.io/emerconn/quickwah-agent` | 3.1 MB | `needle3.cact` (35.3 MB) | **38.6 MB** | **35.1 MB** |
-| `tts` | `ghcr.io/emerconn/quickwah-tts` | 14.0 MB | `kitten-tts-2-pico` (31.1 MB) | **45.1 MB** | **34.9 MB** |
-| `all` | `ghcr.io/emerconn/quickwah` | 16.1 MB | All 3 models (83.3 MB) | **99.6 MB** | **85.5 MB** |
+| `stt` | `ghcr.io/emerconn/quickwah-stt` | 3.33 MB | `whistle.cact` (16.9 MB) | **20.4 MB** | **17.6 MB** |
+| `agent` | `ghcr.io/emerconn/quickwah-agent` | 3.34 MB | `needle3.cact` (35.3 MB) | **38.8 MB** | **35.2 MB** |
+| `tts` | `ghcr.io/emerconn/quickwah-tts` | 14.4 MB | `kitten-tts-2-pico` (31.1 MB) | **45.5 MB** | **35.1 MB** |
+| `all` | `ghcr.io/emerconn/quickwah` | 16.9 MB | All 3 models (83.3 MB) | **100.4 MB** | **85.8 MB** |
 
 ### Standalone Containers
 
 | Host | Container | Metric | Median Latency (ms) | Idle / Peak RSS (MiB) | CPU-s / req |
 | --- | --- | --- | ---: | ---: | ---: |
-| **NAS** — Celeron J4125 (no AVX) | `quickwah-stt` (`L=8`) | burst / live | **112.4 / 119.6** | 42.9 / 58.7 | 0.37 |
-| **NAS** — Celeron J4125 (no AVX) | `quickwah-agent` (`L=12`) | cold / cached (49 tok, 84.9 tok/s) | **1,768.5 / 577.3** | 37.6 / 68.1 | 2.17 |
-| **NAS** — Celeron J4125 (no AVX) | `quickwah-tts` (Pico) | 3.08s reply (RTF **0.275**) | **845.9** | 111.5 / 141.6 | 2.26 |
-| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-stt` (`L=8`) | burst / live | **12.9 / 12.3** | 43.1 / 58.8 | 0.07 |
-| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-agent` (`L=12`) | cold / cached (49 tok, 447.0 tok/s) | **295.4 / 109.6** | 38.5 / 68.9 | 0.50 |
-| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-tts` (Pico) | 3.08s reply (RTF **0.052**) | **159.7** | 112.0 / 141.0 | 0.55 |
+| **NAS** — Celeron J4125 (no AVX) | `quickwah-stt` (`L=8`) | burst / live | **111.5 / 118.3** | 32.9 / 47.3 | 0.34 |
+| **NAS** — Celeron J4125 (no AVX) | `quickwah-agent` (`L=12`) | cold / cached (50 tok, 129.4 tok/s) | **1,145.7 / 386.4** | 38.0 / 70.1 | 1.68 |
+| **NAS** — Celeron J4125 (no AVX) | `quickwah-tts` (Pico) | 3.08s reply (RTF **0.143**, TTFA 397.9 ms) | **438.3** | 108.3 / 133.9 | 1.15 |
+| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-stt` (`L=8`) | burst / live | **11.7 / 12.7** | 33.5 / 48.3 | 0.06 |
+| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-agent` (`L=12`) | cold / cached (50 tok, 800.8 tok/s) | **215.1 / 62.4** | 38.8 / 71.3 | 0.39 |
+| **Desktop** — Ryzen 9 5950X (AVX2) | `quickwah-tts` (Pico) | 3.08s reply (RTF **0.018**, TTFA 56.0 ms) | **56.7** | 108.9 / 137.2 | 0.23 |
 
 ### All-in-One Container (`ghcr.io/emerconn/quickwah`) — End-to-End Pipeline
 
-Full `STT (L=8) → Agent (L=4..20) → TTS (Pico)` turn measured against the single all-in-one container. Running `quickwah` all-in-one saves **11–25 MiB peak RSS** at `L=4..12` compared to running the three standalone containers separately (`245.8–257.7 MiB` vs `268.4 MiB` on NAS; `243.5–254.7 MiB` vs `268.7 MiB` on Desktop) while sharing one `rayon` thread pool and one Home Assistant WebSocket connection.
+Full `STT (L=8) → Agent (L=4..20) → TTS (Pico)` turn measured against the single all-in-one container. Running `quickwah` all-in-one saves **1–18 MiB peak RSS** at `L=4..12` compared to running the three standalone containers separately (`237.3–250.0 MiB` vs `251.3 MiB` on NAS; `239.2–251.3 MiB` vs `256.8 MiB` on Desktop) while sharing one `rayon` thread pool and one Home Assistant WebSocket connection.
 
-> **Note:** Container-to-container `quickwah-agent` timings include the full `ConversationAgent` pipeline (`PrefixKvCache` with in-place `working_kv` reuse, byte-level JSON grammar constraints, optional opt-in `confidence_head` probe scoring — skipped at default `0.0` thresholds, and HTTP JSON serialization), unlike the raw `bench_needle` engine microbenchmark below. Because `ConversationAgent` uses `think_repetition_penalty = 1.15` and `force_tool_call_after_think = true`, `L=20` emits fewer tokens (an empty `[]` tool call on `ha_assist_multi`) than `L=16`, making its raw cached latency appear lower than `L=16` (see the apples-to-apples note under [Cached-Prefix `ProbeAccumulator` Off vs. On](#cached-prefix-probeaccumulator-off-vs-on)).
+> **Note:** Container-to-container `quickwah-agent` timings include the full `ConversationAgent` pipeline (`PrefixKvCache` with in-place `working_kv` reuse, byte-level JSON grammar constraints, optional opt-in `confidence_head` probe scoring — skipped at default `0.0` thresholds, and HTTP JSON serialization), unlike the raw `bench_needle` engine microbenchmark below. Because `ConversationAgent` uses `think_repetition_penalty = 1.15` and `force_tool_call_after_think = true`, `L=16` emits more reasoning tokens (87 completion tokens) than `L=20` (44–51 completion tokens), making `L=20` cached latency lower than `L=16`.
 
 #### NAS — Intel Celeron J4125 (4-core, SSE4.1 / no AVX, median of 3 runs)
 
 | Depth | Cold Agent (ms) | Cached Agent (ms) | Cached tok/s | STT (ms) | TTS (ms) | Cold E2E (ms) | Cached E2E (ms) | Idle / Peak RSS (MiB) | CPU-s / turn |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=4` | 484.3 | 132.1 | 242.2 | 114.5 | 837.8 | 1,439.0 | **1,172.7** | 188.2 / 245.8 | 2.97 |
-| `L=8` | 1,028.9 | 227.1 | 123.3 | 113.6 | 828.3 | 1,979.3 | **1,172.2** | 188.0 / 251.7 | 3.65 |
-| `L=12` | 1,672.6 | 557.6 | 87.9 | 113.0 | 828.4 | 2,607.7 | **1,512.6** | 188.5 / 257.7 | 4.75 |
-| `L=16` | 2,299.9 | 885.3 | 64.4 | 116.6 | 834.4 | 3,266.6 | **1,889.6** | 188.2 / 264.1 | 5.65 |
-| `L=20` | 2,505.7 | 547.6 | 51.1 | 159.1 | 835.7 | 3,531.7 | **1,547.3** | 188.2 / 269.9 | 5.71 |
+| `L=4` | 592.2 | 149.5 | 334.4 | 155.5 | 434.5 | 1,134.1 | **736.3** | 175.5 / 237.3 | 2.07 |
+| `L=8` | 803.6 | 281.4 | 188.3 | 115.2 | 453.5 | 1,372.6 | **893.6** | 175.6 / 243.6 | 2.63 |
+| `L=12` | 1,157.3 | 384.3 | 130.1 | 115.4 | 440.5 | 1,735.3 | **935.9** | 175.8 / 250.0 | 3.19 |
+| `L=16` | 1,984.3 | 912.8 | 95.3 | 124.5 | 452.2 | 2,599.5 | **1,515.2** | 175.9 / 256.1 | 4.63 |
+| `L=20` | 1,905.8 | 549.6 | 80.1 | 112.0 | 445.8 | 2,492.6 | **1,096.9** | 175.6 / 262.0 | 4.24 |
 
 #### Desktop — AMD Ryzen 9 5950X (16-core, AVX2+FMA, median of 5 runs)
 
 | Depth | Cold Agent (ms) | Cached Agent (ms) | Cached tok/s | STT (ms) | TTS (ms) | Cold E2E (ms) | Cached E2E (ms) | Idle / Peak RSS (MiB) | CPU-s / turn |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=4` | 99.7 | 29.9 | 1070.2 | 14.0 | 171.2 | 288.1 | **216.1** | 189.4 / 243.5 | 0.79 |
-| `L=8` | 191.7 | 44.7 | 626.4 | 14.1 | 176.2 | 397.6 | **237.2** | 189.5 / 248.0 | 0.98 |
-| `L=12` | 326.9 | 109.8 | 446.3 | 11.6 | 156.9 | 516.9 | **279.8** | 189.4 / 254.7 | 1.13 |
-| `L=16` | 685.1 | 161.8 | 352.3 | 13.1 | 157.4 | 859.2 | **333.0** | 189.5 / 262.6 | 1.32 |
-| `L=20` | 432.4 | 106.8 | 262.2 | 11.9 | 156.8 | 610.4 | **276.5** | 189.5 / 269.9 | 1.32 |
+| `L=4` | 80.3 | 25.7 | 1945.5 | 12.6 | 57.4 | 173.2 | **95.4** | 176.4 / 239.2 | 0.43 |
+| `L=8` | 130.0 | 48.3 | 1097.3 | 12.5 | 59.4 | 214.7 | **117.9** | 177.0 / 245.7 | 0.53 |
+| `L=12` | 196.5 | 62.2 | 803.9 | 12.1 | 60.1 | 284.3 | **134.7** | 176.8 / 251.3 | 0.67 |
+| `L=16` | 270.3 | 147.9 | 588.2 | 12.2 | 58.9 | 355.7 | **221.9** | 176.8 / 257.4 | 0.85 |
+| `L=20` | 350.6 | 100.9 | 505.5 | 10.1 | 57.4 | 437.0 | **170.2** | 176.8 / 263.4 | 0.91 |
 
 ### Reproducing End-to-End Container Benchmarks
 
@@ -64,52 +64,52 @@ Full `STT (L=8) → Agent (L=4..20) → TTS (Pico)` turn measured against the si
 
 ## STT (`quickwah-stt` / Whistle)
 
-> Measured end-to-end over Wyoming TCP (`QUICKWAH_LANGUAGE=en`, `L=8`) on pure-Rust `emerconn/quickwah:v0.5.0` (`FROM scratch`, **19.9 MB** image with `whistle.cact` baked in).
+> Measured end-to-end over Wyoming TCP (`QUICKWAH_STT_LANGUAGE=en`, `L=8`) on pure-Rust `ghcr.io/emerconn/quickwah-stt:v0.9.0` (`FROM scratch`, **20.4 MB** unpacked / **17.6 MB** compressed image with `whistle.cact` baked in).
 >
 > **Accuracy**: **0 dropped words** across all runs (`L=8`, `L=6`, `L=4`, burst, and live-stream).
 
-### NAS & Desktop (`L=8`, `v0.5.0`)
+### NAS & Desktop (`L=8`, `v0.9.0`)
 
 | Metric | NAS — Celeron J4125 (4-core, SSE4.1 / no AVX) | Desktop — Ryzen 9 5950X (16-core, AVX2+FMA) |
 | --- | ---: | ---: |
-| Startup (`docker run` → `describe`) | **413 ms** | **192 ms** |
-| Memory (idle / post-request) | **31.5 / 52.8 MiB** | **35.8 / 58.3 MiB** |
-| CPU time (3.75s / 11s) | **0.33 / 1.13 CPU-s** | **0.07 / 0.21 CPU-s** |
-| `silence.wav` (1s) | **0.80 ms** | **0.20 ms** |
-| `jfk_short.wav` (3.75s, burst) | **113 ms** (33.1× RT) | **11.1 ms** (338× RT) |
-| `jfk.wav` (11s, burst) | **433 ms** (25.4× RT) | **37.6 ms** (293× RT) |
-| Live-stream tail (3.75s / 11s) | **114 ms / 380 ms** (`≤ burst`) | **13.3 ms / 41.2 ms** |
-| Live-stream tail + 1.0s VAD silence (`--reuse-encoder-on-silence`) | **150 ms / 268 ms** | **11.2 ms / 24.1 ms** |
+| Startup (`docker run` → `describe`) | **420 ms** | **236 ms** |
+| Memory (idle / post-request) | **33.0 / 60.8 MiB** | **33.7 / 60.6 MiB** |
+| CPU time (3.75s / 11s) | **0.34 / 1.09 CPU-s** | **0.06 / 0.18 CPU-s** |
+| `silence.wav` (1s) | **0.60 ms** | **0.20 ms** |
+| `jfk_short.wav` (3.75s, burst) | **112 ms** (33.6× RT) | **10.2 ms** (368× RT) |
+| `jfk.wav` (11s, burst) | **394 ms** (27.9× RT) | **38.1 ms** (289× RT) |
+| Live-stream tail (3.75s / 11s) | **115 ms / 353 ms** (`≤ burst` on 11s) | **10.4 ms / 35.7 ms** |
+| Live-stream tail + 1.0s VAD silence (`--reuse-encoder-on-silence`) | **136 ms / 241 ms** | **9.6 ms / 20.7 ms** |
 
-### Decoder Layer Scaling (`QUICKWAH_LAYERS`)
+### Decoder Layer Scaling (`QUICKWAH_STT_LAYERS`)
 
-`quickwah` `v0.5.0` latency and CPU time across decoder layer depths (0 dropped words at all depths; startup time and memory are unchanged across layers):
+`quickwah-stt` `v0.9.0` latency and CPU time across decoder layer depths (0 dropped words at all depths; startup time and memory are unchanged across layers):
 
 | Hardware & Metric | `L=8` | `L=6` | `L=4` |
 | --- | ---: | ---: | ---: |
-| NAS — `jfk_short.wav` (3.75s, burst / live-stream) | 113 / 114 ms | 97 / 99 ms | **79 / 78 ms** |
-| NAS — `jfk.wav` (11s, burst / live-stream) | 433 / 380 ms | 361 / 319 ms | **303 / 262 ms** |
-| NAS — CPU time (3.75s / 11s) | 0.33 / 1.13 CPU-s | 0.28 / 0.97 CPU-s | **0.24 / 0.83 CPU-s** |
-| Desktop — `jfk_short.wav` (3.75s, burst / live-stream) | 11.1 / 13.3 ms | 12.9 / 12.0 ms | **8.5 / 10.7 ms** |
-| Desktop — `jfk.wav` (11s, burst / live-stream) | 37.6 / 41.2 ms | **30.7** / 40.9 ms | 31.7 / **25.9 ms** |
-| Desktop — CPU time (3.75s / 11s) | 0.07 / 0.21 CPU-s | 0.06 / 0.20 CPU-s | **0.05 / 0.17 CPU-s** |
+| NAS — `jfk_short.wav` (3.75s, burst / live-stream) | 112 / 115 ms | 99 / 91 ms | **75 / 78 ms** |
+| NAS — `jfk.wav` (11s, burst / live-stream) | 394 / 353 ms | 338 / 304 ms | **286 / 261 ms** |
+| NAS — CPU time (3.75s / 11s) | 0.34 / 1.09 CPU-s | 0.28 / 0.93 CPU-s | **0.25 / 0.80 CPU-s** |
+| Desktop — `jfk_short.wav` (3.75s, burst / live-stream) | 10.2 / 10.4 ms | 11.4 / 9.3 ms | **9.7 / 7.2 ms** |
+| Desktop — `jfk.wav` (11s, burst / live-stream) | 38.1 / 35.7 ms | 28.8 / 31.9 ms | **25.6 / 27.7 ms** |
+| Desktop — CPU time (3.75s / 11s) | 0.06 / 0.18 CPU-s | 0.06 / 0.16 CPU-s | **0.05 / 0.14 CPU-s** |
 
 ### Comparison to Other Wyoming STT Servers
 
-Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s voice command (`quickwah` and `arpena/whistle-wyoming` directly measured on Celeron J4125; other servers are typical CPU-only ranges; ratios are vs `quickwah` at default `L=8`):
+Typical CPU-only performance on J4125 / Raspberry Pi-class hardware for a ~3.75s voice command (`quickwah-stt` and `arpena/whistle-wyoming` directly measured on Celeron J4125; other servers are typical CPU-only ranges; ratios are vs `quickwah-stt` at default `L=8`):
 
 | Wyoming STT Server | Latency | Image Size | CPU Time / Command | Memory | Live-Streaming | HA Keyword Biasing |
 | --- | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`quickwah` (`v0.5.0`)** | **0.08–0.11s** | **19.9 MB** | **0.24–0.33 CPU-s** | **32–53 MiB** | ✅ | ✅ |
-| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s (19.0× slower) | 184 MB (9.2× larger) | 6.43 CPU-s (19.7× more) | 48–64 MiB (1.2–1.5× more) | ❌ | ✅ |
-| `faster-whisper` (`small-int8`) | ~3–8s (~27–71× slower) | ~800 MB–1.5 GB (~40–75× larger) | ~10–25 CPU-s (~31–77× more) | ~500–800 MiB (~9–15× more) | ❌ | ❌ |
-| `faster-whisper` (`base-int8`) | ~1.5–3s (~13–27× slower) | ~800 MB–1.5 GB (~40–75× larger) | ~4–10 CPU-s (~12–31× more) | ~300–500 MiB (~6–9× more) | ❌ | ❌ |
-| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s (~7–13× slower) | ~800 MB–1.5 GB (~40–75× larger) | ~2–5 CPU-s (~6–15× more) | ~200–350 MiB (~4–7× more) | ❌ | ❌ |
-| `whisper.cpp` (`base` / `small`) | ~1.5–5s (~13–44× slower) | ~100–250 MB (~5–13× larger) | ~4–18 CPU-s (~12–55× more) | ~150–400 MiB (~3–8× more) | ⚠️ Usually no | ❌ |
-| `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s (~2.6–8× slower) | ~200–400 MB (~10–20× larger) | ~1–3 CPU-s (~3–9× more) | ~150–400 MiB (~3–8× more) | ⚠️ Model-dependent | ❌ |
-| `wyoming-vosk` | ~0.2–0.5s (~1.8–4.4× slower) | ~150–300 MB (~8–15× larger) | ~0.3–0.8 CPU-s (comparable–2.5× more) | ~100–200 MiB (~2–4× more) | ✅ | ⚠️ Limited |
+| **`quickwah-stt` (`v0.9.0`)** | **0.08–0.11s** | **20.4 MB** | **0.25–0.34 CPU-s** | **33–61 MiB** | ✅ | ✅ |
+| `arpena/whistle-wyoming` (`0.3.0`) | 2.15s (19.3× slower) | 184 MB (9.0× larger) | 6.43 CPU-s (18.9× more) | 48–64 MiB (1.1–1.5× more) | ❌ | ✅ |
+| `faster-whisper` (`small-int8`) | ~3–8s (~27–72× slower) | ~800 MB–1.5 GB (~39–74× larger) | ~10–25 CPU-s (~29–74× more) | ~500–800 MiB (~8–13× more) | ❌ | ❌ |
+| `faster-whisper` (`base-int8`) | ~1.5–3s (~13–27× slower) | ~800 MB–1.5 GB (~39–74× larger) | ~4–10 CPU-s (~12–29× more) | ~300–500 MiB (~5–8× more) | ❌ | ❌ |
+| `faster-whisper` (`tiny-int8`) | ~0.8–1.5s (~7–13× slower) | ~800 MB–1.5 GB (~39–74× larger) | ~2–5 CPU-s (~6–15× more) | ~200–350 MiB (~3–6× more) | ❌ | ❌ |
+| `whisper.cpp` (`base` / `small`) | ~1.5–5s (~13–45× slower) | ~100–250 MB (~5–12× larger) | ~4–18 CPU-s (~12–53× more) | ~150–400 MiB (~2.5–7× more) | ⚠️ Usually no | ❌ |
+| `sherpa-onnx` (Moonshine / Zipformer) | ~0.3–0.9s (~2.7–8× slower) | ~200–400 MB (~10–20× larger) | ~1–3 CPU-s (~3–9× more) | ~150–400 MiB (~2.5–7× more) | ⚠️ Model-dependent | ❌ |
+| `wyoming-vosk` | ~0.2–0.5s (~1.8–4.5× slower) | ~150–300 MB (~7–15× larger) | ~0.3–0.8 CPU-s (comparable–2.4× more) | ~100–200 MiB (~1.6–3.3× more) | ✅ | ⚠️ Limited |
 
-> Directly compared to `arpena/whistle-wyoming:0.3.0` (Python wrapper around Cactus Compute's native C++ `libcactus` engine), pure-Rust `quickwah` is **16.5–19.0× faster** on Celeron J4125 (`113 ms` vs `2,148 ms` on 3.75s; `433 ms` vs `7,137 ms` on 11s; `413 ms` vs `1,572 ms` startup; `17.7–19.7×` less CPU) and **6.8–15.7× faster** on Ryzen 9 5950X (`11.1 ms` vs `75 ms` on 3.75s; `37.6 ms` vs `592 ms` on 11s; `192 ms` vs `601 ms` startup; `5.0–18.7×` less CPU), with zero C/C++ FFI.
+> Directly compared to `arpena/whistle-wyoming:0.3.0` (Python wrapper around Cactus Compute's native C++ `libcactus` engine), pure-Rust `quickwah-stt` is **18.1–19.3× faster** on Celeron J4125 (`112 ms` vs `2,148 ms` on 3.75s; `394 ms` vs `7,137 ms` on 11s; `420 ms` vs `1,572 ms` startup; `18.9×` less CPU on 3.75s) and **7.4–15.5× faster** on Ryzen 9 5950X (`10.2 ms` vs `75 ms` on 3.75s; `38.1 ms` vs `592 ms` on 11s; `236 ms` vs `601 ms` startup), with zero C/C++ FFI.
 
 ### Reproducing STT Benchmarks
 
@@ -130,7 +130,7 @@ The repository includes a zero-dependency Wyoming benchmark client (`scripts/ben
 
 ## Conversation Agent (`quickwah-agent` / Needle 3)
 
-> **Engine & Agent Benchmarks (`crates/needle-engine` / `quickwah-agent`)**: Measured with the standalone `bench_needle` release binary (`models/needle3.cact`, 33.70 MiB, warmup=1, median of 5 runs, `max_tokens=128`).
+> **Engine & Agent Benchmarks (`crates/needle-engine` / `quickwah-agent`, `v0.9.0`)**: Measured with the standalone `bench_needle` release binary (`models/needle3.cact`, 33.70 MiB, warmup=1, median of 5 runs, `max_tokens=128`).
 >
 > Includes cold uncached baselines (`L=2..20`), **cached-prefix** (`PrefixKvCache`) utterance latency, **byte-level JSON Schema grammar-constrained decoding** (`ToolCallGrammar` / `TokenGrammarMask` / `generate_constrained`) overhead, and **probe-head** (`probe_pool`, `cactus_embed`, `confidence_head`) latency across `L=8, 12, 16, 20`. See [End-to-End & Multi-Target Containers](#end-to-end--multi-target-containers-quickwah--quickwah-sttagenttts) above for full container-to-container HTTP benchmarks.
 
@@ -138,12 +138,12 @@ The repository includes a zero-dependency Wyoming benchmark client (`scripts/ben
 
 | Host | CPU / SIMD Path | Threads | Model Load | RSS After Load | Peak `VmHWM` |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **NAS** | Intel Celeron J4125 @ 2.00 GHz (SSSE3/SSE4.1, no AVX) | 4 | 24.6 ms | 35.6 MiB | **78.7 MiB** |
-| **Desktop** | AMD Ryzen 9 5950X (AVX2+FMA) | 32 | 11.5 ms | 38.0 MiB | **88.2 MiB** |
+| **NAS** | Intel Celeron J4125 @ 2.00 GHz (SSSE3/SSE4.1, no AVX) | 4 | 25.1 ms | 35.9 MiB | **80.8 MiB** |
+| **Desktop** | AMD Ryzen 9 5950X (AVX2+FMA) | 32 | 13.2 ms | 38.2 MiB | **89.2 MiB** |
 
 ### Prefix KV Caching (`PrefixKvCache`) — Cold vs. Cached
 
-Pre-computing the static `<tools>` prompt prefix once into a `PrefixKvCache` and restoring it in-place (`restore_into`) per utterance achieves **100% exact token parity** with cold prefill while cutting prefill latency by **3.5–16.8×** and end-to-end turn latency by **2.8–3.5×** on the 6-tool Home Assistant prompt (`ha_assist_multi`, 420 prefix + 18 suffix = 438 tokens):
+Pre-computing the static `<tools>` prompt prefix once into a `PrefixKvCache` and restoring it in-place (`restore_into`) per utterance achieves **100% exact token parity** with cold prefill while cutting prefill latency by **2.8–15.0×** and end-to-end turn latency by **2.7–3.2×** on the 6-tool Home Assistant prompt (`ha_assist_multi`, 420 prefix + 18 suffix = 438 tokens):
 
 #### NAS — Celeron J4125 (4-core, SSSE3/SSE4.1 / no AVX)
 
@@ -151,19 +151,19 @@ Pre-computing the static `<tools>` prompt prefix once into a `PrefixKvCache` and
 
 | Depth | Prefix Build (ms) | Cold Prefill (ms) | Cached Prefill (ms) | Prefill Speedup | Cold E2E (ms) | Cached E2E (ms) | E2E Speedup | Prefix KV (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=8` | 944.51 | 850.92 | **50.86** | **16.73×** | 1263.50 | **447.32** | **2.82×** | 1408.2 |
-| `L=12` | 1400.14 | 1305.60 | **78.59** | **16.61×** | 1922.57 | **684.74** | **2.81×** | 1936.4 |
-| `L=16` | 2324.59 | 1778.10 | **106.87** | **16.64×** | 2635.24 | **946.87** | **2.78×** | 2464.6 |
-| `L=20` | 2318.73 | 2186.45 | **130.26** | **16.79×** | 3070.22 | **1015.20** | **3.02×** | 2992.8 |
+| `L=8` | 679.03 | 570.37 | **39.40** | **14.48×** | 832.65 | **300.40** | **2.77×** | 1408.2 |
+| `L=12` | 1022.59 | 876.87 | **58.49** | **14.99×** | 1258.09 | **444.65** | **2.83×** | 1936.4 |
+| `L=16` | 1290.95 | 1182.68 | **80.86** | **14.63×** | 1774.77 | **644.37** | **2.75×** | 2464.6 |
+| `L=20` | 1639.00 | 1470.98 | **98.69** | **14.91×** | 2046.30 | **652.66** | **3.14×** | 2992.8 |
 
 **`kitchen_lights`** (1 tool `set_lights`, 92 prefix + 12 suffix = 104 tokens):
 
 | Depth | Prefix Build (ms) | Cold Prefill (ms) | Cached Prefill (ms) | Prefill Speedup | Cold E2E (ms) | Cached E2E (ms) | E2E Speedup | Prefix KV (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=8` | 149.17 | 156.12 | **38.35** | **4.07×** | 386.36 | **267.85** | **1.44×** | 912.2 |
-| `L=12` | 221.15 | 238.38 | **58.02** | **4.11×** | 507.51 | **331.62** | **1.53×** | 1192.9 |
-| `L=16` | 294.92 | 321.52 | **77.87** | **4.13×** | 915.91 | **662.59** | **1.38×** | 1473.6 |
-| `L=20` | 374.15 | 403.31 | **97.67** | **4.13×** | 870.83 | **564.31** | **1.54×** | 1754.3 |
+| `L=8` | 149.27 | 105.82 | **15.90** | **6.66×** | 281.28 | **187.56** | **1.50×** | 912.2 |
+| `L=12` | 189.86 | 158.31 | **23.92** | **6.62×** | 369.48 | **232.00** | **1.59×** | 1192.9 |
+| `L=16` | 208.85 | 211.29 | **32.56** | **6.49×** | 661.36 | **480.25** | **1.38×** | 1473.6 |
+| `L=20` | 259.74 | 267.08 | **40.90** | **6.53×** | 631.28 | **389.24** | **1.62×** | 1754.3 |
 
 #### Desktop — Ryzen 9 5950X (16-core, AVX2+FMA)
 
@@ -171,72 +171,80 @@ Pre-computing the static `<tools>` prompt prefix once into a `PrefixKvCache` and
 
 | Depth | Prefix Build (ms) | Cold Prefill (ms) | Cached Prefill (ms) | Prefill Speedup | Cold E2E (ms) | Cached E2E (ms) | E2E Speedup | Prefix KV (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=8` | 232.71 | 233.84 | **16.54** | **14.14×** | 314.69 | **97.75** | **3.22×** | 1408.2 |
-| `L=12` | 344.17 | 353.34 | **24.50** | **14.42×** | 476.23 | **148.98** | **3.20×** | 1936.4 |
-| `L=16` | 461.05 | 474.88 | **33.21** | **14.30×** | 650.40 | **204.55** | **3.18×** | 2464.6 |
-| `L=20` | 581.01 | 589.57 | **41.48** | **14.21×** | 772.83 | **221.31** | **3.49×** | 2992.8 |
+| `L=8` | 118.37 | 112.46 | **9.36** | **12.01×** | 162.75 | **60.36** | **2.70×** | 1408.2 |
+| `L=12` | 172.16 | 176.36 | **13.93** | **12.66×** | 246.16 | **81.52** | **3.02×** | 1936.4 |
+| `L=16` | 237.67 | 230.18 | **18.64** | **12.35×** | 324.62 | **114.13** | **2.84×** | 2464.6 |
+| `L=20` | 290.06 | 291.19 | **23.23** | **12.54×** | 389.95 | **123.03** | **3.17×** | 2992.8 |
 
 **`kitchen_lights`** (1 tool `set_lights`, 92 prefix + 12 suffix = 104 tokens):
 
 | Depth | Prefix Build (ms) | Cold Prefill (ms) | Cached Prefill (ms) | Prefill Speedup | Cold E2E (ms) | Cached E2E (ms) | E2E Speedup | Prefix KV (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=8` | 27.72 | 28.46 | **8.08** | **3.52×** | 75.61 | **55.04** | **1.37×** | 912.2 |
-| `L=12` | 39.94 | 43.25 | **12.47** | **3.47×** | 100.19 | **69.96** | **1.43×** | 1192.9 |
-| `L=16` | 53.48 | 58.49 | **16.56** | **3.53×** | 179.80 | **140.07** | **1.28×** | 1473.6 |
-| `L=20` | 66.38 | 72.43 | **20.97** | **3.45×** | 168.38 | **117.24** | **1.44×** | 1754.3 |
+| `L=8` | 12.83 | 12.30 | **4.18** | **2.94×** | 48.21 | **39.43** | **1.22×** | 912.2 |
+| `L=12` | 19.63 | 18.01 | **5.93** | **3.04×** | 60.95 | **48.18** | **1.27×** | 1192.9 |
+| `L=16` | 25.02 | 23.86 | **8.49** | **2.81×** | 113.81 | **96.77** | **1.18×** | 1473.6 |
+| `L=20` | 32.82 | 30.23 | **10.63** | **2.84×** | 104.17 | **84.78** | **1.23×** | 1754.3 |
 
 ### Byte-Level JSON Grammar-Constrained Decoding (`ToolCallGrammar` / `TokenGrammarMask`)
 
-Measured on `ha_assist_multi` (6 HA Assist tools, cached prefix) comparing `generate_constrained` with `grammar = None` vs. `Some(&mask)`. One-time grammar compilation + vocabulary mask indexing takes **1.57 ms** on NAS and **0.34 ms** on Desktop. Every constrained run produces 100% schema-valid tool-call JSON (and at `L=12` prevents the unconstrained model from hallucinating an undeclared `set_thermostat` tool name, correcting it to `set_temperature`):
+Measured on `ha_assist_multi` (6 HA Assist tools, cached prefix) comparing `generate_constrained` with `grammar = None` vs. `Some(&mask)`. One-time grammar compilation + vocabulary mask indexing takes **1.55 ms** on NAS and **0.32 ms** on Desktop. Every constrained run produces 100% schema-valid tool-call JSON (and at `L=12` prevents the unconstrained model from hallucinating an undeclared `set_thermostat` tool name, correcting it to `set_temperature`):
 
 | Host | Depth | Unconstrained E2E (ms) | Constrained E2E (ms) | Overhead (ms) | Overhead (%) | Gen Tok (unc/con) | Valid JSON |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **NAS (J4125)** | `L=8` | 446.49 | 488.97 | +42.48 | +9.5% | 54 / 58 | ✅ |
-| **NAS (J4125)** | `L=12` | 684.12 | **682.45** | **-1.68** | **-0.2%** | 55 / 54 | ✅ |
-| **NAS (J4125)** | `L=16` | 952.61 | **956.62** | **+4.01** | **+0.4%** | 58 / 58 | ✅ |
-| **NAS (J4125)** | `L=20` | 1027.91 | **1041.11** | **+13.20** | **+1.3%** | 49 / 50 | ✅ |
-| **Desktop (5950X)** | `L=8` | 97.92 | 104.41 | +6.50 | +6.6% | 53 / 57 | ✅ |
-| **Desktop (5950X)** | `L=12` | 148.12 | **145.94** | **-2.18** | **-1.5%** | 55 / 54 | ✅ |
-| **Desktop (5950X)** | `L=16` | 204.50 | **205.23** | **+0.74** | **+0.4%** | 58 / 58 | ✅ |
-| **Desktop (5950X)** | `L=20` | 218.51 | **222.05** | **+3.54** | **+1.6%** | 49 / 49 | ✅ |
+| **NAS (J4125)** | `L=8` | 306.19 | 313.14 | +6.95 | +2.3% | 55 / 55 | ✅ |
+| **NAS (J4125)** | `L=12` | 439.91 | **442.86** | **+2.94** | **+0.7%** | 55 / 54 | ✅ |
+| **NAS (J4125)** | `L=16` | 615.79 | **625.41** | **+9.62** | **+1.6%** | 58 / 58 | ✅ |
+| **NAS (J4125)** | `L=20` | 656.13 | **676.77** | **+20.64** | **+3.1%** | 49 / 50 | ✅ |
+| **Desktop (5950X)** | `L=8` | 60.02 | 61.21 | +1.18 | +2.0% | 59 / 59 | ✅ |
+| **Desktop (5950X)** | `L=12` | 82.81 | **81.98** | **-0.82** | **-1.0%** | 55 / 54 | ✅ |
+| **Desktop (5950X)** | `L=16` | 125.21 | **123.35** | **-1.86** | **-1.5%** | 58 / 58 | ✅ |
+| **Desktop (5950X)** | `L=20` | 130.02 | **131.35** | **+1.33** | **+1.0%** | 49 / 49 | ✅ |
 
 ### Think-Token Budget Sweep (`max_think_tokens`)
 
-Measured on `ha_assist_multi` (cached prefix, `PrefixKvCache::restore_into`, `ProbeAccumulator` disabled) across `max_think_tokens` budgets (`0`, `8`, `16`, `32`, `unlimited`). At `L=12`, setting `QUICKWAH_AGENT_MAX_THINK_TOKENS=0` emits `<think></think><tool_call>` immediately, cutting generated tokens from `54` to `26` and E2E latency by **1.92×** on NAS (`649.50 → 337.49 ms`) and **1.81×** on Desktop (`141.79 → 78.45 ms`) while preserving the exact `set_temperature` tool call. Mid-thought truncation (`8`, `16`) can cause empty `[]` tool outputs at `L=16`, so validate budgets at your chosen depth.
+Measured on `ha_assist_multi` (cached prefix, `PrefixKvCache::restore_into`, `ProbeAccumulator` disabled) across `max_think_tokens` budgets (`0`, `8`, `16`, `32`, `unlimited`). At `L=12`, setting `QUICKWAH_AGENT_MAX_THINK_TOKENS=0` emits `<think></think><tool_call>` immediately, cutting generated tokens from `55` to `27` and E2E latency by **1.89×** on NAS (`433.65 → 229.67 ms`) and **1.64×** on Desktop (`81.28 → 49.59 ms`) while preserving the exact `set_temperature` tool call. Mid-thought truncation (`16`) can steer `L=16` / `L=20` onto a wrong tool, so validate budgets at your chosen depth.
 
 #### NAS — Celeron J4125 (4-core, SSSE3/SSE4.1 / no AVX)
 
 | Depth | Budget | E2E (ms) | Gen Tok | Think Tok | Valid JSON | Correct Tool Call |
 | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| `L=8` | `0` / `8` / `16` / `32` / `unlimited` | 78.30 / 132.11 / 183.04 / 467.04 / 467.06 | 5 / 13 / 21 / 57 / 57 | 0 / 8 / 16 / 27 / 27 | ✅ | ❌ |
-| `L=12` | `0` | **337.49** | 26 | 0 | ✅ | ✅ |
-| `L=12` | `8` | **424.02** | 34 | 8 | ✅ | ✅ |
-| `L=12` | `16` | **521.97** | 42 | 16 | ✅ | ✅ |
-| `L=12` | `32` | 651.00 | 54 | 28 | ✅ | ✅ |
-| `L=12` | `unlimited` | 649.50 | 54 | 28 | ✅ | ✅ |
-| `L=16` | `0` | **443.88** | 26 | 0 | ✅ | ✅ |
-| `L=16` | `8` | 270.96 | 13 | 8 | ✅ | ❌ (`[]`) |
-| `L=16` | `16` | 360.55 | 21 | 16 | ✅ | ❌ (`[]`) |
-| `L=16` | `32` | 913.20 | 57 | 31 | ✅ | ✅ |
-| `L=16` | `unlimited` | 912.80 | 57 | 31 | ✅ | ✅ |
-| `L=20` | `0` / `8` / `16` / `32` / `unlimited` | 166.03 / 307.91 / 456.10 / 731.38 / 733.99 | 5 / 13 / 21 / 36 / 36 | 0 / 8 / 16 / 31 / 31 | ✅ | ❌ (`[]`) |
+| `L=8` | `0` | **162.97** | 27 | 0 | ✅ | ✅ |
+| `L=8` | `8` / `16` / `32` / `unlimited` | 237.18 / 254.29 / 315.38 / 312.34 | 39 / 47 / 58 / 58 | 8 / 16 / 27 / 27 | ✅ | ❌ |
+| `L=12` | `0` | **229.67** | 27 | 0 | ✅ | ✅ |
+| `L=12` | `8` | **283.32** | 35 | 8 | ✅ | ✅ |
+| `L=12` | `16` | **341.16** | 43 | 16 | ✅ | ✅ |
+| `L=12` | `32` | 435.09 | 55 | 28 | ✅ | ✅ |
+| `L=12` | `unlimited` | 433.65 | 55 | 28 | ✅ | ✅ |
+| `L=16` | `0` | **308.90** | 27 | 0 | ✅ | ✅ |
+| `L=16` | `8` | **376.05** | 35 | 8 | ✅ | ✅ |
+| `L=16` | `16` | 462.18 | 44 | 16 | ✅ | ❌ |
+| `L=16` | `32` | 604.90 | 58 | 31 | ✅ | ✅ |
+| `L=16` | `unlimited` | 603.74 | 58 | 31 | ✅ | ✅ |
+| `L=20` | `0` | **375.97** | 27 | 0 | ✅ | ✅ |
+| `L=20` | `8` | **466.92** | 35 | 8 | ✅ | ✅ |
+| `L=20` | `16` / `32` / `unlimited` | 569.69 / 657.78 / 654.08 | 44 / 50 / 50 | 16 / 22 / 22 | ✅ | ❌ |
 
 #### Desktop — Ryzen 9 5950X (16-core, AVX2+FMA)
 
 | Depth | Budget | E2E (ms) | Gen Tok | Think Tok | Valid JSON | Correct Tool Call |
 | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| `L=8` | `0` / `8` / `16` / `32` / `unlimited` | 19.96 / 31.91 / 44.42 / 102.23 / 101.47 | 5 / 13 / 21 / 57 / 57 | 0 / 8 / 16 / 27 / 27 | ✅ | ❌ |
-| `L=12` | `0` | **78.45** | 26 | 0 | ✅ | ✅ |
-| `L=12` | `8` | **95.95** | 34 | 8 | ✅ | ✅ |
-| `L=12` | `16` | **113.93** | 42 | 16 | ✅ | ✅ |
-| `L=12` | `32` | 142.39 | 54 | 28 | ✅ | ✅ |
-| `L=12` | `unlimited` | 141.79 | 54 | 28 | ✅ | ✅ |
-| `L=16` | `0` | **101.22** | 26 | 0 | ✅ | ✅ |
-| `L=16` | `8` | 63.36 | 13 | 8 | ✅ | ❌ (`[]`) |
-| `L=16` | `16` | 86.40 | 21 | 16 | ✅ | ❌ (`[]`) |
-| `L=16` | `32` | 197.31 | 57 | 31 | ✅ | ✅ |
-| `L=16` | `unlimited` | 196.78 | 57 | 31 | ✅ | ✅ |
-| `L=20` | `0` / `8` / `16` / `32` / `unlimited` | 49.92 / 79.54 / 108.44 / 164.38 / 165.84 | 5 / 13 / 21 / 36 / 36 | 0 / 8 / 16 / 31 / 31 | ✅ | ❌ (`[]`) |
+| `L=8` | `0` | **34.06** | 27 | 0 | ✅ | ✅ |
+| `L=8` | `8` / `16` / `32` / `unlimited` | 46.75 / 52.08 / 59.60 / 60.26 | 39 / 47 / 58 / 58 | 8 / 16 / 27 / 27 | ✅ | ❌ |
+| `L=12` | `0` | **49.59** | 27 | 0 | ✅ | ✅ |
+| `L=12` | `8` | **59.34** | 35 | 8 | ✅ | ✅ |
+| `L=12` | `16` | **69.08** | 43 | 16 | ✅ | ✅ |
+| `L=12` | `32` | 83.55 | 55 | 28 | ✅ | ✅ |
+| `L=12` | `unlimited` | 81.28 | 55 | 28 | ✅ | ✅ |
+| `L=16` | `0` | **61.92** | 27 | 0 | ✅ | ✅ |
+| `L=16` | `8` | **76.19** | 35 | 8 | ✅ | ✅ |
+| `L=16` | `16` | 89.78 | 44 | 16 | ✅ | ❌ |
+| `L=16` | `32` | 112.77 | 58 | 31 | ✅ | ✅ |
+| `L=16` | `unlimited` | 111.92 | 58 | 31 | ✅ | ✅ |
+| `L=20` | `0` | **81.46** | 27 | 0 | ✅ | ✅ |
+| `L=20` | `8` | **92.50** | 35 | 8 | ✅ | ✅ |
+| `L=20` | `16` | 110.45 | 44 | 16 | ✅ | ❌ |
+| `L=20` | `32` | 118.45 | 49 | 22 | ✅ | ✅ |
+| `L=20` | `unlimited` | 119.08 | 49 | 22 | ✅ | ✅ |
 
 ### Cached-Prefix `ProbeAccumulator` Off vs. On
 
@@ -244,16 +252,14 @@ When confidence gating is disabled (`QUICKWAH_AGENT_ACT_THRESHOLD=0.0` and `QUIC
 
 | Host | Depth | Probe Off E2E (ms) | Probe On E2E (ms) | Savings (ms) | Savings (%) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **NAS (J4125)** | `L=8` | **465.78** | 483.53 | +17.74 | +3.7% |
-| **NAS (J4125)** | `L=12` | **650.09** | 682.27 | +32.18 | +4.7% |
-| **NAS (J4125)** | `L=16` | **919.18** | 935.86 | +16.68 | +1.8% |
-| **NAS (J4125)** | `L=20` | **735.24** | 756.48 | +21.24 | +2.8% |
-| **Desktop (5950X)** | `L=8` | **102.05** | 103.48 | +1.43 | +1.4% |
-| **Desktop (5950X)** | `L=12` | **142.41** | 145.63 | +3.22 | +2.2% |
-| **Desktop (5950X)** | `L=16` | **198.38** | 199.77 | +1.38 | +0.7% |
-| **Desktop (5950X)** | `L=20` | **164.47** | 169.36 | +4.89 | +2.9% |
-
-> **Apples-to-apples note (`L=20`):** Both the Think-Token Budget Sweep and `ProbeAccumulator` Off vs. On tables run with `think_repetition_penalty = 1.15` and `force_tool_call_after_think = true`, whereas the Prefix KV Caching and Grammar-Constrained tables above use `GenerateOptions::default()` (`think_repetition_penalty = 1.0`, `force_tool_call_after_think = false`). At `L=12` both modes generate 54 tokens with the correct `set_temperature` tool call, but at `L=20` the `rep=1.15` + `force_tool_call_after_think=true` configuration emits an empty `[]` tool call in only 36 tokens (vs. 50 tokens for the full tool call under default options). As a result, `L=20` appears artificially faster than `L=16` (57 tokens) here; use the Grammar-Constrained or Prefix KV Caching tables for apples-to-apples `L=20` latency comparisons.
+| **NAS (J4125)** | `L=8` | **314.64** | 333.77 | +19.13 | +5.7% |
+| **NAS (J4125)** | `L=12` | **458.12** | 480.16 | +22.04 | +4.6% |
+| **NAS (J4125)** | `L=16` | **600.03** | 623.18 | +23.15 | +3.7% |
+| **NAS (J4125)** | `L=20` | **657.11** | 684.30 | +27.18 | +4.0% |
+| **Desktop (5950X)** | `L=8` | **60.18** | 62.05 | +1.87 | +3.0% |
+| **Desktop (5950X)** | `L=12` | **83.08** | 87.00 | +3.92 | +4.5% |
+| **Desktop (5950X)** | `L=16` | **110.89** | 114.42 | +3.53 | +3.1% |
+| **Desktop (5950X)** | `L=20` | **117.59** | 122.86 | +5.27 | +4.3% |
 
 ### Probe Heads (`forward_with_probe`, `probe_pool`, `cactus_embed`, `confidence_head`)
 
@@ -261,22 +267,22 @@ End-to-end `forward_with_probe` (backbone without `lm_head` + `probe_pool` + L2-
 
 | Host | Input (Tokens) | Depth | `forward_with_probe` (ms) | `probe_pool` (ms) | `l2_normalize` (µs) | `confidence_head` (µs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| **NAS (J4125)** | `short_utterance` (7) | `L=8` | **21.29** | 0.43 | 4.5 | 12.4 |
-| **NAS (J4125)** | `short_utterance` (7) | `L=12` | **31.84** | 0.61 | 4.3 | 11.9 |
-| **NAS (J4125)** | `short_utterance` (7) | `L=16` | **42.21** | 0.78 | 4.4 | 12.4 |
-| **NAS (J4125)** | `short_utterance` (7) | `L=20` | **52.65** | 0.91 | 4.3 | 11.9 |
-| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=8` | 184.26 | 2.67 | 5.7 | 14.4 |
-| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=12` | 271.72 | 3.71 | 5.7 | 14.2 |
-| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=16` | 363.88 | 4.83 | 5.4 | 14.5 |
-| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=20` | 454.15 | 5.90 | 5.6 | 14.9 |
-| **Desktop (5950X)** | `short_utterance` (7) | `L=8` | **3.50** | 0.07 | 2.2 | 2.9 |
-| **Desktop (5950X)** | `short_utterance` (7) | `L=12` | **5.25** | 0.10 | 2.2 | 2.9 |
-| **Desktop (5950X)** | `short_utterance` (7) | `L=16` | **6.96** | 0.12 | 2.2 | 2.9 |
-| **Desktop (5950X)** | `short_utterance` (7) | `L=20` | **8.72** | 0.15 | 2.2 | 2.9 |
-| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=8` | 29.86 | 0.48 | 2.3 | 3.0 |
-| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=12` | 45.00 | 0.73 | 2.3 | 3.0 |
-| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=16` | 61.42 | 0.92 | 2.3 | 3.0 |
-| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=20` | 76.86 | 1.18 | 2.4 | 3.0 |
+| **NAS (J4125)** | `short_utterance` (7) | `L=8` | **9.36** | 0.41 | 10.2 | 18.4 |
+| **NAS (J4125)** | `short_utterance` (7) | `L=12` | **13.39** | 0.57 | 10.0 | 18.3 |
+| **NAS (J4125)** | `short_utterance` (7) | `L=16` | **18.08** | 0.72 | 10.1 | 18.3 |
+| **NAS (J4125)** | `short_utterance` (7) | `L=20` | **24.12** | 0.87 | 10.1 | 18.5 |
+| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=8` | 129.16 | 2.65 | 12.0 | 20.9 |
+| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=12` | 197.35 | 3.80 | 12.0 | 22.0 |
+| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=16` | 254.69 | 4.72 | 12.4 | 21.5 |
+| **NAS (J4125)** | `kitchen_lights_prompt` (104) | `L=20` | 374.69 | 5.78 | 12.9 | 21.7 |
+| **Desktop (5950X)** | `short_utterance` (7) | `L=8` | **3.07** | 0.06 | 2.3 | 1.3 |
+| **Desktop (5950X)** | `short_utterance` (7) | `L=12` | **4.46** | 0.08 | 2.4 | 1.4 |
+| **Desktop (5950X)** | `short_utterance` (7) | `L=16` | **6.15** | 0.12 | 2.4 | 1.6 |
+| **Desktop (5950X)** | `short_utterance` (7) | `L=20` | **7.28** | 0.14 | 2.5 | 1.4 |
+| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=8` | 13.82 | 0.52 | 2.4 | 1.4 |
+| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=12` | 21.14 | 0.72 | 2.4 | 1.4 |
+| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=16` | 27.68 | 0.94 | 2.7 | 1.6 |
+| **Desktop (5950X)** | `kitchen_lights_prompt` (104) | `L=20` | 37.34 | 1.17 | 2.5 | 1.5 |
 
 ### Cold Uncached Baseline (`L=2..20`)
 
@@ -286,23 +292,23 @@ End-to-end `forward_with_probe` (backbone without `lm_head` + `probe_pool` + L2-
 
 | Depth | Gen Tok | Prefill (ms) | Prefill (tok/s) | Decode (ms/tok) | Decode (tok/s) | E2E (ms) | KV Cache (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=2` | 128 | 43.70 | 2380.0 | 1.45 | 690.8 | 227.33 | 454.7 |
-| `L=4` | 54 | 78.38 | 1326.9 | 2.22 | 449.9 | 198.41 | 571.0 |
-| `L=8` | 54 | 155.49 | 668.8 | 4.10 | 243.7 | 377.32 | 803.5 |
-| `L=12` | 45 | 236.60 | 439.6 | 5.97 | 167.4 | 505.24 | 1036.0 |
-| `L=16` | 71 | 321.02 | 324.0 | 8.32 | 120.2 | 911.86 | 1268.5 |
-| `L=20` | 47 | 404.78 | 256.9 | 10.25 | 97.5 | 889.43 | 1501.0 |
+| `L=2` | 128 | 28.80 | 3611.1 | 1.32 | 756.0 | 196.78 | 454.7 |
+| `L=4` | 54 | 51.65 | 2013.5 | 1.94 | 515.3 | 157.08 | 571.0 |
+| `L=8` | 54 | 106.28 | 978.5 | 3.31 | 302.3 | 286.45 | 803.5 |
+| `L=12` | 45 | 157.54 | 660.2 | 4.78 | 209.2 | 371.80 | 1036.0 |
+| `L=16` | 71 | 218.20 | 476.6 | 6.21 | 161.0 | 666.85 | 1268.5 |
+| `L=20` | 47 | 272.78 | 381.3 | 7.67 | 130.3 | 643.98 | 1501.0 |
 
 **`ha_assist_multi`** (6 HA Assist tools: *"set the living room thermostat to 70 degrees fahrenheit"*, 438 prompt tokens):
 
 | Depth | Gen Tok | Prefill (ms) | Prefill (tok/s) | Decode (ms/tok) | Decode (tok/s) | E2E (ms) | KV Cache (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=2` | 128 | 226.70 | 1932.1 | 2.35 | 426.1 | 522.16 | 821.5 |
-| `L=4` | 62 | 422.53 | 1036.6 | 3.95 | 253.4 | 667.52 | 819.5 |
-| `L=8` | 54 | 867.81 | 504.7 | 7.31 | 136.7 | 1262.80 | 1299.5 |
-| `L=12` | 55 | 1313.54 | 333.5 | 11.04 | 90.6 | 1920.84 | 1779.5 |
-| `L=16` | 58 | 1739.33 | 251.8 | 14.68 | 68.1 | 2601.72 | 2259.5 |
-| `L=20` | 49 | 2195.51 | 199.5 | 18.26 | 54.8 | 3081.91 | 2739.5 |
+| `L=2` | 128 | 159.41 | 2747.6 | 1.59 | 628.6 | 358.02 | 821.5 |
+| `L=4` | 62 | 320.63 | 1366.1 | 2.58 | 387.7 | 478.40 | 819.5 |
+| `L=8` | 55 | 578.33 | 757.4 | 4.83 | 207.2 | 846.09 | 1299.5 |
+| `L=12` | 55 | 933.70 | 469.1 | 7.14 | 140.1 | 1349.26 | 1779.5 |
+| `L=16` | 58 | 1169.38 | 374.6 | 9.48 | 105.5 | 1719.16 | 2259.5 |
+| `L=20` | 49 | 1487.36 | 294.5 | 11.34 | 88.2 | 2043.00 | 2739.5 |
 
 #### Desktop — Ryzen 9 5950X (16-core, AVX2+FMA)
 
@@ -310,23 +316,23 @@ End-to-end `forward_with_probe` (backbone without `lm_head` + `probe_pool` + L2-
 
 | Depth | Gen Tok | Prefill (ms) | Prefill (tok/s) | Decode (ms/tok) | Decode (tok/s) | E2E (ms) | KV Cache (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=2` | 128 | 7.92 | 13137.7 | 0.33 | 3049.1 | 49.55 | 454.7 |
-| `L=4` | 54 | 14.25 | 7296.2 | 0.47 | 2127.5 | 38.92 | 571.0 |
-| `L=8` | 54 | 29.09 | 3575.6 | 0.90 | 1113.1 | 77.23 | 803.5 |
-| `L=12` | 45 | 43.09 | 2413.3 | 1.28 | 781.4 | 100.72 | 1036.0 |
-| `L=16` | 71 | 57.96 | 1794.5 | 1.71 | 586.2 | 177.96 | 1268.5 |
-| `L=20` | 47 | 72.01 | 1444.2 | 2.03 | 491.9 | 167.57 | 1501.0 |
+| `L=2` | 128 | 3.65 | 28457.3 | 0.26 | 3815.7 | 36.92 | 454.7 |
+| `L=4` | 54 | 5.73 | 18146.8 | 0.37 | 2722.0 | 25.88 | 571.0 |
+| `L=8` | 54 | 11.87 | 8762.8 | 0.67 | 1490.7 | 47.84 | 803.5 |
+| `L=12` | 45 | 17.45 | 5959.9 | 0.96 | 1046.5 | 60.18 | 1036.0 |
+| `L=16` | 71 | 22.74 | 4573.8 | 1.25 | 802.9 | 112.03 | 1268.5 |
+| `L=20` | 47 | 29.68 | 3504.1 | 1.56 | 641.7 | 102.81 | 1501.0 |
 
 **`ha_assist_multi`** (6 HA Assist tools, 438 prompt tokens):
 
 | Depth | Gen Tok | Prefill (ms) | Prefill (tok/s) | Decode (ms/tok) | Decode (tok/s) | E2E (ms) | KV Cache (KiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L=2` | 128 | 60.79 | 7205.4 | 0.47 | 2137.6 | 120.34 | 821.5 |
-| `L=4` | 62 | 118.35 | 3700.9 | 0.81 | 1231.7 | 169.38 | 819.5 |
-| `L=8` | 53 | 232.37 | 1884.9 | 1.51 | 661.3 | 311.92 | 1299.5 |
-| `L=12` | 55 | 353.19 | 1240.1 | 2.22 | 450.9 | 475.17 | 1779.5 |
-| `L=16` | 58 | 472.26 | 927.5 | 2.96 | 338.0 | 642.52 | 2259.5 |
-| `L=20` | 49 | 590.66 | 741.5 | 3.62 | 276.2 | 766.60 | 2739.5 |
+| `L=2` | 128 | 30.06 | 14571.5 | 0.30 | 3384.7 | 67.72 | 821.5 |
+| `L=4` | 62 | 57.31 | 7643.3 | 0.46 | 2159.0 | 86.24 | 819.5 |
+| `L=8` | 59 | 114.00 | 3842.1 | 0.86 | 1157.8 | 164.22 | 1299.5 |
+| `L=12` | 55 | 171.61 | 2552.2 | 1.25 | 797.4 | 242.17 | 1779.5 |
+| `L=16` | 58 | 230.01 | 1904.2 | 1.62 | 615.9 | 324.18 | 2259.5 |
+| `L=20` | 49 | 288.49 | 1518.2 | 2.01 | 496.6 | 388.21 | 2739.5 |
 
 ### Reproducing Needle 3 Benchmarks
 
@@ -342,7 +348,7 @@ cargo run --release --example bench_needle
 
 ## KittenTTS 2 (`tts-engine` — Pico 7.2M & Nano 17M)
 
-Measured with `crates/tts-engine/examples/bench_tts.rs` (release build, `--warmup 1 --runs 5`, voice `eleanor`, speed `1.0`, 24 kHz output, FP32 `safetensors` weights) on Desktop and via `scripts/bench-tts-nas.sh` (static `x86_64-unknown-linux-musl` binary) on the NAS.
+Measured on `v0.9.0` with `crates/tts-engine/examples/bench_tts.rs` (release build, `--warmup 1 --runs 5`, voice `eleanor`, speed `1.0`, 24 kHz output, FP32 `safetensors` weights) on Desktop and via `scripts/bench-tts-nas.sh` (static `x86_64-unknown-linux-musl` binary) on the NAS.
 
 Test utterances:
 - `short_confirm`: `"Done."`
@@ -354,31 +360,31 @@ Test utterances:
 
 | Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 272.7 | `short_confirm` | 0.75 | **41.1** | **0.055** | 149.4 |
-| | | | `light_on` | 1.67 | **65.8** | **0.039** | |
-| | | | `thermostat` | 3.25 | **113.4** | **0.035** | |
-| | | | `timer_multi` | 3.65 | **128.4** | **0.035** | |
-| | | | *Overall median* | — | **89.6** | **0.037** | **149.4** |
-| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 317.5 | `short_confirm` | 1.00 | **61.6** | **0.062** | 224.4 |
-| | | | `light_on` | 2.00 | **120.8** | **0.060** | |
-| | | | `thermostat` | 4.12 | **229.0** | **0.056** | |
-| | | | `timer_multi` | 4.55 | **250.7** | **0.055** | |
-| | | | *Overall median* | — | **174.9** | **0.058** | **224.4** |
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 193.4 | `short_confirm` | 0.75 | **23.2** | **0.031** | 151.6 |
+| | | | `light_on` | 1.68 | **39.2** | **0.023** | |
+| | | | `thermostat` | 3.25 | **57.5** | **0.018** | |
+| | | | `timer_multi` | 3.80 | **80.1** | **0.021** | |
+| | | | *Overall median* | — | **48.4** | **0.022** | **151.6** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 203.7 | `short_confirm` | 1.00 | **43.4** | **0.043** | 215.0 |
+| | | | `light_on` | 2.00 | **72.2** | **0.036** | |
+| | | | `thermostat` | 4.12 | **113.2** | **0.027** | |
+| | | | `timer_multi` | 4.95 | **159.0** | **0.032** | |
+| | | | *Overall median* | — | **92.7** | **0.034** | **215.0** |
 
 ### NAS — Intel Celeron J4125 (4c, SSE4.1, no AVX)
 
 | Model | Weights | Load (ms) | Utterance | Audio (s) | Median (ms) | RTF | Peak RSS (MiB) |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 764.5 | `short_confirm` | 0.75 | **206.2** | **0.275** | 140.9 |
-| | | | `light_on` | 1.67 | **433.0** | **0.258** | |
-| | | | `thermostat` | 3.25 | **836.4** | **0.257** | |
-| | | | `timer_multi` | 3.65 | **961.9** | **0.264** | |
-| | | | *Overall median* | — | **634.7** | **0.261** | **140.9** |
-| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 817.1 | `short_confirm` | 1.00 | **434.9** | **0.435** | 219.2 |
-| | | | `light_on` | 2.00 | **1055.2** | **0.528** | |
-| | | | `thermostat` | 4.12 | **2525.1** | **0.612** | |
-| | | | `timer_multi` | 4.55 | **2900.6** | **0.637** | |
-| | | | *Overall median* | — | **1790.1** | **0.570** | **219.2** |
+| **`kitten-tts-2-pico`** (7.2M, FP32) | 29.0 MB | 603.1 | `short_confirm` | 0.75 | **139.5** | **0.186** | 134.3 |
+| | | | `light_on` | 1.68 | **240.9** | **0.144** | |
+| | | | `thermostat` | 3.25 | **420.0** | **0.129** | |
+| | | | `timer_multi` | 3.80 | **551.2** | **0.145** | |
+| | | | *Overall median* | — | **330.4** | **0.144** | **134.3** |
+| **`kitten-tts-2-nano`** (17M, FP32) | 67.9 MB | 611.1 | `short_confirm` | 1.00 | **379.5** | **0.380** | 191.6 |
+| | | | `light_on` | 2.00 | **564.1** | **0.282** | |
+| | | | `thermostat` | 4.12 | **1070.9** | **0.260** | |
+| | | | `timer_multi` | 4.95 | **1543.5** | **0.312** | |
+| | | | *Overall median* | — | **817.5** | **0.297** | **191.6** |
 
 ### Reproducing KittenTTS 2 Benchmarks
 

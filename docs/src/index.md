@@ -11,8 +11,8 @@ A fast, ultra-lightweight local voice assistant suite for Home Assistant—shipp
 `quickwah` runs **entirely on CPU**, no GPU required—designed from the ground up for low-power hardware like an Intel Celeron J4125 NAS or Raspberry Pi 4:
 
 - **7–70× faster STT** than `faster-whisper` (`0.08–0.11s` for a 3.75s voice command, ~20 MB image)
-- **Fast local tool-calling** via Needle 3 with prefix KV caching (`0.84–1.27s` on Celeron J4125, `< 100 MiB` RAM) and JSON Schema grammar constraints
-- **Real-time 24 kHz TTS** via KittenTTS 2 Pico/Nano (`3.8×` real-time on Celeron J4125, espeak-free English G2P)
+- **Fast local tool-calling** via Needle 3 with zero-alloc prefix KV caching (`0.23–0.44s` at `L=12` on Celeron J4125, `~81 MiB` RAM) and JSON Schema grammar constraints
+- **Real-time 24 kHz TTS** via KittenTTS 2 Pico/Nano (`6.9×` real-time on Celeron J4125, espeak-free English G2P)
 - **Modular or all-in-one**: deploy the all-in-one `quickwah` container sharing a single `rayon` thread pool and Home Assistant WebSocket entity cache, or individual `FROM scratch` containers (`quickwah-stt`, `quickwah-agent`, `quickwah-tts`)
 
 ## Key Features
