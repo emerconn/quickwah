@@ -7,9 +7,11 @@ import enum
 import importlib
 import io
 import json
+import stat
 import sys
 import tarfile
 import types
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -1123,6 +1125,29 @@ def test_brand_assets_transparent_marks_no_wide_logo() -> None:
     assert not (brand_dir / "logo.png").exists()
 
 
+def _build_integration_zip(
+    version: str,
+    include_symlink: bool = False,
+    include_traversal: bool = False,
+) -> bytes:
+    """Create a quickwah-ha-integration.zip containing only custom_components/quickwah files."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps({"domain": "quickwah", "name": "Quickwah", "version": version}),
+        )
+        zf.writestr("__init__.py", '"""Quickwah."""\n')
+        zf.writestr("brand/icon.png", b"\x89PNG")
+        if include_symlink:
+            info = zipfile.ZipInfo("evil_link")
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, "/etc/passwd")
+        if include_traversal:
+            zf.writestr("../escape.py", "# bad\n")
+    return buf.getvalue()
+
+
 def _build_release_tarball(
     version: str,
     extra_files: dict[str, bytes] | None = None,
@@ -1349,7 +1374,7 @@ def test_integration_self_install_and_restart_repair_flow(
     stubs["session"].get_responses.extend(
         [
             _FakeResponse(200, {"tag_name": "v0.12.1"}),
-            _FakeResponse(200, bytes_data=_build_release_tarball("0.12.1")),
+            _FakeResponse(200, bytes_data=_build_integration_zip("0.12.1")),
         ]
     )
 
@@ -1361,6 +1386,9 @@ def test_integration_self_install_and_restart_repair_flow(
 
     asyncio.run(integ.async_install(None, False))
 
+    assert stubs["session"].get_calls[-1]["url"] == (
+        "https://github.com/emerconn/quickwah/releases/download/v0.12.1/quickwah-ha-integration.zip"
+    )
     assert integ.installed_version == "0.12.1"
     assert integ.extra_state_attributes == {"component": "integration", "restart_required": True}
     assert (
@@ -1391,11 +1419,47 @@ def test_integration_self_install_and_restart_repair_flow(
     assert restart_calls == [("homeassistant", "restart", False)]
 
 
+def test_integration_self_install_falls_back_to_source_tarball_on_404(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify self-installer falls back to source .tar.gz if release .zip asset returns 404."""
+    stubs = _install_ha_stubs(monkeypatch)
+    upd_mod = importlib.import_module("custom_components.quickwah.update")
+
+    target_dir = tmp_path / "custom_components" / "quickwah"
+    target_dir.mkdir(parents=True)
+    (target_dir / "manifest.json").write_text(
+        json.dumps({"domain": "quickwah", "name": "Quickwah", "version": "0.12.0"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(upd_mod, "_component_dir", lambda: target_dir)
+
+    entry = types.SimpleNamespace(entry_id="fallback-entry", data={}, options={})
+    hass = _make_fake_hass()
+    stubs["session"].get_responses.extend(
+        [
+            _FakeResponse(200, {"tag_name": "v0.12.1"}),
+            _FakeResponse(404),
+            _FakeResponse(200, bytes_data=_build_release_tarball("0.12.1")),
+        ]
+    )
+
+    added: list[Any] = []
+    asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
+    asyncio.run(added[0].async_install(None, False))
+
+    assert stubs["session"].get_calls[-2]["url"].endswith("/quickwah-ha-integration.zip")
+    assert stubs["session"].get_calls[-1]["url"].endswith("/archive/refs/tags/v0.12.1.tar.gz")
+    assert added[0].installed_version == "0.12.1"
+    assert not (tmp_path / "README.md").exists()
+
+
 def test_integration_install_rejects_symlinks_and_bad_semver(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Verify archive installer rejects symlinks and invalid semver without modifying target dir."""
+    """Verify zip and tar installers reject symlinks, traversal, and invalid semver."""
     stubs = _install_ha_stubs(monkeypatch)
     upd_mod = importlib.import_module("custom_components.quickwah.update")
 
@@ -1403,6 +1467,20 @@ def test_integration_install_rejects_symlinks_and_bad_semver(
     target_dir.mkdir(parents=True)
     original_manifest = json.dumps({"domain": "quickwah", "name": "Quickwah", "version": "0.12.0"})
     (target_dir / "manifest.json").write_text(original_manifest, encoding="utf-8")
+
+    with pytest.raises(stubs["HomeAssistantError"], match="symlink archive member"):
+        upd_mod._install_zip_to_component_dir(
+            _build_integration_zip("0.12.1", include_symlink=True),
+            target_dir,
+        )
+    assert (target_dir / "manifest.json").read_text(encoding="utf-8") == original_manifest
+
+    with pytest.raises(stubs["HomeAssistantError"], match="unsafe archive member"):
+        upd_mod._install_zip_to_component_dir(
+            _build_integration_zip("0.12.1", include_traversal=True),
+            target_dir,
+        )
+    assert (target_dir / "manifest.json").read_text(encoding="utf-8") == original_manifest
 
     with pytest.raises(stubs["HomeAssistantError"], match="non-regular archive member"):
         upd_mod._install_archive_to_component_dir(

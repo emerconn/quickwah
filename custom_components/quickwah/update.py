@@ -9,8 +9,10 @@ import json
 import logging
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
@@ -35,6 +37,7 @@ from .const import (
     AGENT_PROBE_TIMEOUT_SECONDS,
     DOMAIN,
     GITHUB_ARCHIVE_URL_TEMPLATE,
+    GITHUB_INTEGRATION_ZIP_URL_TEMPLATE,
     GITHUB_RELEASES_LATEST_URL,
     RELEASE_SUMMARY_MAX_CHARS,
     RESTART_REQUIRED_ISSUE_ID,
@@ -255,19 +258,126 @@ def _extract_component_rel_parts(member_name: str) -> tuple[str, ...] | None:
     return parts[3:]
 
 
+def _extract_zip_rel_parts(member_name: str) -> tuple[str, ...] | None:
+    """Return validated relative path parts for an entry inside quickwah-ha-integration.zip."""
+    if "\\" in member_name:
+        return None
+    raw_path = PurePosixPath(member_name)
+    if raw_path.is_absolute():
+        return None
+    parts = raw_path.parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return parts
+
+
+def _validate_and_swap_staging(
+    staging_dir: Path,
+    target_dir: Path,
+    extracted_files: int,
+) -> str:
+    """Validate staged manifest.json and atomically swap staging_dir into target_dir."""
+    if extracted_files == 0:
+        raise HomeAssistantError(
+            "Release archive did not contain custom_components/quickwah files."
+        )
+
+    manifest_path = staging_dir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as err:
+        raise HomeAssistantError(
+            f"Downloaded Quickwah archive is missing a valid manifest.json: {err}"
+        ) from err
+
+    if not isinstance(manifest, dict) or manifest.get("domain") != DOMAIN:
+        raise HomeAssistantError("Downloaded manifest.json domain does not match quickwah.")
+
+    installed_version = normalize_version(str(manifest.get("version") or ""))
+    if not installed_version:
+        raise HomeAssistantError("Downloaded manifest.json is missing a valid version.")
+
+    parent_dir = target_dir.parent
+    backup_dir: Path | None = None
+    swapped = False
+    try:
+        backup_dir = Path(tempfile.mkdtemp(prefix=".quickwah-backup-", dir=parent_dir))
+        backup_dir.rmdir()
+        if target_dir.exists():
+            target_dir.rename(backup_dir)
+        staging_dir.rename(target_dir)
+        swapped = True
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return installed_version
+    except Exception:
+        if (
+            not swapped
+            and backup_dir is not None
+            and backup_dir.exists()
+            and not target_dir.exists()
+        ):
+            backup_dir.rename(target_dir)
+        raise
+
+
+def _install_zip_to_component_dir(
+    archive_bytes: bytes,
+    target_dir: Path,
+) -> str:
+    """Safely extract quickwah-ha-integration.zip and swap it into target_dir."""
+    staging_dir = Path(tempfile.mkdtemp(prefix=".quickwah-update-", dir=target_dir.parent))
+    try:
+        staging_root = staging_dir.resolve()
+        extracted_files = 0
+        total_bytes = 0
+        with zipfile.ZipFile(io.BytesIO(archive_bytes), mode="r") as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    raise HomeAssistantError(
+                        f"Refusing to install symlink archive member: {info.filename}"
+                    )
+                rel_parts = _extract_zip_rel_parts(info.filename)
+                if rel_parts is None:
+                    raise HomeAssistantError(
+                        f"Refusing to install unsafe archive member: {info.filename}"
+                    )
+                dest = staging_dir.joinpath(*rel_parts)
+                dest_resolved = dest.resolve()
+                if not dest_resolved.is_relative_to(staging_root):
+                    raise HomeAssistantError(
+                        f"Refusing to install archive member outside target: {info.filename}"
+                    )
+                with archive.open(info, mode="r") as src:
+                    payload = src.read(UPDATE_ARCHIVE_MAX_BYTES + 1)
+                total_bytes += len(payload)
+                if total_bytes > UPDATE_ARCHIVE_MAX_BYTES:
+                    raise HomeAssistantError(
+                        "Extracted Quickwah archive exceeded maximum allowed size."
+                    )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                extracted_files += 1
+
+        return _validate_and_swap_staging(staging_dir, target_dir, extracted_files)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 def _install_archive_to_component_dir(
     archive_bytes: bytes,
     target_dir: Path,
 ) -> str:
     """Safely extract custom_components/quickwah from a release tarball and swap it in."""
-    parent_dir = target_dir.parent
-    staging_dir = Path(tempfile.mkdtemp(prefix=".quickwah-update-", dir=parent_dir))
-    backup_dir: Path | None = None
-    swapped = False
-
+    staging_dir = Path(tempfile.mkdtemp(prefix=".quickwah-update-", dir=target_dir.parent))
     try:
         staging_root = staging_dir.resolve()
         extracted_files = 0
+        total_bytes = 0
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
             for member in archive.getmembers():
                 rel_parts = _extract_component_rel_parts(member.name)
@@ -288,52 +398,21 @@ def _install_archive_to_component_dir(
                 src = archive.extractfile(member)
                 if src is None:
                     continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 with src:
-                    dest.write_bytes(src.read())
+                    payload = src.read(UPDATE_ARCHIVE_MAX_BYTES + 1)
+                total_bytes += len(payload)
+                if total_bytes > UPDATE_ARCHIVE_MAX_BYTES:
+                    raise HomeAssistantError(
+                        "Extracted Quickwah archive exceeded maximum allowed size."
+                    )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
                 extracted_files += 1
 
-        if extracted_files == 0:
-            raise HomeAssistantError(
-                "Release archive did not contain custom_components/quickwah files."
-            )
-
-        manifest_path = staging_dir / "manifest.json"
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception as err:
-            raise HomeAssistantError(
-                f"Downloaded Quickwah archive is missing a valid manifest.json: {err}"
-            ) from err
-
-        if not isinstance(manifest, dict) or manifest.get("domain") != DOMAIN:
-            raise HomeAssistantError("Downloaded manifest.json domain does not match quickwah.")
-
-        installed_version = normalize_version(str(manifest.get("version") or ""))
-        if not installed_version:
-            raise HomeAssistantError("Downloaded manifest.json is missing a valid version.")
-
-        backup_dir = Path(tempfile.mkdtemp(prefix=".quickwah-backup-", dir=parent_dir))
-        backup_dir.rmdir()
-        if target_dir.exists():
-            target_dir.rename(backup_dir)
-        staging_dir.rename(target_dir)
-        swapped = True
-
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-        return installed_version
-    except Exception:
-        if (
-            not swapped
-            and backup_dir is not None
-            and backup_dir.exists()
-            and not target_dir.exists()
-        ):
-            backup_dir.rename(target_dir)
+        return _validate_and_swap_staging(staging_dir, target_dir, extracted_files)
+    finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
 
 
 def _clear_custom_components_cache(hass: HomeAssistant) -> None:
@@ -505,39 +584,64 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
         _sync_device_registry(self.hass, self.entry.entry_id, data)
         return data
 
+    async def _async_download_bytes(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        headers: dict[str, str],
+        timeout: aiohttp.ClientTimeout,
+    ) -> tuple[int, bytes]:
+        """Download up to UPDATE_ARCHIVE_MAX_BYTES from url, returning (status, bytes)."""
+        async with session.get(url, headers=headers, timeout=timeout) as resp:
+            if resp.status != 200:
+                return (resp.status, b"")
+            content = getattr(resp, "content", None)
+            if content is not None and hasattr(content, "iter_chunked"):
+                chunks = bytearray()
+                async for chunk in content.iter_chunked(65536):
+                    chunks.extend(chunk)
+                    if len(chunks) > UPDATE_ARCHIVE_MAX_BYTES:
+                        raise HomeAssistantError(
+                            "Downloaded Quickwah archive exceeded maximum allowed size."
+                        )
+                return (200, bytes(chunks))
+            archive_bytes = await resp.read()
+            if len(archive_bytes) > UPDATE_ARCHIVE_MAX_BYTES:
+                raise HomeAssistantError(
+                    "Downloaded Quickwah archive exceeded maximum allowed size."
+                )
+            return (200, archive_bytes)
+
     async def async_install_integration(self, target_version: str) -> str:
-        """Download and install custom_components/quickwah from the GitHub release tag."""
+        """Download and install custom_components/quickwah from the GitHub release asset."""
         normalized = normalize_version(target_version)
         if not is_valid_semver(normalized) or normalized is None:
             raise HomeAssistantError(f"Invalid Quickwah version: {target_version!r}")
 
-        archive_url = GITHUB_ARCHIVE_URL_TEMPLATE.format(version=normalized)
+        zip_url = GITHUB_INTEGRATION_ZIP_URL_TEMPLATE.format(version=normalized)
+        tar_url = GITHUB_ARCHIVE_URL_TEMPLATE.format(version=normalized)
         headers = {"User-Agent": f"Quickwah-HomeAssistant/{self._integration_version or 'unknown'}"}
         timeout = aiohttp.ClientTimeout(total=UPDATE_DOWNLOAD_TIMEOUT_SECONDS)
         session = async_get_clientsession(self.hass)
 
+        installer = _install_zip_to_component_dir
         try:
-            async with session.get(archive_url, headers=headers, timeout=timeout) as resp:
-                if resp.status != 200:
-                    raise HomeAssistantError(
-                        f"Failed to download Quickwah v{normalized} archive (HTTP {resp.status})."
-                    )
-                content = getattr(resp, "content", None)
-                if content is not None and hasattr(content, "iter_chunked"):
-                    chunks = bytearray()
-                    async for chunk in content.iter_chunked(65536):
-                        chunks.extend(chunk)
-                        if len(chunks) > UPDATE_ARCHIVE_MAX_BYTES:
-                            raise HomeAssistantError(
-                                "Downloaded Quickwah archive exceeded maximum allowed size."
-                            )
-                    archive_bytes = bytes(chunks)
-                else:
-                    archive_bytes = await resp.read()
-                    if len(archive_bytes) > UPDATE_ARCHIVE_MAX_BYTES:
-                        raise HomeAssistantError(
-                            "Downloaded Quickwah archive exceeded maximum allowed size."
-                        )
+            status, archive_bytes = await self._async_download_bytes(
+                session, zip_url, headers, timeout
+            )
+            if status == 404:
+                _LOGGER.debug(
+                    "Integration zip asset not found at %s (HTTP 404); falling back to source tarball",
+                    zip_url,
+                )
+                installer = _install_archive_to_component_dir
+                status, archive_bytes = await self._async_download_bytes(
+                    session, tar_url, headers, timeout
+                )
+            if status != 200:
+                raise HomeAssistantError(
+                    f"Failed to download Quickwah v{normalized} archive (HTTP {status})."
+                )
         except HomeAssistantError:
             raise
         except Exception as err:
@@ -548,12 +652,12 @@ class QuickwahUpdateCoordinator(DataUpdateCoordinator[QuickwahUpdateData]):
         target_dir = _component_dir()
         if hasattr(self.hass, "async_add_executor_job"):
             installed_version = await self.hass.async_add_executor_job(
-                _install_archive_to_component_dir,
+                installer,
                 archive_bytes,
                 target_dir,
             )
         else:
-            installed_version = _install_archive_to_component_dir(archive_bytes, target_dir)
+            installed_version = installer(archive_bytes, target_dir)
 
         _clear_custom_components_cache(self.hass)
         self._integration_version = installed_version

@@ -228,11 +228,18 @@ jobs:
           pattern: release-tarball-*
           merge-multiple: true
 
+      - name: Package Home Assistant integration zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd custom_components/quickwah && zip -rqX "${GITHUB_WORKSPACE}/release-assets/quickwah-ha-integration.zip" .)
+          unzip -l release-assets/quickwah-ha-integration.zip
+
       - name: Generate checksums
         working-directory: release-assets
         run: |
           set -euo pipefail
-          sha256sum quickwah-*.tar.gz > SHA256SUMS
+          sha256sum quickwah-*.tar.gz quickwah-ha-integration.zip > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload release assets
@@ -244,11 +251,13 @@ jobs:
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" \
               release-assets/quickwah-*.tar.gz \
+              release-assets/quickwah-ha-integration.zip \
               release-assets/SHA256SUMS \
               --clobber
           else
             gh release create "${GITHUB_REF_NAME}" \
               release-assets/quickwah-*.tar.gz \
+              release-assets/quickwah-ha-integration.zip \
               release-assets/SHA256SUMS \
               --generate-notes
           fi
