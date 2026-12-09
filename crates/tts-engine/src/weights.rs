@@ -1145,6 +1145,8 @@ pub fn parse_npy_f32_2d(bytes: &[u8]) -> Result<VoicePack, TtsError> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     fn build_safetensors_bytes(
@@ -1213,14 +1215,14 @@ mod tests {
             true,
         );
 
-        let tmp_path = std::env::temp_dir().join(format!(
-            "tts_engine_mmap_test_{}.safetensors",
-            std::process::id()
-        ));
-        fs::write(&tmp_path, &st_bytes).expect("write temp safetensors");
+        let mut tmp_file = tempfile::NamedTempFile::new().expect("create temp safetensors");
+        tmp_file
+            .write_all(&st_bytes)
+            .expect("write temp safetensors");
+        tmp_file.flush().expect("flush temp safetensors");
 
         let (f32_buf, i8_buf, s_primary, s_alt) = {
-            let st = SafeTensors::load(&tmp_path).expect("mmap load safetensors");
+            let st = SafeTensors::load(tmp_file.path()).expect("mmap load safetensors");
             let f32_buf = st
                 .get_f32_buf_shaped("lin.weight", &[2, 3])
                 .expect("borrow f32");
@@ -1231,8 +1233,8 @@ mod tests {
             let s_alt = st.get_i8_scales_shaped("alt", 2).expect("alt scale");
             (f32_buf, i8_buf, s_primary, s_alt)
         };
-        // SafeTensors is dropped here; buffers must remain valid via Arc<BackingStorage>.
-        let _ = fs::remove_file(&tmp_path);
+        // SafeTensors and NamedTempFile are dropped here; buffers must remain valid via Arc<BackingStorage>.
+        drop(tmp_file);
 
         if cfg!(target_endian = "little") {
             assert!(f32_buf.is_mapped(), "aligned mmap F32 must be zero-copy");
@@ -1283,13 +1285,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "file I/O unsupported under Miri isolation")]
     fn empty_file_returns_invalid_weights_without_mmap_error() {
-        let tmp_path = std::env::temp_dir().join(format!(
-            "tts_engine_empty_test_{}.safetensors",
-            std::process::id()
-        ));
-        fs::write(&tmp_path, b"").expect("write empty file");
-        let err = SafeTensors::load(&tmp_path);
-        let _ = fs::remove_file(&tmp_path);
+        let tmp_file = tempfile::NamedTempFile::new().expect("create empty temp file");
+        let err = SafeTensors::load(tmp_file.path());
+        drop(tmp_file);
         assert!(matches!(err, Err(TtsError::InvalidWeights(_))));
     }
 
