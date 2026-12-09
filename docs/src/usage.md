@@ -32,12 +32,12 @@ KittenTTS 2 ships 4 English voices (`QUICKWAH_TTS_VOICE` or selectable in your H
 
 ## Configuration Reference
 
-Every option can be set via environment variable (`QUICKWAH_*`) or CLI flag:
+Every option uses the same CLI flag and `QUICKWAH_*` environment variable across both the all-in-one `quickwah` binary and the standalone binaries (`quickwah-stt`, `quickwah-agent`, `quickwah-tts`):
 
-- **Shared:** `QUICKWAH_THREADS`, `QUICKWAH_HA_URL`, `QUICKWAH_HA_TOKEN`, `QUICKWAH_HA_REFRESH_SECS`
-- **STT:** `QUICKWAH_STT_*` (`--stt-*` in `quickwah`, `--*` in `quickwah-stt`)
-- **Agent:** `QUICKWAH_AGENT_*` (`--agent-*` in `quickwah`, `--*` in `quickwah-agent`)
-- **TTS:** `QUICKWAH_TTS_*` (`--tts-*` in `quickwah`, `--*` in `quickwah-tts`)
+- **Shared:** `--threads`, `--ha-*` / `QUICKWAH_THREADS`, `QUICKWAH_HA_*`
+- **STT:** `--stt-*` / `QUICKWAH_STT_*`
+- **Agent:** `--agent-*` / `QUICKWAH_AGENT_*`
+- **TTS:** `--tts-*` / `QUICKWAH_TTS_*`
 
 ### Shared
 
@@ -49,45 +49,45 @@ Every option can be set via environment variable (`QUICKWAH_*`) or CLI flag:
 | `--ha-refresh-secs` | `QUICKWAH_HA_REFRESH_SECS` | `3600` | Entity/keyword refresh interval in seconds |
 | — | `RUST_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`) |
 
-### Speech-to-Text (`quickwah-stt` / `quickwah`)
+### Speech-to-Text (`quickwah-stt`)
 
-| `quickwah-stt` Flag | `quickwah` Flag | Environment Variable | Default | Description |
-| --- | --- | --- | --- | --- |
-| `--uri` | `--stt-uri` | `QUICKWAH_STT_URI` | `tcp://0.0.0.0:10300` | Wyoming STT bind URI |
-| `--model-path` | `--stt-model-path` | `QUICKWAH_STT_MODEL_PATH` | `/models/whistle.cact` | Path to `whistle.cact` |
-| `--language` | `--stt-language` | `QUICKWAH_STT_LANGUAGE` | *(auto)* | Force language (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) |
-| `--layers` | `--stt-layers` | `QUICKWAH_STT_LAYERS` | `8` | Decoder layers (`2..=8`) |
-| `--extra-keywords` | `--stt-extra-keywords` | `QUICKWAH_STT_EXTRA_KEYWORDS` | *(none)* | Comma-separated extra bias keywords |
-| `--max-concurrent` | `--stt-max-concurrent` | `QUICKWAH_STT_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
-| `--stream-interval-ms` | `--stt-stream-interval-ms` | `QUICKWAH_STT_STREAM_INTERVAL_MS` | `1000` | Interim decode interval in ms (`>= 250`) |
-| `--no-streaming` | `--stt-no-streaming` | `QUICKWAH_STT_STREAMING` | `true` | Disable live-streaming (`false` via env) |
-| `--reuse-encoder-on-silence` | `--stt-reuse-encoder-on-silence` | `QUICKWAH_STT_REUSE_ENCODER_ON_SILENCE` | `false` | Skip final encoder pass on `audio-stop` when trailing audio is silence |
+| Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--stt-uri` | `QUICKWAH_STT_URI` | `tcp://0.0.0.0:10300` | Wyoming STT bind URI |
+| `--stt-model-path` | `QUICKWAH_STT_MODEL_PATH` | `/models/whistle.cact` | Path to `whistle.cact` |
+| `--stt-language` | `QUICKWAH_STT_LANGUAGE` | *(auto)* | Force language (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`) |
+| `--stt-layers` | `QUICKWAH_STT_LAYERS` | `8` | Decoder layers (`2..=8`) |
+| `--stt-extra-keywords` | `QUICKWAH_STT_EXTRA_KEYWORDS` | *(none)* | Comma-separated extra bias keywords |
+| `--stt-max-concurrent` | `QUICKWAH_STT_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
+| `--stt-stream-interval-ms` | `QUICKWAH_STT_STREAM_INTERVAL_MS` | `1000` | Interim decode interval in ms (`>= 250`) |
+| `--stt-no-streaming` | `QUICKWAH_STT_STREAMING` | `true` | Disable live-streaming (`false` via env) |
+| `--stt-reuse-encoder-on-silence` | `QUICKWAH_STT_REUSE_ENCODER_ON_SILENCE` | `false` | Skip final encoder pass on `audio-stop` when trailing audio is silence |
 
-### Conversation Agent (`quickwah-agent` / `quickwah`)
+### Conversation Agent (`quickwah-agent`)
 
-| `quickwah-agent` Flag | `quickwah` Flag | Environment Variable | Default | Description |
-| --- | --- | --- | --- | --- |
-| `--bind` | `--agent-bind` | `QUICKWAH_AGENT_BIND` | `0.0.0.0:8080` | HTTP `/v1/chat/completions` bind address |
-| `--model-path` | `--agent-model-path` | `QUICKWAH_AGENT_MODEL_PATH` | `/models/needle3.cact` | Path to `needle3.cact` |
-| `--depth` | `--agent-depth` | `QUICKWAH_AGENT_DEPTH` | `20` | Active Needle 3 ladder depth (`2..=20`) |
-| `--max-concurrent` | `--agent-max-concurrent` | `QUICKWAH_AGENT_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
-| `--act-threshold` | `--agent-act-threshold` | `QUICKWAH_AGENT_ACT_THRESHOLD` | `0.0` | Confidence threshold to auto-execute (`0.0` = disabled) |
-| `--confirm-threshold` | `--agent-confirm-threshold` | `QUICKWAH_AGENT_CONFIRM_THRESHOLD` | `0.0` | Confidence threshold to ask confirmation (`0.0` = disabled) |
-| `--max-tools` | `--agent-max-tools` | `QUICKWAH_AGENT_MAX_TOOLS` | `6` | Max active tools after shortlisting (`1..=24`) |
-| `--prefix-cache-capacity` | `--agent-prefix-cache-capacity` | `QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY` | `4` | Cached prefilled tool prefixes in KV cache |
-| `--max-think-tokens` | `--agent-max-think-tokens` | `QUICKWAH_AGENT_MAX_THINK_TOKENS` | *(unlimited)* | Cap on `<think>` tokens (`0` = immediate tool call) |
-| `--api-key` | `--agent-api-key` | `QUICKWAH_AGENT_API_KEY` | *(none)* | Optional Bearer token required on `/v1/*` (never logged) |
+| Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--agent-bind` | `QUICKWAH_AGENT_BIND` | `0.0.0.0:8080` | HTTP `/v1/chat/completions` bind address |
+| `--agent-model-path` | `QUICKWAH_AGENT_MODEL_PATH` | `/models/needle3.cact` | Path to `needle3.cact` |
+| `--agent-depth` | `QUICKWAH_AGENT_DEPTH` | `20` | Active Needle 3 ladder depth (`2..=20`) |
+| `--agent-max-concurrent` | `QUICKWAH_AGENT_MAX_CONCURRENT` | `1` | Max concurrent inference requests |
+| `--agent-act-threshold` | `QUICKWAH_AGENT_ACT_THRESHOLD` | `0.0` | Confidence threshold to auto-execute (`0.0` = disabled) |
+| `--agent-confirm-threshold` | `QUICKWAH_AGENT_CONFIRM_THRESHOLD` | `0.0` | Confidence threshold to ask confirmation (`0.0` = disabled) |
+| `--agent-max-tools` | `QUICKWAH_AGENT_MAX_TOOLS` | `6` | Max active tools after shortlisting (`1..=24`) |
+| `--agent-prefix-cache-capacity` | `QUICKWAH_AGENT_PREFIX_CACHE_CAPACITY` | `4` | Cached prefilled tool prefixes in KV cache |
+| `--agent-max-think-tokens` | `QUICKWAH_AGENT_MAX_THINK_TOKENS` | *(unlimited)* | Cap on `<think>` tokens (`0` = immediate tool call) |
+| `--agent-api-key` | `QUICKWAH_AGENT_API_KEY` | *(none)* | Optional Bearer token required on `/v1/*` (never logged) |
 
-### Text-to-Speech (`quickwah-tts` / `quickwah`)
+### Text-to-Speech (`quickwah-tts`)
 
-| `quickwah-tts` Flag | `quickwah` Flag | Environment Variable | Default | Description |
-| --- | --- | --- | --- | --- |
-| `--uri` | `--tts-uri` | `QUICKWAH_TTS_URI` | `tcp://0.0.0.0:10200` | Wyoming TTS bind URI |
-| `--model-dir` | `--tts-model-dir` | `QUICKWAH_TTS_MODEL_DIR` | `/models/kitten-tts` | Directory with KittenTTS 2 model files |
-| `--voice` | `--tts-voice` | `QUICKWAH_TTS_VOICE` | *(model default)* | Default voice key or name |
-| `--speed` | `--tts-speed` | `QUICKWAH_TTS_SPEED` | `1.0` | Default speech speed multiplier (`> 0.0`) |
-| `--chunk-samples` | `--tts-chunk-samples` | `QUICKWAH_TTS_CHUNK_SAMPLES` | `2400` | Mono PCM samples per streamed chunk (`2400` = 100 ms @ 24 kHz) |
-| `--max-concurrent` | `--tts-max-concurrent` | `QUICKWAH_TTS_MAX_CONCURRENT` | `2` | Max concurrent synthesis requests |
+| Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--tts-uri` | `QUICKWAH_TTS_URI` | `tcp://0.0.0.0:10200` | Wyoming TTS bind URI |
+| `--tts-model-dir` | `QUICKWAH_TTS_MODEL_DIR` | `/models/kitten-tts` | Directory with KittenTTS 2 model files |
+| `--tts-voice` | `QUICKWAH_TTS_VOICE` | *(model default)* | Default voice key or name |
+| `--tts-speed` | `QUICKWAH_TTS_SPEED` | `1.0` | Default speech speed multiplier (`> 0.0`) |
+| `--tts-chunk-samples` | `QUICKWAH_TTS_CHUNK_SAMPLES` | `2400` | Mono PCM samples per streamed chunk (`2400` = 100 ms @ 24 kHz) |
+| `--tts-max-concurrent` | `QUICKWAH_TTS_MAX_CONCURRENT` | `2` | Max concurrent synthesis requests |
 
 ## Home Assistant Entity Sync & Keyword Biasing
 

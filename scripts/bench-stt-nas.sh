@@ -123,7 +123,7 @@ for L in $LAYERS; do
     \$D run -d --name quickwah-bench --network host \
         -e QUICKWAH_STT_LANGUAGE=en \
         -e QUICKWAH_STT_LAYERS="\$L" \
-        "\$IMAGE" --uri "tcp://127.0.0.1:\$PORT" >/dev/null
+        "\$IMAGE" --stt-uri "tcp://127.0.0.1:\$PORT" >/dev/null
     python3 scripts/bench_client.py --wait-ready "\$PORT" --timeout 30
 
     for clip in silence jfk_short jfk; do

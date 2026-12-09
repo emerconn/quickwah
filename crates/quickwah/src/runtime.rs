@@ -1,10 +1,36 @@
-//! Shared CLI runtime helpers (tracing, Rayon thread pool, OS shutdown signals).
+//! Shared CLI runtime helpers (tracing, Rayon thread pool, OS shutdown signals,
+//! and shared CLI argument groups).
 
 use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result};
+use clap::Args;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// Shared Rayon thread-pool CLI options.
+#[derive(Args, Debug, Clone)]
+pub struct ThreadArgs {
+    /// Optional Rayon worker thread count for inference (defaults to available CPUs, capped at 8).
+    #[arg(long, env = "QUICKWAH_THREADS")]
+    pub threads: Option<NonZeroUsize>,
+}
+
+/// Shared Home Assistant WebSocket sync CLI options.
+#[derive(Args, Debug, Clone)]
+pub struct HaArgs {
+    /// Optional Home Assistant URL (`http://`, `https://`, `ws://`, or `wss://`).
+    #[arg(long, env = "QUICKWAH_HA_URL")]
+    pub ha_url: Option<String>,
+
+    /// Optional Home Assistant long-lived access token (never logged).
+    #[arg(long, env = "QUICKWAH_HA_TOKEN", hide_env_values = true)]
+    pub ha_token: Option<String>,
+
+    /// Interval in seconds between Home Assistant registry/keyword refreshes.
+    #[arg(long, env = "QUICKWAH_HA_REFRESH_SECS", default_value_t = 3600)]
+    pub ha_refresh_secs: u64,
+}
 
 /// Maximum default Rayon worker threads when `--threads` is unset.
 ///
