@@ -1,0 +1,62 @@
+# Home Assistant LLM API (`custom_components/quickwah`)
+
+`custom_components/quickwah` is an optional Home Assistant custom integration (Python, HACS-compatible) that registers a **`Quickwah`** [`llm.API`](https://contributors.home-assistant.io/core/internals/llm-api/) purpose-built for small local tool-calling models like **Cactus Needle 3**.
+
+> **Why use it instead of Home Assistant's built-in `Assist` LLM API?**
+> Home Assistant's built-in `Assist` API was designed for large cloud LLMs: it exposes 20–24+ overlapping tools (`HassTurnOn`, `HassTurnOff`, `HassLightSet`, `HassSetVolume`, etc.) with 5 overlapping targeting slots (`name`, `area`, `floor`, `domain`, `device_class`), omits HVAC mode switching (`climate.set_hvac_mode`), and injects a large entity catalog.
+>
+> `custom_components/quickwah` replaces that with a compact, grammar-enforced tool set (~300–350 prompt tokens total, 100% KV prefix-cache hit rate, ~480–600 ms warm turns at `depth=20` on a Celeron J4125).
+
+## Features & Tools
+
+Tools are registered dynamically per turn based on the entities you expose to Assist (`async_should_expose`) and the voice satellite's area (`LLMContext.device_id`):
+
+| Tool | Registered When | Parameters | Notes |
+| --- | --- | --- | --- |
+| `set_lights` | Exposed `light.*` exist | `area?`, `color?`, `level?` (0–100), `state?` (`on`/`off`) | Uses `area` → `color` → `level` → `state` alphabetical ordering so Needle 3 emits only requested attributes; `area` defaults to the satellite's room or `"all"`. |
+| `set_thermostat` | Exposed `climate.*` exist | `area?`, `mode?`, `temperature?` | Supports both `climate.set_hvac_mode` (dynamically using the thermostat's actual `hvac_modes`) and `climate.set_temperature`. |
+| `set_switch` | Exposed `switch.*` / `fan.*` exist | `target`, `state` (`on`/`off`) | Controls switches and fans. |
+| `set_cover` | Exposed `cover.*` exist | `target`, `action` (`open`/`close`/`stop`) | Controls blinds, shades, and garage doors. |
+| `select_option` | Exposed `select.*` / `input_select.*` exist | `target?`, `option` | Controls dropdown helpers (e.g. thermostat room sensor selectors) using their live `options` list as an enum. |
+| `get_state` | Exposed entities exist | `target` | Prioritizes `climate` entities and areas (summarizing area lights cleanly and formatting `fan_only` / `heat_cool` without underscores). |
+
+All enums are capped at `12` items (`MAX_ENUM_ITEMS`) so `quickwah-agent` preserves them for Needle 3's GBNF grammar decoder, and every tool returns `{"result": "...", "speech": {"plain": {"speech": "..."}}}` for instant 0 ms spoken confirmations.
+
+## Installation
+
+### Option 1: HACS (Custom Repository)
+1. In Home Assistant, open **HACS → Integrations → ⋮ (top right) → Custom repositories**.
+2. Add `https://github.com/emerconn/quickwah` as category **Integration** and install **Quickwah**.
+3. Add `quickwah:` to your Home Assistant `configuration.yaml`.
+4. Restart Home Assistant.
+
+### Option 2: Manual Install
+1. Copy [`custom_components/quickwah/`](https://github.com/emerconn/quickwah/tree/main/custom_components/quickwah) from this repository into `/config/custom_components/quickwah/` on your Home Assistant host.
+2. Add `quickwah:` to your Home Assistant `configuration.yaml`:
+   ```yaml
+   quickwah:
+   ```
+3. Restart Home Assistant.
+
+## Configuration in Home Assistant
+
+1. Go to **Settings → Devices & services** and open your OpenAI-compatible / **LiteLLM** integration pointing at `quickwah-agent` (e.g. `http://127.0.0.1:8080/v1` or `:10400/v1`).
+2. Click the **gear (Configure)** button on your `quickwah-agent` conversation agent entry:
+   - **Model:** `quickwah-agent`
+   - **Instructions:** Replace Home Assistant's default world-knowledge prompt with:
+     ```text
+     You are a Home Assistant voice assistant. Control smart home devices using the provided tools.
+     ```
+   - **AI tools / Control Home Assistant:** Check **Quickwah** (and uncheck **Device control** / **Home Assistant** so only the compact `Quickwah` tools are sent).
+3. *(Optional)* To control helpers such as `input_select.*` (which Home Assistant does not expose to Assist by default), go to **Settings → Voice assistants → Expose**, click **Expose entities**, and expose the helper.
+4. Keep `QUICKWAH_AGENT_DEPTH` at its default (`20`) for full Needle 3 reasoning capacity.
+
+## Home Assistant Voice & AI Internals References
+
+When extending `custom_components/quickwah` or `quickwah-agent`, follow Home Assistant's official Core contributor specifications:
+
+- [LLM API (`homeassistant.helpers.llm`)](https://contributors.home-assistant.io/core/internals/llm-api/) — `llm.API`, `llm.APIInstance`, `llm.Tool`, `LLMContext`, `probatio` schemas, and `async_register_api`.
+- [Conversation API](https://contributors.home-assistant.io/core/internals/conversation-api/) — Conversation agents, `ChatLog`, `ToolResultContent`, and agent registration.
+- [Assist Pipelines](https://contributors.home-assistant.io/core/internals/assist-pipelines/) — End-to-end STT → Conversation → TTS pipeline execution and satellite context.
+- [Built-in Intents](https://contributors.home-assistant.io/core/internals/built-in-intents/) — Standard Home Assistant intent names, slots, and response contracts.
+- [Intents](https://contributors.home-assistant.io/core/internals/intents/) — Intent handling architecture, entity/area matching, and `hassil` sentence templates.
