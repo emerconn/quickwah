@@ -540,7 +540,9 @@ async fn shortlists_large_tool_catalogs_and_supports_sse_and_models_endpoint() {
     )
     .await;
     assert_eq!(status_health, 200);
-    assert!(body_health.contains("\"ok\""));
+    let health_json: Value = serde_json::from_str(&body_health).unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["version"], env!("CARGO_PKG_VERSION"));
 
     // >24 tools shortlisted down to 20, with `stream: true` SSE response.
     let mut big_tools: Vec<Value> = (0..30)

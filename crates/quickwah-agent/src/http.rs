@@ -169,7 +169,11 @@ async fn dispatch_request<W: AsyncWrite + Unpin>(
             )
             .await;
         }
-        let body = serde_json::to_vec(&json!({"status": "ok"})).unwrap_or_default();
+        let body = serde_json::to_vec(&json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
+        .unwrap_or_default();
         return write_response(writer, 200, "OK", "application/json", &body, req.keep_alive).await;
     }
 
