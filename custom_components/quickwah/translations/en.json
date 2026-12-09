@@ -76,5 +76,18 @@
       "invalid_auth": "Authentication failed. Check your Quickwah Agent API key.",
       "unknown": "Unexpected error while validating Quickwah Agent."
     }
+  },
+  "issues": {
+    "restart_required": {
+      "title": "Restart Home Assistant to finish updating Quickwah Integration",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Restart Home Assistant",
+            "description": "Quickwah Integration v{version} has been installed to custom_components/quickwah. Submit to restart Home Assistant so the updated integration is loaded."
+          }
+        }
+      }
+    }
   }
 }

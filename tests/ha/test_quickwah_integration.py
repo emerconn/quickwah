@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import enum
 import importlib
+import io
 import json
 import sys
+import tarfile
 import types
 from pathlib import Path
 from typing import Any
@@ -24,10 +26,12 @@ class _FakeResponse:
         json_data: Any = None,
         text_data: str = "",
         headers: dict[str, str] | None = None,
+        bytes_data: bytes = b"",
     ) -> None:
         self.status = status
         self._json_data = json_data if json_data is not None else {}
         self._text_data = text_data
+        self._bytes_data = bytes_data
         self.headers = headers or {}
 
     async def __aenter__(self) -> _FakeResponse:
@@ -41,6 +45,9 @@ class _FakeResponse:
 
     async def text(self) -> str:
         return self._text_data
+
+    async def read(self) -> bytes:
+        return self._bytes_data
 
 
 class _FakeSession:
@@ -276,6 +283,8 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     ha_data_entry_flow = types.ModuleType("homeassistant.data_entry_flow")
     ha_data_entry_flow.FlowResultType = FakeFlowResultType  # type: ignore[attr-defined]
+    ha_data_entry_flow.FlowResult = dict  # type: ignore[attr-defined]
+    ha_mod.data_entry_flow = ha_data_entry_flow  # type: ignore[attr-defined]
 
     ha_config_entries = types.ModuleType("homeassistant.config_entries")
     ha_config_entries.SOURCE_USER = "user"  # type: ignore[attr-defined]
@@ -335,11 +344,26 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         e for e in reg.entities.values() if getattr(e, "config_entry_id", None) == entry_id
     ]
 
+    created_issues: list[dict[str, Any]] = []
+
+    class FakeIssueSeverity(enum.StrEnum):
+        WARNING = "warning"
+        ERROR = "error"
+        CRITICAL = "critical"
+
+    def fake_create_issue(hass: Any, domain: str, issue_id: str, **kwargs: Any) -> None:
+        created_issues.append({"domain": domain, "issue_id": issue_id, **kwargs})
+
+    ha_ir = types.ModuleType("homeassistant.helpers.issue_registry")
+    ha_ir.IssueSeverity = FakeIssueSeverity  # type: ignore[attr-defined]
+    ha_ir.async_create_issue = fake_create_issue  # type: ignore[attr-defined]
+
     ha_helpers.llm = ha_llm  # type: ignore[attr-defined]
     ha_helpers.config_validation = ha_cv  # type: ignore[attr-defined]
     ha_helpers.area_registry = ha_ar  # type: ignore[attr-defined]
     ha_helpers.device_registry = ha_dr  # type: ignore[attr-defined]
     ha_helpers.entity_registry = ha_er  # type: ignore[attr-defined]
+    ha_helpers.issue_registry = ha_ir  # type: ignore[attr-defined]
 
     ha_components = types.ModuleType("homeassistant.components")
     ha_comp_ha = types.ModuleType("homeassistant.components.homeassistant")
@@ -405,6 +429,29 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         def __init__(self, coordinator: Any) -> None:
             self.coordinator = coordinator
 
+    class FakeRepairsFlow:
+        def __init__(self) -> None:
+            self.hass: Any = None
+            self.data: dict[str, Any] | None = None
+
+        def async_show_form(
+            self,
+            *,
+            step_id: str,
+            description_placeholders: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "description_placeholders": description_placeholders or {},
+            }
+
+        def async_create_entry(self, *, data: dict[str, Any]) -> dict[str, Any]:
+            return {"type": "create_entry", "data": data}
+
+    ha_repairs = types.ModuleType("homeassistant.components.repairs")
+    ha_repairs.RepairsFlow = FakeRepairsFlow  # type: ignore[attr-defined]
+
     ha_update = types.ModuleType("homeassistant.components.update")
     ha_update.UpdateEntity = FakeUpdateEntity  # type: ignore[attr-defined]
     ha_update.UpdateEntityFeature = FakeUpdateEntityFeature  # type: ignore[attr-defined]
@@ -416,6 +463,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     ha_components.conversation = ha_conversation  # type: ignore[attr-defined]
     ha_components.assist_pipeline = ha_assist_pipeline  # type: ignore[attr-defined]
     ha_components.update = ha_update  # type: ignore[attr-defined]
+    ha_components.repairs = ha_repairs  # type: ignore[attr-defined]
 
     ha_util = types.ModuleType("homeassistant.util")
     ha_util_json = types.ModuleType("homeassistant.util.json")
@@ -441,6 +489,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "homeassistant.helpers.area_registry": ha_ar,
         "homeassistant.helpers.device_registry": ha_dr,
         "homeassistant.helpers.entity_registry": ha_er,
+        "homeassistant.helpers.issue_registry": ha_ir,
         "homeassistant.helpers.update_coordinator": ha_update_coord,
         "homeassistant.components": ha_components,
         "homeassistant.components.homeassistant": ha_comp_ha,
@@ -449,6 +498,7 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "homeassistant.components.assist_pipeline": ha_assist_pipeline,
         "homeassistant.components.assist_pipeline.const": ha_assist_pipeline_const,
         "homeassistant.components.update": ha_update,
+        "homeassistant.components.repairs": ha_repairs,
         "homeassistant.util": ha_util,
         "homeassistant.util.json": ha_util_json,
     }
@@ -473,6 +523,8 @@ def _install_ha_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "ToolResult": FakeToolResult,
         "session": session,
         "updated_pipelines": updated_pipelines,
+        "issues": created_issues,
+        "UpdateEntityFeature": FakeUpdateEntityFeature,
     }
 
 
@@ -1071,8 +1123,41 @@ def test_brand_assets_transparent_marks_no_wide_logo() -> None:
     assert not (brand_dir / "logo.png").exists()
 
 
-def test_update_version_picking_and_normalization(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify pick_installed_version reports the older of integration and server versions."""
+def _build_release_tarball(
+    version: str,
+    extra_files: dict[str, bytes] | None = None,
+    include_symlink: bool = False,
+) -> bytes:
+    """Create a gzip release tarball matching GitHub's tag archive layout."""
+    buf = io.BytesIO()
+    prefix = f"quickwah-{version}"
+    files: dict[str, bytes] = {
+        f"{prefix}/README.md": b"# quickwah\n",
+        f"{prefix}/custom_components/quickwah/manifest.json": json.dumps(
+            {"domain": "quickwah", "name": "Quickwah", "version": version}
+        ).encode("utf-8"),
+        f"{prefix}/custom_components/quickwah/__init__.py": b'"""Quickwah."""\n',
+        f"{prefix}/custom_components/quickwah/brand/icon.png": b"\x89PNG",
+    }
+    if extra_files:
+        files.update(extra_files)
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+        if include_symlink:
+            sym = tarfile.TarInfo(name=f"{prefix}/custom_components/quickwah/evil_link")
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "/etc/passwd"
+            tar.addfile(sym)
+    return buf.getvalue()
+
+
+def test_update_version_normalization_and_semver_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify normalize_version and strict semver validation."""
     _install_ha_stubs(monkeypatch)
     upd_mod = importlib.import_module("custom_components.quickwah.update")
 
@@ -1080,83 +1165,229 @@ def test_update_version_picking_and_normalization(monkeypatch: pytest.MonkeyPatc
     assert upd_mod.normalize_version(" 0.12.1 ") == "0.12.1"
     assert upd_mod.normalize_version("") is None
 
-    assert upd_mod.pick_installed_version("0.11.0", "0.10.0") == "0.10.0"
-    assert upd_mod.pick_installed_version("0.10.0", "0.11.0") == "0.10.0"
-    assert upd_mod.pick_installed_version("0.11.0", "0.11.0") == "0.11.0"
-    assert upd_mod.pick_installed_version("0.11.0", None) == "0.11.0"
-    assert upd_mod.pick_installed_version(None, "0.11.0") == "0.11.0"
+    assert upd_mod.is_valid_semver("0.12.1") is True
+    assert upd_mod.is_valid_semver("v0.12.1") is False
+    assert upd_mod.is_valid_semver("../evil") is False
+    assert upd_mod.is_valid_semver("0.12.1-beta") is False
 
 
-def test_update_coordinator_and_entity_with_etag_and_offline_resilience(
+def test_update_split_entities_across_integration_and_services(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify QuickwahUpdateEntity reads /healthz + GitHub Releases, caches ETag, and survives offline."""
+    """Verify separate update entities for Integration (installable) and Agent/STT/TTS (diagnostic)."""
     stubs = _install_ha_stubs(monkeypatch)
     upd_mod = importlib.import_module("custom_components.quickwah.update")
+    features = stubs["UpdateEntityFeature"]
 
-    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda: "0.11.0")
+    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda _dir=None: "0.12.0")
+
+    async def fake_probe(host: str, port: int, timeout: float = 5.0) -> dict[str, Any] | None:
+        del host, timeout
+        if port == 10300:
+            return {"asr": [{"name": "quickwah-stt", "version": "0.11.0"}]}
+        if port == 10200:
+            return {"tts": [{"name": "quickwah-tts", "version": "0.12.1"}]}
+        return None
+
+    monkeypatch.setattr(upd_mod, "async_probe_wyoming_info", fake_probe)
 
     entry = types.SimpleNamespace(
         entry_id="upd-entry",
         data={"url": "http://127.0.0.1:10400"},
         options={},
     )
-    hass = _make_fake_hass()
+    hass = _make_fake_hass(
+        wyoming_entries=[
+            types.SimpleNamespace(title="quickwah-stt", data={"host": "127.0.0.1", "port": 10300}),
+            types.SimpleNamespace(title="quickwah-tts", data={"host": "127.0.0.1", "port": 10200}),
+        ]
+    )
 
-    # First refresh: server at 0.10.0, GitHub latest at v0.12.0 with ETag.
     stubs["session"].get_responses.extend(
         [
-            _FakeResponse(200, {"status": "ok", "version": "0.10.0"}),
+            _FakeResponse(200, {"status": "ok", "version": "0.12.0"}),
             _FakeResponse(
                 200,
                 {
-                    "tag_name": "v0.12.0",
-                    "html_url": "https://github.com/emerconn/quickwah/releases/tag/v0.12.0",
-                    "body": "## Highlights\n- Added update entity\n- Improved voice labels",
+                    "tag_name": "v0.12.1",
+                    "html_url": "https://github.com/emerconn/quickwah/releases/tag/v0.12.1",
+                    "body": "## Highlights\n- Split update entities",
                 },
-                headers={"ETag": '"etag-v0120"'},
+                headers={"ETag": '"etag-v0121"'},
             ),
         ]
     )
 
     added: list[Any] = []
     asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
-    assert len(added) == 1
-    entity = added[0]
+    assert len(added) == 4
 
-    assert entity.installed_version == "0.10.0"
-    assert entity.latest_version == "0.12.0"
-    assert entity.release_url == "https://github.com/emerconn/quickwah/releases/tag/v0.12.0"
-    assert "Added update entity" in (entity.release_summary or "")
-    assert (
-        asyncio.run(entity.async_release_notes())
-        == "## Highlights\n- Added update entity\n- Improved voice labels"
-    )
-    assert entity.extra_state_attributes == {
-        "integration_version": "0.11.0",
-        "server_version": "0.10.0",
+    by_title = {e._attr_title: e for e in added}
+    integ = by_title["Quickwah Integration"]
+    agent = by_title["Quickwah Agent"]
+    stt = by_title["Quickwah STT"]
+    tts = by_title["Quickwah TTS"]
+
+    # Integration entity is installable; container/service entities are read-only diagnostic.
+    assert integ._attr_supported_features == (features.INSTALL | features.RELEASE_NOTES)
+    assert agent._attr_supported_features == features.RELEASE_NOTES
+    assert stt._attr_supported_features == features.RELEASE_NOTES
+    assert tts._attr_supported_features == features.RELEASE_NOTES
+
+    # Each entity independently reports its own running version against the shared latest release.
+    assert integ.installed_version == "0.12.0"
+    assert agent.installed_version == "0.12.0"
+    assert stt.installed_version == "0.11.0"
+    assert tts.installed_version == "0.12.1"
+    for entity in added:
+        assert entity.latest_version == "0.12.1"
+        assert entity.release_url == "https://github.com/emerconn/quickwah/releases/tag/v0.12.1"
+        assert asyncio.run(entity.async_release_notes()) == "## Highlights\n- Split update entities"
+
+    assert agent.extra_state_attributes == {
+        "component": "agent",
+        "endpoint": "http://127.0.0.1:10400",
     }
+    assert stt.extra_state_attributes == {"component": "stt", "endpoint": "tcp://127.0.0.1:10300"}
+    assert tts.extra_state_attributes == {"component": "tts", "endpoint": "tcp://127.0.0.1:10200"}
 
-    # Second refresh: server upgraded to 0.12.0, GitHub returns 304 Not Modified -> ETag sent & cache preserved.
+    # Second refresh: GitHub returns 304 Not Modified -> ETag sent & cached release retained.
     stubs["session"].get_responses.extend(
         [
-            _FakeResponse(200, {"status": "ok", "version": "0.12.0"}),
+            _FakeResponse(200, {"status": "ok", "version": "0.12.1"}),
             _FakeResponse(304),
         ]
     )
-    entity.coordinator.data = asyncio.run(entity.coordinator._async_update_data())
-    assert stubs["session"].get_calls[-1]["headers"]["If-None-Match"] == '"etag-v0120"'
-    # Integration is still 0.11.0 while server is 0.12.0 -> installed_version reports 0.11.0 so update stays visible.
-    assert entity.installed_version == "0.11.0"
-    assert entity.latest_version == "0.12.0"
+    agent.coordinator.data = asyncio.run(agent.coordinator._async_update_data())
+    assert stubs["session"].get_calls[-1]["headers"]["If-None-Match"] == '"etag-v0121"'
+    assert agent.installed_version == "0.12.1"
+    assert integ.installed_version == "0.12.0"
 
-    # Third refresh: GitHub unreachable -> does not raise, retains cached latest release.
+    # Third refresh: offline resilience keeps cached latest release without raising.
     stubs["session"].get_responses.extend(
         [
             stubs["ClientError"]("server restarting"),
             stubs["ClientError"]("offline"),
         ]
     )
-    entity.coordinator.data = asyncio.run(entity.coordinator._async_update_data())
-    assert entity.installed_version == "0.11.0"
-    assert entity.latest_version == "0.12.0"
+    agent.coordinator.data = asyncio.run(agent.coordinator._async_update_data())
+    assert integ.installed_version == "0.12.0"
+    assert integ.latest_version == "0.12.1"
+
+
+def test_update_llm_api_only_registers_only_integration_entity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify LLM-API-only setup without Agent URL or Wyoming creates only Integration entity."""
+    stubs = _install_ha_stubs(monkeypatch)
+    upd_mod = importlib.import_module("custom_components.quickwah.update")
+    monkeypatch.setattr(upd_mod, "_read_manifest_version", lambda _dir=None: "0.12.0")
+
+    entry = types.SimpleNamespace(entry_id="llm-only", data={}, options={})
+    hass = _make_fake_hass()
+    stubs["session"].get_responses.append(_FakeResponse(200, {"tag_name": "v0.12.1"}))
+
+    added: list[Any] = []
+    asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
+    assert len(added) == 1
+    assert added[0]._attr_title == "Quickwah Integration"
+
+
+def test_integration_self_install_and_restart_repair_flow(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify QuickwahIntegrationUpdateEntity installs safely from GitHub archive and prompts restart."""
+    stubs = _install_ha_stubs(monkeypatch)
+    upd_mod = importlib.import_module("custom_components.quickwah.update")
+    repairs_mod = importlib.import_module("custom_components.quickwah.repairs")
+
+    target_dir = tmp_path / "custom_components" / "quickwah"
+    target_dir.mkdir(parents=True)
+    (target_dir / "manifest.json").write_text(
+        json.dumps({"domain": "quickwah", "name": "Quickwah", "version": "0.12.0"}),
+        encoding="utf-8",
+    )
+    (target_dir / "stale.py").write_text("# old file\n", encoding="utf-8")
+
+    monkeypatch.setattr(upd_mod, "_component_dir", lambda: target_dir)
+
+    entry = types.SimpleNamespace(entry_id="install-entry", data={}, options={})
+    hass = _make_fake_hass()
+    restart_calls: list[tuple[str, str, bool]] = []
+
+    async def fake_service_call(domain: str, service: str, *, blocking: bool = True) -> None:
+        restart_calls.append((domain, service, blocking))
+
+    hass.services = types.SimpleNamespace(async_call=fake_service_call)
+
+    stubs["session"].get_responses.extend(
+        [
+            _FakeResponse(200, {"tag_name": "v0.12.1"}),
+            _FakeResponse(200, bytes_data=_build_release_tarball("0.12.1")),
+        ]
+    )
+
+    added: list[Any] = []
+    asyncio.run(upd_mod.async_setup_entry(hass, entry, added.extend))
+    integ = added[0]
+    assert integ.installed_version == "0.12.0"
+    assert integ.latest_version == "0.12.1"
+
+    asyncio.run(integ.async_install(None, False))
+
+    assert integ.installed_version == "0.12.1"
+    assert integ.extra_state_attributes == {"component": "integration", "restart_required": True}
+    assert (
+        json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))["version"]
+        == "0.12.1"
+    )
+    assert (target_dir / "brand" / "icon.png").is_file()
+    assert not (target_dir / "stale.py").exists()
+    assert not (tmp_path / "README.md").exists()
+
+    # Restart repair issue created and fix flow triggers homeassistant.restart.
+    assert len(stubs["issues"]) == 1
+    issue = stubs["issues"][0]
+    assert issue["issue_id"] == "restart_required"
+    assert issue["is_fixable"] is True
+    assert issue["is_persistent"] is False
+    assert issue["data"] == {"version": "0.12.1"}
+
+    flow = asyncio.run(repairs_mod.async_create_fix_flow(hass, "restart_required", issue["data"]))
+    flow.hass = hass
+    flow.data = issue["data"]
+    form = asyncio.run(flow.async_step_init(None))
+    assert form["step_id"] == "confirm"
+    assert form["description_placeholders"] == {"version": "0.12.1"}
+
+    done = asyncio.run(flow.async_step_confirm({}))
+    assert done["type"] == "create_entry"
+    assert restart_calls == [("homeassistant", "restart", False)]
+
+
+def test_integration_install_rejects_symlinks_and_bad_semver(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify archive installer rejects symlinks and invalid semver without modifying target dir."""
+    stubs = _install_ha_stubs(monkeypatch)
+    upd_mod = importlib.import_module("custom_components.quickwah.update")
+
+    target_dir = tmp_path / "custom_components" / "quickwah"
+    target_dir.mkdir(parents=True)
+    original_manifest = json.dumps({"domain": "quickwah", "name": "Quickwah", "version": "0.12.0"})
+    (target_dir / "manifest.json").write_text(original_manifest, encoding="utf-8")
+
+    with pytest.raises(stubs["HomeAssistantError"], match="non-regular archive member"):
+        upd_mod._install_archive_to_component_dir(
+            _build_release_tarball("0.12.1", include_symlink=True),
+            target_dir,
+        )
+    assert (target_dir / "manifest.json").read_text(encoding="utf-8") == original_manifest
+
+    entry = types.SimpleNamespace(entry_id="bad-ver", data={}, options={})
+    hass = _make_fake_hass()
+    coord = upd_mod.QuickwahUpdateCoordinator(hass, entry)
+    with pytest.raises(stubs["HomeAssistantError"], match="Invalid Quickwah version"):
+        asyncio.run(coord.async_install_integration("../0.12.1"))
