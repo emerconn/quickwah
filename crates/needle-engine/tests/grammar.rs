@@ -1370,7 +1370,11 @@ fn production_agent_options_emit_accurate_tool_calls_across_depths_if_model_pres
             max_new_tokens: 128,
             forced_first_token: Some(THINK_OPEN_ID),
             max_think_tokens: max_think,
-            think_repetition_penalty: 1.15,
+            think_repetition_penalty: if depth < needle_engine::MAX_LAYERS {
+                1.15
+            } else {
+                1.0
+            },
             force_tool_call_after_think: true,
             ..GenerateOptions::default()
         };

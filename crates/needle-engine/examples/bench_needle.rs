@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
+use needle_engine::MAX_LAYERS;
 use needle_engine::decoder::{
     DecoderWorkspace, GenerateOptions, argmax, decode_step, prefill_inner,
 };
@@ -1052,7 +1053,7 @@ fn bench_think_budget_at_depth(
         max_new_tokens: cfg.max_tokens,
         forced_first_token: Some(THINK_OPEN_ID),
         max_think_tokens: budget,
-        think_repetition_penalty: 1.15,
+        think_repetition_penalty: if depth < MAX_LAYERS { 1.15 } else { 1.0 },
         force_tool_call_after_think: true,
         ..GenerateOptions::default()
     };
@@ -1213,7 +1214,7 @@ fn run_cached_probe_toggle_benchmarks(
             depth,
             max_new_tokens: cfg.max_tokens,
             forced_first_token: Some(THINK_OPEN_ID),
-            think_repetition_penalty: 1.15,
+            think_repetition_penalty: if depth < MAX_LAYERS { 1.15 } else { 1.0 },
             force_tool_call_after_think: true,
             ..GenerateOptions::default()
         };

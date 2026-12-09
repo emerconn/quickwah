@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use needle_engine::prompt::{EOS_TAG, IM_END, TOOL_CALL_OPEN};
 use needle_engine::tokenizer::THINK_OPEN_ID;
 use needle_engine::{
-    DecoderWorkspace, GenerateOptions, KvCache, NeedleModel, ParsedResponse, PrefixKvCache,
-    ProbeAccumulator, TokenGrammarMask, ToolCall, ToolCallGrammar, cactus_embed,
+    DecoderWorkspace, GenerateOptions, KvCache, MAX_LAYERS, NeedleModel, ParsedResponse,
+    PrefixKvCache, ProbeAccumulator, TokenGrammarMask, ToolCall, ToolCallGrammar, cactus_embed,
     generate_constrained_with_probe, parse_response,
 };
 use serde_json::Value;
@@ -262,8 +262,9 @@ impl AgentBackend for NeedleBackend {
 
         // 2. Generation options: force `<think>` (token 6) first, apply optional think-token
         //    budget, guard `<think>` and plain-text output against greedy repetition loops at
-        //    reduced ladder depths, and force + mask `<tool_call>[...]</tool_call>` when tools
-        //    are active (refusals emit `<tool_call>[]</tool_call>`).
+        //    reduced ladder depths (`L < MAX_LAYERS`), and force + mask
+        //    `<tool_call>[...]</tool_call>` when tools are active (refusals emit
+        //    `<tool_call>[]</tool_call>`).
         let active_mask = if req.use_grammar {
             grammar_mask.as_deref()
         } else {
@@ -274,7 +275,7 @@ impl AgentBackend for NeedleBackend {
             max_new_tokens: req.max_new_tokens,
             forced_first_token: Some(THINK_OPEN_ID),
             max_think_tokens: req.max_think_tokens,
-            think_repetition_penalty: 1.15,
+            think_repetition_penalty: think_repetition_penalty_for_depth(req.depth),
             force_tool_call_after_think: active_mask.is_some(),
             ..GenerateOptions::default()
         };
@@ -468,9 +469,23 @@ fn salvage_leading_tool_calls(candidate: &str) -> Vec<ToolCall> {
     calls
 }
 
+/// Mild repetition penalty applied at reduced ladder depths (`L < MAX_LAYERS`) to break greedy
+/// `<think>` repetition loops without stretching full-depth (`L = 20`) reasoning traces.
+const fn think_repetition_penalty_for_depth(depth: usize) -> f32 {
+    if depth < MAX_LAYERS { 1.15 } else { 1.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn think_repetition_penalty_is_gated_below_full_depth() {
+        assert!((think_repetition_penalty_for_depth(8) - 1.15).abs() < f32::EPSILON);
+        assert!((think_repetition_penalty_for_depth(12) - 1.15).abs() < f32::EPSILON);
+        assert!((think_repetition_penalty_for_depth(16) - 1.15).abs() < f32::EPSILON);
+        assert!((think_repetition_penalty_for_depth(MAX_LAYERS) - 1.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn prefix_key_is_deterministic_and_sensitive_to_depth_and_tools() {
