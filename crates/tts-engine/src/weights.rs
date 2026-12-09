@@ -728,6 +728,182 @@ pub fn quantize_safetensors_to_int8(st: &SafeTensors) -> Result<Vec<u8>, TtsErro
     Ok(out)
 }
 
+/// Summary statistics returned by [`quantize_model_dir`].
+#[derive(Debug, Clone)]
+pub struct QuantizeModelDirStats {
+    /// Total FP32 `.safetensors` bytes read across all languages.
+    pub fp32_bytes: u64,
+    /// Total INT8 `.safetensors` bytes written across all languages.
+    pub int8_bytes: u64,
+    /// Number of `.safetensors` files quantized.
+    pub quantized_files: usize,
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), TtsError> {
+    fs::create_dir_all(dst).map_err(|source| TtsError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    let entries = fs::read_dir(src).map_err(|source| TtsError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| TtsError::Io {
+            path: src.to_path_buf(),
+            source,
+        })?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ft = entry.file_type().map_err(|source| TtsError::Io {
+            path: from.clone(),
+            source,
+        })?;
+        if ft.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|source| TtsError::Io { path: to, source })?;
+        }
+    }
+    Ok(())
+}
+
+/// Convert an official FP32 `KittenTTS` 2 model directory (`config.json`, `*.safetensors`,
+/// `voices_en.npz`, `vocab.json`, and optional `g2p/`) into a self-contained INT8 weight-only
+/// model directory loadable by [`crate::TtsEngine::load_from_dir`].
+#[allow(clippy::too_many_lines)]
+pub fn quantize_model_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Result<QuantizeModelDirStats, TtsError> {
+    fs::create_dir_all(dst_dir).map_err(|source| TtsError::Io {
+        path: dst_dir.to_path_buf(),
+        source,
+    })?;
+
+    let cfg_src = src_dir.join("config.json");
+    let cfg_raw = fs::read_to_string(&cfg_src).map_err(|source| TtsError::Io {
+        path: cfg_src.clone(),
+        source,
+    })?;
+    let mut cfg_val: serde_json::Value = serde_json::from_str(&cfg_raw)
+        .map_err(|e| TtsError::InvalidConfig(format!("parse {}: {e}", cfg_src.display())))?;
+
+    let languages = cfg_val
+        .get_mut("languages")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            TtsError::InvalidConfig("config.json missing 'languages' object".to_owned())
+        })?;
+
+    let mut fp32_bytes = 0u64;
+    let mut int8_bytes = 0u64;
+    let mut quantized_files = 0usize;
+    let mut voice_files: Vec<String> = Vec::new();
+
+    for (lang, entry) in languages.iter_mut() {
+        let obj = entry.as_object_mut().ok_or_else(|| {
+            TtsError::InvalidConfig(format!("languages.{lang} is not a JSON object"))
+        })?;
+        let weights_file = obj
+            .get("weights_file")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                TtsError::InvalidConfig(format!("languages.{lang}.weights_file missing"))
+            })?
+            .to_owned();
+
+        let src_st_path = src_dir.join(&weights_file);
+        if !src_st_path.exists() {
+            continue;
+        }
+        let src_len = fs::metadata(&src_st_path)
+            .map_err(|source| TtsError::Io {
+                path: src_st_path.clone(),
+                source,
+            })?
+            .len();
+        let st = SafeTensors::load(&src_st_path)?;
+        let quantized = quantize_safetensors_to_int8(&st)?;
+
+        let int8_name = if let Some(stem) = weights_file.strip_suffix(".safetensors") {
+            if stem.ends_with("_int8") {
+                weights_file.clone()
+            } else {
+                format!("{stem}_int8.safetensors")
+            }
+        } else {
+            format!("{weights_file}_int8")
+        };
+        let dst_st_path = dst_dir.join(&int8_name);
+        fs::write(&dst_st_path, &quantized).map_err(|source| TtsError::Io {
+            path: dst_st_path,
+            source,
+        })?;
+
+        fp32_bytes += src_len;
+        int8_bytes += quantized.len() as u64;
+        quantized_files += 1;
+
+        obj.insert(
+            "weights_file".to_owned(),
+            serde_json::Value::String(int8_name),
+        );
+
+        if let Some(voices) = obj.get("voices").and_then(serde_json::Value::as_str) {
+            voice_files.push(voices.to_owned());
+        }
+    }
+
+    if quantized_files == 0 {
+        return Err(TtsError::InvalidWeights(format!(
+            "no .safetensors weight files found in {}",
+            src_dir.display()
+        )));
+    }
+
+    for vf in voice_files {
+        let from = src_dir.join(&vf);
+        let to = dst_dir.join(&vf);
+        if from.exists() {
+            fs::copy(&from, &to).map_err(|source| TtsError::Io { path: to, source })?;
+        }
+    }
+
+    let vocab_file = cfg_val
+        .get("vocab")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("vocab.json")
+        .to_owned();
+    let vocab_src = src_dir.join(&vocab_file);
+    if vocab_src.exists() {
+        let vocab_dst = dst_dir.join(&vocab_file);
+        fs::copy(&vocab_src, &vocab_dst).map_err(|source| TtsError::Io {
+            path: vocab_dst,
+            source,
+        })?;
+    }
+
+    let g2p_src = src_dir.join("g2p");
+    if g2p_src.is_dir() {
+        copy_dir_recursive(&g2p_src, &dst_dir.join("g2p"))?;
+    }
+
+    let cfg_out = serde_json::to_string_pretty(&cfg_val)
+        .map_err(|e| TtsError::InvalidConfig(format!("serialize config.json: {e}")))?;
+    let cfg_dst = dst_dir.join("config.json");
+    fs::write(&cfg_dst, cfg_out).map_err(|source| TtsError::Io {
+        path: cfg_dst,
+        source,
+    })?;
+
+    Ok(QuantizeModelDirStats {
+        fp32_bytes,
+        int8_bytes,
+        quantized_files,
+    })
+}
+
 /// Parsed voice pack: `voice_key -> flat f32 [rows * cols]` with `cols == 256`.
 #[derive(Debug, Clone)]
 pub struct VoicePack {

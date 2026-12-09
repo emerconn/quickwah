@@ -25,7 +25,10 @@ use thiserror::Error;
 pub use config::{ArchitectureConfig, RepoConfig, VoiceMeta};
 pub use frontend::{EnglishFrontend, INTER_CHUNK_GAP_SECS, postprocess_chunk, samples_to_pcm16};
 pub use model::{KittenModel, TraceOutputs};
-pub use weights::{SafeTensors, VoicePack};
+pub use weights::{
+    QuantizeModelDirStats, SafeTensors, VoicePack, quantize_model_dir, quantize_per_channel_i8,
+    quantize_safetensors_to_int8,
+};
 pub use workspace::TtsWorkspace;
 
 /// Maximum number of reusable [`TtsWorkspace`] instances retained in a [`TtsEngine`] pool.
