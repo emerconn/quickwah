@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0](https://github.com/emerconn/quickwah/compare/v0.13.0...v0.14.0) (2026-12-09)
+
+
+### Features
+
+* **ha:** give Integration, Agent, STT, and TTS their own service rows with live versions ([#254](https://github.com/emerconn/quickwah/issues/254)) ([c08264e](https://github.com/emerconn/quickwah/commit/c08264e7e5788aa41352f83c049c1f64b1153350))
+
+
+### Bug Fixes
+
+* **ha:** use async_get_device_by_identifier to avoid HA 2026.12 deprecation warning ([#253](https://github.com/emerconn/quickwah/issues/253)) ([6235f95](https://github.com/emerconn/quickwah/commit/6235f951d6813a542a3abce4e675a3061c63c316))
+
 ## [0.13.0](https://github.com/emerconn/quickwah/compare/v0.12.1...v0.13.0) (2026-12-09)
 
 
