@@ -817,21 +817,37 @@ fn reference_sequential_generate_constrained(
     ws: &mut needle_engine::DecoderWorkspace,
 ) -> GenerateOutput {
     let active_layers = model.active_layers(opts.depth).expect("active layers");
+    let out_vocab = model.out_vocab();
+    let post_think_newline_id = {
+        let encoded = model.tokenizer().encode("</think>\n<tool_call>");
+        if encoded.len() == 3
+            && encoded[0] == THINK_CLOSE_ID
+            && encoded[2] == TOOL_CALL_OPEN_ID
+            && (encoded[1] as usize) < out_vocab
+        {
+            Some(encoded[1])
+        } else {
+            None
+        }
+    };
     let mut generated = Vec::new();
     let mut grammar_state = None;
-    let mut masked_logits = Vec::with_capacity(model.out_vocab());
+    let mut masked_logits = Vec::with_capacity(out_vocab);
     let mut in_think = false;
     let mut think_tokens = 0usize;
-    let mut just_closed_think = false;
+    let mut post_think_step: u8 = 0; // 0 = none, 1 = emit newline, 2 = emit <tool_call>
 
     let select = |logits: &[f32],
                   st: Option<&needle_engine::GrammarState>,
                   in_think_now: bool,
                   think_count: usize,
-                  closed_think_now: bool,
+                  post_step: u8,
                   buf: &mut Vec<f32>|
      -> u32 {
-        if closed_think_now && opts.force_tool_call_after_think && grammar.is_some() {
+        if post_step == 1 {
+            return post_think_newline_id.expect("post_step==1 requires newline id");
+        }
+        if post_step == 2 {
             return TOOL_CALL_OPEN_ID;
         }
         if in_think_now && opts.max_think_tokens.is_some_and(|cap| think_count >= cap) {
@@ -851,14 +867,23 @@ fn reference_sequential_generate_constrained(
                   st: &mut Option<needle_engine::GrammarState>,
                   in_think_now: &mut bool,
                   think_count: &mut usize,
-                  closed_think_now: &mut bool| {
-        *closed_think_now = false;
+                  post_step: &mut u8| {
+        let prev_step = *post_step;
+        *post_step = 0;
         if tok == THINK_OPEN_ID {
             *in_think_now = true;
             *think_count = 0;
         } else if tok == THINK_CLOSE_ID {
             *in_think_now = false;
-            *closed_think_now = true;
+            if opts.force_tool_call_after_think && grammar.is_some() {
+                *post_step = if post_think_newline_id.is_some() {
+                    1
+                } else {
+                    2
+                };
+            }
+        } else if prev_step == 1 && Some(tok) == post_think_newline_id {
+            *post_step = 2;
         } else if *in_think_now {
             *think_count += 1;
         }
@@ -890,7 +915,7 @@ fn reference_sequential_generate_constrained(
             &mut grammar_state,
             &mut in_think,
             &mut think_tokens,
-            &mut just_closed_think,
+            &mut post_think_step,
         );
         if generated.len() >= opts.max_new_tokens {
             return GenerateOutput {
@@ -906,7 +931,7 @@ fn reference_sequential_generate_constrained(
             grammar_state.as_ref(),
             in_think,
             think_tokens,
-            just_closed_think,
+            post_think_step,
             &mut masked_logits,
         )
     } else {
@@ -918,7 +943,7 @@ fn reference_sequential_generate_constrained(
             grammar_state.as_ref(),
             in_think,
             think_tokens,
-            just_closed_think,
+            post_think_step,
             &mut masked_logits,
         )
     };
@@ -939,7 +964,7 @@ fn reference_sequential_generate_constrained(
             &mut grammar_state,
             &mut in_think,
             &mut think_tokens,
-            &mut just_closed_think,
+            &mut post_think_step,
         );
         if closed_forced {
             return GenerateOutput {
@@ -961,7 +986,7 @@ fn reference_sequential_generate_constrained(
             grammar_state.as_ref(),
             in_think,
             think_tokens,
-            just_closed_think,
+            post_think_step,
             &mut masked_logits,
         );
     }
@@ -1224,4 +1249,180 @@ fn fast_forward_matches_sequential_bit_exact_on_ha_assist_multi_if_present() {
     assert_eq!(out_ff_s.stop_token, Some(TOOL_CALL_CLOSE_ID));
     assert_ne!(out_ff_s.tokens.last().copied(), Some(TOOL_CALL_CLOSE_ID));
     assert_eq!(cache_ff_s.seq_len() + 1, cache_seq_s.seq_len());
+}
+
+/// Regression test for `</think>\n<tool_call>` wire-format preservation under production
+/// `quickwah-agent` `GenerateOptions` (`think_repetition_penalty = 1.15`,
+/// `force_tool_call_after_think = true`, `max_think_tokens = Some(96)`).
+///
+/// Previously, forcing `<tool_call>` directly after `</think>` without `\n` caused `L=20` to
+/// collapse to an empty `[]` tool call across all think-token budgets.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn production_agent_options_emit_accurate_tool_calls_across_depths_if_model_present() {
+    let model_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/needle3.cact");
+    if !model_path.exists() {
+        eprintln!(
+            "skipping production_agent_options_emit_accurate_tool_calls_across_depths_if_model_present: {} not present",
+            model_path.display()
+        );
+        return;
+    }
+
+    let model = NeedleModel::from_file(&model_path).expect("load needle3.cact");
+    let tools = vec![
+        json!({
+            "name": "set_lights",
+            "description": "Turn lights on or off in a room, optionally setting brightness.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "room": { "type": "string", "description": "Room name" },
+                    "state": { "type": "string", "enum": ["on", "off"] },
+                    "brightness": { "type": "integer", "description": "Brightness 0-100" }
+                },
+                "required": ["room", "state"]
+            }
+        }),
+        json!({
+            "name": "set_temperature",
+            "description": "Set target temperature on a thermostat in a room.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "room": { "type": "string", "description": "Room or zone name" },
+                    "temperature": { "type": "number", "description": "Target temperature" },
+                    "unit": { "type": "string", "enum": ["celsius", "fahrenheit"] }
+                },
+                "required": ["room", "temperature"]
+            }
+        }),
+        json!({
+            "name": "set_cover_position",
+            "description": "Open, close, or set position of blinds, shades, or garage doors.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Cover or room name" },
+                    "position": { "type": "integer", "description": "0 closed to 100 open" }
+                },
+                "required": ["name", "position"]
+            }
+        }),
+        json!({
+            "name": "set_lock",
+            "description": "Lock or unlock a door lock.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "door": { "type": "string", "description": "Door name" },
+                    "locked": { "type": "boolean" }
+                },
+                "required": ["door", "locked"]
+            }
+        }),
+        json!({
+            "name": "set_timer",
+            "description": "Start a countdown timer with an optional label.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "duration_seconds": { "type": "integer", "description": "Timer length in seconds" },
+                    "label": { "type": "string", "description": "Optional timer name" }
+                },
+                "required": ["duration_seconds"]
+            }
+        }),
+        json!({
+            "name": "control_media",
+            "description": "Control media playback or volume on a speaker or TV.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Speaker or TV name" },
+                    "action": { "type": "string", "enum": ["play", "pause", "stop", "next", "volume"] },
+                    "volume": { "type": "integer", "description": "Volume 0-100" }
+                },
+                "required": ["device", "action"]
+            }
+        }),
+    ];
+
+    let prompt = format_single_turn_prompt(
+        Some("date: 2026-09-18 Fri 09:41"),
+        &tools,
+        "set the living room thermostat to 70 degrees fahrenheit",
+    )
+    .expect("format prompt");
+    let prompt_tokens = model.tokenizer().encode_prompt(&prompt);
+    let grammar = ToolCallGrammar::from_tools(&tools).expect("compile grammar");
+    let mask = TokenGrammarMask::new(model.tokenizer(), grammar);
+    let mut ws = model.new_workspace();
+
+    for (depth, max_think) in [
+        (12, Some(96)),
+        (16, Some(96)),
+        (20, Some(96)),
+        (20, Some(0)),
+    ] {
+        let opts = GenerateOptions {
+            depth,
+            max_new_tokens: 128,
+            forced_first_token: Some(THINK_OPEN_ID),
+            max_think_tokens: max_think,
+            think_repetition_penalty: 1.15,
+            force_tool_call_after_think: true,
+            ..GenerateOptions::default()
+        };
+        let mut cache = model.new_kv_cache_with_max_seq(prompt_tokens.len() + 128);
+        let out = generate_constrained(
+            &model,
+            &prompt_tokens,
+            &opts,
+            Some(&mask),
+            &mut cache,
+            &mut ws,
+        )
+        .expect("generate_constrained");
+
+        let decoded = model.tokenizer().decode(&out.tokens);
+        assert!(
+            decoded.contains("</think>\n<tool_call>"),
+            "L={depth} budget={max_think:?}: expected `</think>\\n<tool_call>` wire format, got {decoded:?}"
+        );
+        let parsed = parse_response(&decoded).expect("parse response");
+        assert!(
+            parsed.has_tool_call_block,
+            "L={depth} budget={max_think:?}: missing tool_call block: {decoded:?}"
+        );
+        assert_eq!(
+            parsed.tool_calls.len(),
+            1,
+            "L={depth} budget={max_think:?}: expected non-empty single tool call, got {:?} (raw: {decoded:?})",
+            parsed.tool_calls
+        );
+        let call = &parsed.tool_calls[0];
+        assert_eq!(
+            call.name, "set_temperature",
+            "L={depth} budget={max_think:?}: wrong tool name"
+        );
+        let room = call
+            .arguments
+            .get("room")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            room.to_ascii_lowercase().contains("living"),
+            "L={depth} budget={max_think:?}: unexpected room {room:?}"
+        );
+        let temp = call
+            .arguments
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .unwrap_or_default();
+        assert!(
+            (temp - 70.0).abs() < 1e-6,
+            "L={depth} budget={max_think:?}: unexpected temperature {temp}"
+        );
+    }
 }

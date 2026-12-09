@@ -2237,6 +2237,21 @@ pub fn generate_constrained_with_probe(
     }
 
     let out_vocab = model.out_vocab();
+    // Needle 3's wire format places a single `\n` token between `</think>` and `<tool_call>`
+    // (`docs/NEEDLE_SPEC.md` §6). Look it up via the model's tokenizer so synthetic test
+    // tokenizers without `\n` fall back directly to `TOOL_CALL_OPEN_ID`.
+    let post_think_newline_id = {
+        let encoded = model.tokenizer().encode("</think>\n<tool_call>");
+        if encoded.len() == 3
+            && encoded[0] == THINK_CLOSE_ID
+            && encoded[2] == TOOL_CALL_OPEN_ID
+            && (encoded[1] as usize) < out_vocab
+        {
+            Some(encoded[1])
+        } else {
+            None
+        }
+    };
     let mut generated = Vec::with_capacity(opts.max_new_tokens.min(256));
     let mut batch: Vec<u32> = Vec::with_capacity(16);
     let mut grammar_state: Option<GrammarState> = None;
@@ -2244,19 +2259,21 @@ pub fn generate_constrained_with_probe(
     let mut allowed_buf = Vec::with_capacity(out_vocab);
     let mut in_think = false;
     let mut think_tokens = 0usize;
-    let mut just_closed_think = false;
+    let mut post_think_force = PostThinkForce::None;
 
     let select_token = |logits: &[f32],
                         g: Option<&TokenGrammarMask>,
                         st: Option<&GrammarState>,
                         in_think_now: bool,
                         think_count: usize,
-                        closed_think_now: bool,
+                        post_think: PostThinkForce,
                         history: &[u32],
                         buf: &mut Vec<f32>|
      -> u32 {
-        if closed_think_now && opts.force_tool_call_after_think && g.is_some() {
-            return TOOL_CALL_OPEN_ID;
+        match post_think {
+            PostThinkForce::EmitNewline(nl) => return nl,
+            PostThinkForce::EmitToolCallOpen => return TOOL_CALL_OPEN_ID,
+            PostThinkForce::None => {}
         }
         if in_think_now && opts.max_think_tokens.is_some_and(|cap| think_count >= cap) {
             return THINK_CLOSE_ID;
@@ -2286,14 +2303,22 @@ pub fn generate_constrained_with_probe(
                         st: &mut Option<GrammarState>,
                         in_think_now: &mut bool,
                         think_count: &mut usize,
-                        closed_think_now: &mut bool| {
-        *closed_think_now = false;
+                        post_think: &mut PostThinkForce| {
+        let prev_post_think = *post_think;
+        *post_think = PostThinkForce::None;
         if tok == THINK_OPEN_ID && !*in_think_now {
             *in_think_now = true;
             *think_count = 0;
         } else if tok == THINK_CLOSE_ID {
             *in_think_now = false;
-            *closed_think_now = true;
+            if opts.force_tool_call_after_think && g.is_some() {
+                *post_think = post_think_newline_id.map_or(
+                    PostThinkForce::EmitToolCallOpen,
+                    PostThinkForce::EmitNewline,
+                );
+            }
+        } else if matches!(prev_post_think, PostThinkForce::EmitNewline(nl) if tok == nl) {
+            *post_think = PostThinkForce::EmitToolCallOpen;
         } else if *in_think_now {
             *think_count += 1;
         }
@@ -2344,7 +2369,7 @@ pub fn generate_constrained_with_probe(
             grammar_state.as_ref(),
             in_think,
             think_tokens,
-            just_closed_think,
+            post_think_force,
             &generated,
             &mut masked_logits,
         )
@@ -2372,7 +2397,7 @@ pub fn generate_constrained_with_probe(
                 &mut grammar_state,
                 &mut in_think,
                 &mut think_tokens,
-                &mut just_closed_think,
+                &mut post_think_force,
             );
             if closed_forced_tool_call {
                 return Ok(GenerateOutput {
@@ -2393,7 +2418,7 @@ pub fn generate_constrained_with_probe(
                 grammar_state.as_ref(),
                 in_think,
                 think_tokens,
-                just_closed_think,
+                post_think_force,
                 out_vocab,
                 &mut allowed_buf,
                 &mut allowed_mask_ready,
@@ -2423,12 +2448,20 @@ pub fn generate_constrained_with_probe(
                 grammar_state.as_ref(),
                 in_think,
                 think_tokens,
-                just_closed_think,
+                post_think_force,
                 &generated,
                 &mut masked_logits,
             )
         };
     }
+}
+
+/// Deterministic post-`</think>` transition state when `force_tool_call_after_think` is active.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostThinkForce {
+    None,
+    EmitNewline(u32),
+    EmitToolCallOpen,
 }
 
 /// Returns the next deterministically forced token ID (if any) without consulting model logits.
@@ -2443,14 +2476,16 @@ fn next_forced_token(
     grammar_state: Option<&GrammarState>,
     in_think: bool,
     think_tokens: usize,
-    just_closed_think: bool,
+    post_think_force: PostThinkForce,
     out_vocab: usize,
     allowed_buf: &mut Vec<bool>,
     allowed_mask_ready: &mut bool,
 ) -> Option<u32> {
     *allowed_mask_ready = false;
-    if just_closed_think && opts.force_tool_call_after_think && grammar.is_some() {
-        return Some(TOOL_CALL_OPEN_ID);
+    match post_think_force {
+        PostThinkForce::EmitNewline(nl) => return Some(nl),
+        PostThinkForce::EmitToolCallOpen => return Some(TOOL_CALL_OPEN_ID),
+        PostThinkForce::None => {}
     }
     if in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap) {
         return Some(THINK_CLOSE_ID);
