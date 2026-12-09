@@ -4,13 +4,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
+use crate::attn_simd::{
+    axpy_f32_i8, axpy_f32_i8_4q, dot_i8_i8, dot_i8_i8_4q, quantize_symmetric_i8,
+};
 use crate::audio::MEL_BINS;
 use crate::cact::{CactModel, QMat};
 use crate::kernels::{
-    HadaMlpScratch, MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, dot_f32,
-    fake_quant8, fill_rope_trig, fma_slice_f32, hada_mlp, mhc_finish, mhc_step_from_raw,
-    mul_sigmoid_slice, qmat_mat_serial, rms_norm_unscaled, rope_inplace_with_trig, sigmoid,
-    silu_slice, softmax_inplace, zc_rms_norm, zc_rms_norm_inplace,
+    HadaMlpScratch, MhcStep, QuantizedActivation, axpy_f32, compute_rope_inv_freq, fill_rope_trig,
+    fma_slice_f32, hada_mlp, mhc_finish, mhc_step_from_raw, mul_sigmoid_slice, qmat_mat_serial,
+    rms_norm_unscaled, rope_inplace_with_trig, sigmoid, silu_slice, softmax_inplace, zc_rms_norm,
+    zc_rms_norm_inplace,
 };
 use crate::{Result, WhistleError};
 
@@ -107,8 +110,8 @@ impl EncoderThreadScratch {
         if self.mlp_out.len() != d_model {
             self.mlp_out.resize(d_model, 0.0);
         }
-        if self.scores.len() < t_enc {
-            self.scores.resize(t_enc, 0.0);
+        if self.scores.len() < 4 * t_enc {
+            self.scores.resize(4 * t_enc, 0.0);
         }
         if self.attn_out.len() != d_model {
             self.attn_out.resize(d_model, 0.0);
@@ -146,9 +149,12 @@ pub struct EncoderWorkspace {
     pub u: Vec<f32>,
     pub h: Vec<f32>,
     pub steps: Vec<MhcStep>,
-    pub q: Vec<f32>,
-    pub k: Vec<f32>,
-    pub v: Vec<f32>,
+    pub q: Vec<i8>,
+    pub q_scales: Vec<f32>,
+    pub k: Vec<i8>,
+    pub k_scales: Vec<f32>,
+    pub v: Vec<i8>,
+    pub v_scales: Vec<f32>,
     pub gate: Vec<f32>,
     pub glu: Vec<f32>,
     // Reusable per-worker scratch pool (eliminates per-barrier heap allocations)
@@ -248,12 +254,18 @@ impl EncoderWorkspace {
 pub struct CrossAttentionCache {
     /// Number of encoder frames `T_enc`.
     pub frames: usize,
-    /// Per-layer cross-attention keys in head-major layout:
+    /// Per-layer symmetric int8 cross-attention keys in head-major layout:
     /// `k[layer]` has shape `[num_heads, frames, qk_head_dim]` (`[8, T_enc, 48]`).
-    pub k: Vec<Vec<f32>>,
-    /// Per-layer cross-attention values in head-major layout:
+    pub k: Vec<Vec<i8>>,
+    /// Per-layer cross-attention key quantization scales in head-major layout:
+    /// `k_scales[layer]` has shape `[num_heads, frames]` (`[8, T_enc]`).
+    pub k_scales: Vec<Vec<f32>>,
+    /// Per-layer symmetric int8 cross-attention values in head-major layout:
     /// `v[layer]` has shape `[num_heads, frames, v_head_dim]` (`[8, T_enc, 64]`).
-    pub v: Vec<Vec<f32>>,
+    pub v: Vec<Vec<i8>>,
+    /// Per-layer cross-attention value quantization scales in head-major layout:
+    /// `v_scales[layer]` has shape `[num_heads, frames]` (`[8, T_enc]`).
+    pub v_scales: Vec<Vec<f32>>,
 }
 
 /// Runs the 3-stage convolutional stem and 8-block macaron encoder on CMVN log-mel features.
@@ -413,13 +425,21 @@ pub(crate) fn prepare_cross_attention_for_layers_into(
     if cache.k.len() != num_layers {
         cache.k.resize_with(num_layers, Vec::new);
     }
+    if cache.k_scales.len() != num_layers {
+        cache.k_scales.resize_with(num_layers, Vec::new);
+    }
     if cache.v.len() != num_layers {
         cache.v.resize_with(num_layers, Vec::new);
+    }
+    if cache.v_scales.len() != num_layers {
+        cache.v_scales.resize_with(num_layers, Vec::new);
     }
     for l in 0..num_layers {
         if !active_layers.contains(&l) {
             cache.k[l].clear();
+            cache.k_scales[l].clear();
             cache.v[l].clear();
+            cache.v_scales[l].clear();
         }
     }
     extend_cross_attention_for_layers(model, enc_out, t_enc, active_layers, cache, ws, cancel)
@@ -455,8 +475,14 @@ pub(crate) fn extend_cross_attention_for_layers(
     if cache.k.len() != num_layers {
         cache.k.resize_with(num_layers, Vec::new);
     }
+    if cache.k_scales.len() != num_layers {
+        cache.k_scales.resize_with(num_layers, Vec::new);
+    }
     if cache.v.len() != num_layers {
         cache.v.resize_with(num_layers, Vec::new);
+    }
+    if cache.v_scales.len() != num_layers {
+        cache.v_scales.resize_with(num_layers, Vec::new);
     }
 
     let k_stride = num_heads * qk_dim;
@@ -465,8 +491,10 @@ pub(crate) fn extend_cross_attention_for_layers(
     ws.layer_active.fill(false);
     for &l in additional_layers {
         ws.layer_active[l] = true;
-        cache.k[l].resize(t_enc * k_stride, 0.0);
-        cache.v[l].resize(t_enc * v_stride, 0.0);
+        cache.k[l].resize(t_enc * k_stride, 0);
+        cache.k_scales[l].resize(t_enc * num_heads, 0.0);
+        cache.v[l].resize(t_enc * v_stride, 0);
+        cache.v_scales[l].resize(t_enc * num_heads, 0.0);
     }
 
     if t_enc == 0 {
@@ -553,60 +581,71 @@ pub(crate) fn extend_cross_attention_for_layers(
     }
 
     let quants = &ws.cross_quants[..t_enc];
-    let project_layer =
-        |l: usize, k_layer: &mut [f32], v_layer: &mut [f32], kv_tmp: &mut [f32]| -> Result<()> {
-            let ca = &model.cross_attn_blocks[l];
-            for (batch_idx, q_batch) in quants.chunks(ENCODER_MAT_BATCH).enumerate() {
-                let t_base = batch_idx * ENCODER_MAT_BATCH;
-                if t_base % 32 == 0 {
-                    check_cancelled(cancel)?;
-                }
-                let m = q_batch.len();
-                let kv_batch = &mut kv_tmp[..m * cross_kv_stride];
-                qmat_mat_serial(mmap, &ca.cross_kv_proj, q_batch, kv_batch);
+    let project_layer = |l: usize,
+                         k_layer: &mut [i8],
+                         k_scales_layer: &mut [f32],
+                         v_layer: &mut [i8],
+                         v_scales_layer: &mut [f32],
+                         kv_tmp: &mut [f32]|
+     -> Result<()> {
+        let ca = &model.cross_attn_blocks[l];
+        for (batch_idx, q_batch) in quants.chunks(ENCODER_MAT_BATCH).enumerate() {
+            let t_base = batch_idx * ENCODER_MAT_BATCH;
+            if t_base % 32 == 0 {
+                check_cancelled(cancel)?;
+            }
+            let m = q_batch.len();
+            let kv_batch = &mut kv_tmp[..m * cross_kv_stride];
+            qmat_mat_serial(mmap, &ca.cross_kv_proj, q_batch, kv_batch);
 
-                for b in 0..m {
-                    let t = t_base + b;
-                    let (k_t, v_t) = kv_batch[b * cross_kv_stride..(b + 1) * cross_kv_stride]
-                        .split_at_mut(k_stride);
-                    for h in 0..num_heads {
-                        let kh = &mut k_t[h * qk_dim..(h + 1) * qk_dim];
-                        zc_rms_norm_inplace(kh, &ca.cross_k_norm);
-                        fake_quant8(kh);
-                        let k_off = (h * t_enc + t) * qk_dim;
-                        k_layer[k_off..k_off + qk_dim].copy_from_slice(kh);
+            for b in 0..m {
+                let t = t_base + b;
+                let (k_t, v_t) =
+                    kv_batch[b * cross_kv_stride..(b + 1) * cross_kv_stride].split_at_mut(k_stride);
+                for h in 0..num_heads {
+                    let kh = &mut k_t[h * qk_dim..(h + 1) * qk_dim];
+                    zc_rms_norm_inplace(kh, &ca.cross_k_norm);
+                    let k_off = (h * t_enc + t) * qk_dim;
+                    k_scales_layer[h * t_enc + t] =
+                        quantize_symmetric_i8(kh, &mut k_layer[k_off..k_off + qk_dim]);
 
-                        let vh = &mut v_t[h * v_dim..(h + 1) * v_dim];
-                        fake_quant8(vh);
-                        let v_off = (h * t_enc + t) * v_dim;
-                        v_layer[v_off..v_off + v_dim].copy_from_slice(vh);
-                    }
+                    let vh = &mut v_t[h * v_dim..(h + 1) * v_dim];
+                    let v_off = (h * t_enc + t) * v_dim;
+                    v_scales_layer[h * t_enc + t] =
+                        quantize_symmetric_i8(vh, &mut v_layer[v_off..v_off + v_dim]);
                 }
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
 
     if parallel {
         let layer_active = &ws.layer_active;
         (
             cache.k.par_iter_mut(),
+            cache.k_scales.par_iter_mut(),
             cache.v.par_iter_mut(),
+            cache.v_scales.par_iter_mut(),
             ws.cross_layer_kv_tmp[..num_layers].par_iter_mut(),
         )
             .into_par_iter()
             .enumerate()
-            .try_for_each(|(l, (k_layer, v_layer, kv_tmp))| -> Result<()> {
-                if !layer_active[l] {
-                    return Ok(());
-                }
-                project_layer(l, k_layer, v_layer, kv_tmp)
-            })?;
+            .try_for_each(
+                |(l, (k_layer, k_scales_layer, v_layer, v_scales_layer, kv_tmp))| -> Result<()> {
+                    if !layer_active[l] {
+                        return Ok(());
+                    }
+                    project_layer(l, k_layer, k_scales_layer, v_layer, v_scales_layer, kv_tmp)
+                },
+            )?;
     } else {
         for &l in additional_layers {
             project_layer(
                 l,
                 &mut cache.k[l],
+                &mut cache.k_scales[l],
                 &mut cache.v[l],
+                &mut cache.v_scales[l],
                 &mut ws.cross_layer_kv_tmp[l],
             )?;
         }
@@ -844,7 +883,7 @@ fn run_stem_out_batch(
     }
 }
 
-/// Fused batched block entry: `mhc_begin(l) -> hada_0 -> qkv/gate + RoPE + fake_quant8`.
+/// Fused batched block entry: `mhc_begin(l) -> hada_0 -> qkv/gate + RoPE + symmetric int8 quant`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn run_block_entry_batch(
@@ -858,9 +897,12 @@ fn run_block_entry_batch(
     u_batch: &mut [f32],
     h_batch: &mut [f32],
     steps_batch: &mut [MhcStep],
-    q_batch: &mut [f32],
-    k_batch: &mut [f32],
-    v_batch: &mut [f32],
+    q_batch: &mut [i8],
+    q_scales_batch: &mut [f32],
+    k_batch: &mut [i8],
+    k_scales_batch: &mut [f32],
+    v_batch: &mut [i8],
+    v_scales_batch: &mut [f32],
     g_batch: &mut [f32],
     scratch: &mut EncoderThreadScratch,
 ) {
@@ -922,41 +964,43 @@ fn run_block_entry_batch(
         let t = t_base + b;
         let cos_t = &rope_cos[t * half_qk..(t + 1) * half_qk];
         let sin_t = &rope_sin[t * half_qk..(t + 1) * half_qk];
-        let row = &qkvg_batch[b * qkvg_stride..(b + 1) * qkvg_stride];
-        let (q_src, rest) = row.split_at(q_stride);
-        let (k_src, rest) = rest.split_at(k_stride);
-        let (v_src, g_src) = rest.split_at(v_stride);
+        let row = &mut qkvg_batch[b * qkvg_stride..(b + 1) * qkvg_stride];
+        let (q_src, rest) = row.split_at_mut(q_stride);
+        let (k_src, rest) = rest.split_at_mut(k_stride);
+        let (v_src, g_src) = rest.split_at_mut(v_stride);
 
         let q_t = &mut q_batch[b * q_stride..(b + 1) * q_stride];
+        let q_scales_t = &mut q_scales_batch[b * num_heads..(b + 1) * num_heads];
         let k_t = &mut k_batch[b * k_stride..(b + 1) * k_stride];
+        let k_scales_t = &mut k_scales_batch[b * num_kv_heads..(b + 1) * num_kv_heads];
         let v_t = &mut v_batch[b * v_stride..(b + 1) * v_stride];
+        let v_scales_t = &mut v_scales_batch[b * num_kv_heads..(b + 1) * num_kv_heads];
         let g_t = &mut g_batch[b * d_model..(b + 1) * d_model];
-        q_t.copy_from_slice(q_src);
-        k_t.copy_from_slice(k_src);
-        v_t.copy_from_slice(v_src);
         g_t.copy_from_slice(g_src);
 
         for qh in 0..num_heads {
-            let slice = &mut q_t[qh * qk_dim..(qh + 1) * qk_dim];
+            let slice = &mut q_src[qh * qk_dim..(qh + 1) * qk_dim];
             zc_rms_norm_inplace(slice, &blk.q_norm);
             rope_inplace_with_trig(slice, cos_t, sin_t);
-            fake_quant8(slice);
+            q_scales_t[qh] = quantize_symmetric_i8(slice, &mut q_t[qh * qk_dim..(qh + 1) * qk_dim]);
         }
         for kh in 0..num_kv_heads {
-            let k_slice = &mut k_t[kh * qk_dim..(kh + 1) * qk_dim];
+            let k_slice = &mut k_src[kh * qk_dim..(kh + 1) * qk_dim];
             zc_rms_norm_inplace(k_slice, &blk.k_norm);
             rope_inplace_with_trig(k_slice, cos_t, sin_t);
-            fake_quant8(k_slice);
+            k_scales_t[kh] =
+                quantize_symmetric_i8(k_slice, &mut k_t[kh * qk_dim..(kh + 1) * qk_dim]);
 
-            let v_slice = &mut v_t[kh * v_dim..(kh + 1) * v_dim];
-            fake_quant8(v_slice);
+            let v_slice = &mut v_src[kh * v_dim..(kh + 1) * v_dim];
+            v_scales_t[kh] = quantize_symmetric_i8(v_slice, &mut v_t[kh * v_dim..(kh + 1) * v_dim]);
         }
     }
 }
 
-/// Fused batched bidirectional GQA self-attention + `out_proj` + `post_attn_norm` + `pw1/glu`.
+/// Fused batched bidirectional GQA self-attention (int8 4:1 GQA) + `out_proj` + `post_attn_norm`
+/// + `pw1/glu`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_block_attn_and_pw1_batch(
     model: &CactModel,
     l: usize,
@@ -965,9 +1009,12 @@ fn run_block_attn_and_pw1_batch(
     t_enc: usize,
     attn_scale: f32,
     attn_gate: f32,
-    q_all: &[f32],
-    k_all: &[f32],
-    v_all: &[f32],
+    q_all: &[i8],
+    q_scales_all: &[f32],
+    k_all: &[i8],
+    k_scales_all: &[f32],
+    v_all: &[i8],
+    v_scales_all: &[f32],
     gate_all: &[f32],
     h_batch: &mut [f32],
     glu_batch: &mut [f32],
@@ -985,23 +1032,81 @@ fn run_block_attn_and_pw1_batch(
     let v_stride = num_kv_heads * v_dim;
     let blk = &model.encoder_blocks[l];
 
-    let scores = &mut scratch.scores[..t_enc];
     for b in 0..m {
         let t = t_base + b;
         scratch.attn_out.fill(0.0);
-        for qh in 0..num_heads {
-            let kh = qh / group_rep;
-            let q_vec = &q_all[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
-            for (s, score) in scores.iter_mut().enumerate() {
-                let k_vec = &k_all[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
-                *score = dot_f32(q_vec, k_vec) * attn_scale;
-            }
-            softmax_inplace(scores);
+        if group_rep == 4 {
+            let q_group_stride = 4 * qk_dim;
+            let out_group_stride = 4 * v_dim;
+            let (s0, rest) = scratch.scores[..4 * t_enc].split_at_mut(t_enc);
+            let (s1, rest) = rest.split_at_mut(t_enc);
+            let (s2, s3) = rest.split_at_mut(t_enc);
 
-            let out_head = &mut scratch.attn_out[qh * v_dim..(qh + 1) * v_dim];
-            for (s, &w) in scores.iter().enumerate() {
-                let v_vec = &v_all[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
-                axpy_f32(out_head, v_vec, w);
+            for kh in 0..num_kv_heads {
+                let q_base = t * q_stride + kh * q_group_stride;
+                let q4 = &q_all[q_base..q_base + q_group_stride];
+                let q_scale_base = t * num_heads + kh * 4;
+                let q_scale_attn = [
+                    q_scales_all[q_scale_base] * attn_scale,
+                    q_scales_all[q_scale_base + 1] * attn_scale,
+                    q_scales_all[q_scale_base + 2] * attn_scale,
+                    q_scales_all[q_scale_base + 3] * attn_scale,
+                ];
+
+                for s in 0..t_enc {
+                    let k_off = s * k_stride + kh * qk_dim;
+                    let k_vec = &k_all[k_off..k_off + qk_dim];
+                    let k_scale = k_scales_all[s * num_kv_heads + kh];
+                    let dots = dot_i8_i8_4q(q4, k_vec);
+                    s0[s] = (dots[0] as f32) * (q_scale_attn[0] * k_scale);
+                    s1[s] = (dots[1] as f32) * (q_scale_attn[1] * k_scale);
+                    s2[s] = (dots[2] as f32) * (q_scale_attn[2] * k_scale);
+                    s3[s] = (dots[3] as f32) * (q_scale_attn[3] * k_scale);
+                }
+
+                softmax_inplace(s0);
+                softmax_inplace(s1);
+                softmax_inplace(s2);
+                softmax_inplace(s3);
+
+                let out_group =
+                    &mut scratch.attn_out[kh * out_group_stride..(kh + 1) * out_group_stride];
+                for s in 0..t_enc {
+                    let v_off = s * v_stride + kh * v_dim;
+                    let v_vec = &v_all[v_off..v_off + v_dim];
+                    let v_scale = v_scales_all[s * num_kv_heads + kh];
+                    axpy_f32_i8_4q(
+                        out_group,
+                        v_vec,
+                        [
+                            s0[s] * v_scale,
+                            s1[s] * v_scale,
+                            s2[s] * v_scale,
+                            s3[s] * v_scale,
+                        ],
+                    );
+                }
+            }
+        } else {
+            let scores = &mut scratch.scores[..t_enc];
+            for qh in 0..num_heads {
+                let kh = qh / group_rep;
+                let q_vec = &q_all[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
+                let q_scale_attn = q_scales_all[t * num_heads + qh] * attn_scale;
+                for (s, score) in scores.iter_mut().enumerate() {
+                    let k_vec =
+                        &k_all[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
+                    let k_scale = k_scales_all[s * num_kv_heads + kh];
+                    *score = (dot_i8_i8(q_vec, k_vec) as f32) * (q_scale_attn * k_scale);
+                }
+                softmax_inplace(scores);
+
+                let out_head = &mut scratch.attn_out[qh * v_dim..(qh + 1) * v_dim];
+                for (s, &w) in scores.iter().enumerate() {
+                    let v_vec = &v_all[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
+                    let v_scale = v_scales_all[s * num_kv_heads + kh];
+                    axpy_f32_i8(out_head, v_vec, w * v_scale);
+                }
             }
         }
 
@@ -1152,9 +1257,12 @@ fn run_stem_out_and_encoder_blocks(
     ws.u.resize(t_enc * d_model, 0.0);
     ws.h.resize(t_enc * d_model, 0.0);
     ws.steps.resize(t_enc, MhcStep::default());
-    ws.q.resize(t_enc * q_stride, 0.0);
-    ws.k.resize(t_enc * k_stride, 0.0);
-    ws.v.resize(t_enc * v_stride, 0.0);
+    ws.q.resize(t_enc * q_stride, 0);
+    ws.q_scales.resize(t_enc * num_heads, 0.0);
+    ws.k.resize(t_enc * k_stride, 0);
+    ws.k_scales.resize(t_enc * num_kv_heads, 0.0);
+    ws.v.resize(t_enc * v_stride, 0);
+    ws.v_scales.resize(t_enc * num_kv_heads, 0.0);
     ws.gate.resize(t_enc * d_model, 0.0);
     ws.glu.resize(t_enc * d_model, 0.0);
 
@@ -1213,9 +1321,12 @@ fn run_stem_out_and_encoder_blocks(
                                   u_chunk: &mut [f32],
                                   h_chunk: &mut [f32],
                                   steps_chunk: &mut [MhcStep],
-                                  q_chunk: &mut [f32],
-                                  k_chunk: &mut [f32],
-                                  v_chunk: &mut [f32],
+                                  q_chunk: &mut [i8],
+                                  qs_chunk: &mut [f32],
+                                  k_chunk: &mut [i8],
+                                  ks_chunk: &mut [f32],
+                                  v_chunk: &mut [i8],
+                                  vs_chunk: &mut [f32],
                                   g_chunk: &mut [f32],
                                   scratch: &mut EncoderThreadScratch|
          -> Result<()> {
@@ -1233,8 +1344,13 @@ fn run_stem_out_and_encoder_blocks(
                 let h_batch = &mut h_chunk[local_t * d_model..(local_t + m) * d_model];
                 let steps_batch = &mut steps_chunk[local_t..local_t + m];
                 let q_batch = &mut q_chunk[local_t * q_stride..(local_t + m) * q_stride];
+                let q_scales_batch = &mut qs_chunk[local_t * num_heads..(local_t + m) * num_heads];
                 let k_batch = &mut k_chunk[local_t * k_stride..(local_t + m) * k_stride];
+                let k_scales_batch =
+                    &mut ks_chunk[local_t * num_kv_heads..(local_t + m) * num_kv_heads];
                 let v_batch = &mut v_chunk[local_t * v_stride..(local_t + m) * v_stride];
+                let v_scales_batch =
+                    &mut vs_chunk[local_t * num_kv_heads..(local_t + m) * num_kv_heads];
                 let g_batch = &mut g_chunk[local_t * d_model..(local_t + m) * d_model];
 
                 run_stem_out_batch(
@@ -1260,8 +1376,11 @@ fn run_stem_out_and_encoder_blocks(
                     h_batch,
                     steps_batch,
                     q_batch,
+                    q_scales_batch,
                     k_batch,
+                    k_scales_batch,
                     v_batch,
+                    v_scales_batch,
                     g_batch,
                     scratch,
                 );
@@ -1271,22 +1390,35 @@ fn run_stem_out_and_encoder_blocks(
 
         if parallel {
             (
-                ws.stream.par_chunks_mut(chunk_frames * stream_stride),
-                ws.u.par_chunks_mut(chunk_frames * d_model),
-                ws.h.par_chunks_mut(chunk_frames * d_model),
-                ws.steps.par_chunks_mut(chunk_frames),
-                ws.q.par_chunks_mut(chunk_frames * q_stride),
-                ws.k.par_chunks_mut(chunk_frames * k_stride),
-                ws.v.par_chunks_mut(chunk_frames * v_stride),
-                ws.gate.par_chunks_mut(chunk_frames * d_model),
-                ws.thread_scratches[..num_chunks].par_iter_mut(),
+                (
+                    ws.stream.par_chunks_mut(chunk_frames * stream_stride),
+                    ws.u.par_chunks_mut(chunk_frames * d_model),
+                    ws.h.par_chunks_mut(chunk_frames * d_model),
+                    ws.steps.par_chunks_mut(chunk_frames),
+                ),
+                (
+                    ws.q.par_chunks_mut(chunk_frames * q_stride),
+                    ws.q_scales.par_chunks_mut(chunk_frames * num_heads),
+                    ws.k.par_chunks_mut(chunk_frames * k_stride),
+                    ws.k_scales.par_chunks_mut(chunk_frames * num_kv_heads),
+                ),
+                (
+                    ws.v.par_chunks_mut(chunk_frames * v_stride),
+                    ws.v_scales.par_chunks_mut(chunk_frames * num_kv_heads),
+                    ws.gate.par_chunks_mut(chunk_frames * d_model),
+                    ws.thread_scratches[..num_chunks].par_iter_mut(),
+                ),
             )
                 .into_par_iter()
                 .enumerate()
                 .try_for_each(
-                    |(chunk_idx, (st_c, u_c, h_c, sp_c, q_c, k_c, v_c, g_c, scratch))| {
+                    |(
+                        chunk_idx,
+                        ((st_c, u_c, h_c, sp_c), (q_c, qs_c, k_c, ks_c), (v_c, vs_c, g_c, scratch)),
+                    )| {
                         run_prologue_chunk(
-                            chunk_idx, st_c, u_c, h_c, sp_c, q_c, k_c, v_c, g_c, scratch,
+                            chunk_idx, st_c, u_c, h_c, sp_c, q_c, qs_c, k_c, ks_c, v_c, vs_c, g_c,
+                            scratch,
                         )
                     },
                 )?;
@@ -1298,8 +1430,11 @@ fn run_stem_out_and_encoder_blocks(
                 &mut ws.h,
                 &mut ws.steps,
                 &mut ws.q,
+                &mut ws.q_scales,
                 &mut ws.k,
+                &mut ws.k_scales,
                 &mut ws.v,
+                &mut ws.v_scales,
                 &mut ws.gate,
                 &mut ws.thread_scratches[0],
             )?;
@@ -1313,8 +1448,11 @@ fn run_stem_out_and_encoder_blocks(
         let attn_gate = sigmoid(model.encoder_blocks[l].attn_gate);
         {
             let q_all = &ws.q;
+            let q_scales_all = &ws.q_scales;
             let k_all = &ws.k;
+            let k_scales_all = &ws.k_scales;
             let v_all = &ws.v;
+            let v_scales_all = &ws.v_scales;
             let gate_all = &ws.gate;
 
             let run_attn_chunk = |chunk_idx: usize,
@@ -1333,8 +1471,23 @@ fn run_stem_out_and_encoder_blocks(
                     let h_batch = &mut h_chunk[local_t * d_model..(local_t + m) * d_model];
                     let glu_batch = &mut glu_chunk[local_t * d_model..(local_t + m) * d_model];
                     run_block_attn_and_pw1_batch(
-                        model, l, t_base, m, t_enc, attn_scale, attn_gate, q_all, k_all, v_all,
-                        gate_all, h_batch, glu_batch, scratch,
+                        model,
+                        l,
+                        t_base,
+                        m,
+                        t_enc,
+                        attn_scale,
+                        attn_gate,
+                        q_all,
+                        q_scales_all,
+                        k_all,
+                        k_scales_all,
+                        v_all,
+                        v_scales_all,
+                        gate_all,
+                        h_batch,
+                        glu_batch,
+                        scratch,
                     );
                 }
                 Ok(())
@@ -1372,9 +1525,12 @@ fn run_stem_out_and_encoder_blocks(
                                            u_chunk: &mut [f32],
                                            h_chunk: &mut [f32],
                                            steps_chunk: &mut [MhcStep],
-                                           q_chunk: &mut [f32],
-                                           k_chunk: &mut [f32],
-                                           v_chunk: &mut [f32],
+                                           q_chunk: &mut [i8],
+                                           qs_chunk: &mut [f32],
+                                           k_chunk: &mut [i8],
+                                           ks_chunk: &mut [f32],
+                                           v_chunk: &mut [i8],
+                                           vs_chunk: &mut [f32],
                                            g_chunk: &mut [f32],
                                            scratch: &mut EncoderThreadScratch|
              -> Result<()> {
@@ -1392,8 +1548,14 @@ fn run_stem_out_and_encoder_blocks(
                     let h_batch = &mut h_chunk[local_t * d_model..(local_t + m) * d_model];
                     let steps_batch = &mut steps_chunk[local_t..local_t + m];
                     let q_batch = &mut q_chunk[local_t * q_stride..(local_t + m) * q_stride];
+                    let q_scales_batch =
+                        &mut qs_chunk[local_t * num_heads..(local_t + m) * num_heads];
                     let k_batch = &mut k_chunk[local_t * k_stride..(local_t + m) * k_stride];
+                    let k_scales_batch =
+                        &mut ks_chunk[local_t * num_kv_heads..(local_t + m) * num_kv_heads];
                     let v_batch = &mut v_chunk[local_t * v_stride..(local_t + m) * v_stride];
+                    let v_scales_batch =
+                        &mut vs_chunk[local_t * num_kv_heads..(local_t + m) * num_kv_heads];
                     let g_batch = &mut g_chunk[local_t * d_model..(local_t + m) * d_model];
 
                     run_block_conv_and_finish_batch(
@@ -1421,8 +1583,11 @@ fn run_stem_out_and_encoder_blocks(
                         h_batch,
                         steps_batch,
                         q_batch,
+                        q_scales_batch,
                         k_batch,
+                        k_scales_batch,
                         v_batch,
+                        v_scales_batch,
                         g_batch,
                         scratch,
                     );
@@ -1432,22 +1597,39 @@ fn run_stem_out_and_encoder_blocks(
 
             if parallel {
                 (
-                    ws.stream.par_chunks_mut(chunk_frames * stream_stride),
-                    ws.u.par_chunks_mut(chunk_frames * d_model),
-                    ws.h.par_chunks_mut(chunk_frames * d_model),
-                    ws.steps.par_chunks_mut(chunk_frames),
-                    ws.q.par_chunks_mut(chunk_frames * q_stride),
-                    ws.k.par_chunks_mut(chunk_frames * k_stride),
-                    ws.v.par_chunks_mut(chunk_frames * v_stride),
-                    ws.gate.par_chunks_mut(chunk_frames * d_model),
-                    ws.thread_scratches[..num_chunks].par_iter_mut(),
+                    (
+                        ws.stream.par_chunks_mut(chunk_frames * stream_stride),
+                        ws.u.par_chunks_mut(chunk_frames * d_model),
+                        ws.h.par_chunks_mut(chunk_frames * d_model),
+                        ws.steps.par_chunks_mut(chunk_frames),
+                    ),
+                    (
+                        ws.q.par_chunks_mut(chunk_frames * q_stride),
+                        ws.q_scales.par_chunks_mut(chunk_frames * num_heads),
+                        ws.k.par_chunks_mut(chunk_frames * k_stride),
+                        ws.k_scales.par_chunks_mut(chunk_frames * num_kv_heads),
+                    ),
+                    (
+                        ws.v.par_chunks_mut(chunk_frames * v_stride),
+                        ws.v_scales.par_chunks_mut(chunk_frames * num_kv_heads),
+                        ws.gate.par_chunks_mut(chunk_frames * d_model),
+                        ws.thread_scratches[..num_chunks].par_iter_mut(),
+                    ),
                 )
                     .into_par_iter()
                     .enumerate()
                     .try_for_each(
-                        |(chunk_idx, (st_c, u_c, h_c, sp_c, q_c, k_c, v_c, g_c, scratch))| {
+                        |(
+                            chunk_idx,
+                            (
+                                (st_c, u_c, h_c, sp_c),
+                                (q_c, qs_c, k_c, ks_c),
+                                (v_c, vs_c, g_c, scratch),
+                            ),
+                        )| {
                             run_conv_and_next_chunk(
-                                chunk_idx, st_c, u_c, h_c, sp_c, q_c, k_c, v_c, g_c, scratch,
+                                chunk_idx, st_c, u_c, h_c, sp_c, q_c, qs_c, k_c, ks_c, v_c, vs_c,
+                                g_c, scratch,
                             )
                         },
                     )?;
@@ -1459,8 +1641,11 @@ fn run_stem_out_and_encoder_blocks(
                     &mut ws.h,
                     &mut ws.steps,
                     &mut ws.q,
+                    &mut ws.q_scales,
                     &mut ws.k,
+                    &mut ws.k_scales,
                     &mut ws.v,
+                    &mut ws.v_scales,
                     &mut ws.gate,
                     &mut ws.thread_scratches[0],
                 )?;
@@ -1679,5 +1864,174 @@ mod tests {
         assert_eq!(scratch.proj_out.as_ptr(), proj_ptr);
         assert_eq!(scratch.qkvg_out.as_ptr(), qkvg_ptr);
         assert_eq!(scratch.pw1_out.as_ptr(), pw1_ptr);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn encoder_self_attention_4q_int8_matches_fake_quant8_f32_reference() {
+        use crate::kernels::{dot_f32, fake_quant8};
+
+        let t_enc = 29usize;
+        let num_heads = 8usize;
+        let num_kv_heads = 2usize;
+        let group_rep = num_heads / num_kv_heads;
+        let qk_dim = 48usize;
+        let v_dim = 64usize;
+        let d_model = num_heads * v_dim;
+        let q_stride = num_heads * qk_dim;
+        let k_stride = num_kv_heads * qk_dim;
+        let v_stride = num_kv_heads * v_dim;
+        let attn_scale = 1.0 / (qk_dim as f32).sqrt();
+
+        let mut q_f32 = vec![0.0f32; t_enc * q_stride];
+        let mut k_f32 = vec![0.0f32; t_enc * k_stride];
+        let mut v_f32 = vec![0.0f32; t_enc * v_stride];
+
+        let mut q_i8 = vec![0i8; t_enc * q_stride];
+        let mut q_scales = vec![0.0f32; t_enc * num_heads];
+        let mut k_i8 = vec![0i8; t_enc * k_stride];
+        let mut k_scales = vec![0.0f32; t_enc * num_kv_heads];
+        let mut v_i8 = vec![0i8; t_enc * v_stride];
+        let mut v_scales = vec![0.0f32; t_enc * num_kv_heads];
+
+        for t in 0..t_enc {
+            for qh in 0..num_heads {
+                let off = t * q_stride + qh * qk_dim;
+                for i in 0..qk_dim {
+                    q_f32[off + i] = ((t * 17 + qh * 5 + i) as f32 * 0.131).sin() * 0.7;
+                }
+                q_scales[t * num_heads + qh] =
+                    quantize_symmetric_i8(&q_f32[off..off + qk_dim], &mut q_i8[off..off + qk_dim]);
+                fake_quant8(&mut q_f32[off..off + qk_dim]);
+            }
+            for kh in 0..num_kv_heads {
+                let k_off = t * k_stride + kh * qk_dim;
+                for i in 0..qk_dim {
+                    k_f32[k_off + i] = ((t * 23 + kh * 11 + i) as f32 * 0.097).cos() * 0.6;
+                }
+                k_scales[t * num_kv_heads + kh] = quantize_symmetric_i8(
+                    &k_f32[k_off..k_off + qk_dim],
+                    &mut k_i8[k_off..k_off + qk_dim],
+                );
+                fake_quant8(&mut k_f32[k_off..k_off + qk_dim]);
+
+                let v_off = t * v_stride + kh * v_dim;
+                for i in 0..v_dim {
+                    v_f32[v_off + i] = ((t * 29 + kh * 13 + i) as f32 * 0.071).sin() * 0.8;
+                }
+                v_scales[t * num_kv_heads + kh] = quantize_symmetric_i8(
+                    &v_f32[v_off..v_off + v_dim],
+                    &mut v_i8[v_off..v_off + v_dim],
+                );
+                fake_quant8(&mut v_f32[v_off..v_off + v_dim]);
+            }
+        }
+
+        let mut scores_4q = vec![0.0f32; 4 * t_enc];
+        let mut out_4q = vec![0.0f32; d_model];
+        let mut scores_1q = vec![0.0f32; t_enc];
+        let mut out_1q = vec![0.0f32; d_model];
+        let mut scores_ref = vec![0.0f32; t_enc];
+        let mut out_ref = vec![0.0f32; d_model];
+
+        for t in [0usize, 13, t_enc - 1] {
+            // 4:1 GQA int8 path
+            out_4q.fill(0.0);
+            let q_group_stride = 4 * qk_dim;
+            let out_group_stride = 4 * v_dim;
+            let (s0, rest) = scores_4q.split_at_mut(t_enc);
+            let (s1, rest) = rest.split_at_mut(t_enc);
+            let (s2, s3) = rest.split_at_mut(t_enc);
+            for kh in 0..num_kv_heads {
+                let q_base = t * q_stride + kh * q_group_stride;
+                let q4 = &q_i8[q_base..q_base + q_group_stride];
+                let q_scale_base = t * num_heads + kh * 4;
+                let q_scale_attn = [
+                    q_scales[q_scale_base] * attn_scale,
+                    q_scales[q_scale_base + 1] * attn_scale,
+                    q_scales[q_scale_base + 2] * attn_scale,
+                    q_scales[q_scale_base + 3] * attn_scale,
+                ];
+                for s in 0..t_enc {
+                    let k_off = s * k_stride + kh * qk_dim;
+                    let k_scale = k_scales[s * num_kv_heads + kh];
+                    let dots = dot_i8_i8_4q(q4, &k_i8[k_off..k_off + qk_dim]);
+                    s0[s] = (dots[0] as f32) * (q_scale_attn[0] * k_scale);
+                    s1[s] = (dots[1] as f32) * (q_scale_attn[1] * k_scale);
+                    s2[s] = (dots[2] as f32) * (q_scale_attn[2] * k_scale);
+                    s3[s] = (dots[3] as f32) * (q_scale_attn[3] * k_scale);
+                }
+                softmax_inplace(s0);
+                softmax_inplace(s1);
+                softmax_inplace(s2);
+                softmax_inplace(s3);
+                let out_group = &mut out_4q[kh * out_group_stride..(kh + 1) * out_group_stride];
+                for s in 0..t_enc {
+                    let v_off = s * v_stride + kh * v_dim;
+                    let v_scale = v_scales[s * num_kv_heads + kh];
+                    axpy_f32_i8_4q(
+                        out_group,
+                        &v_i8[v_off..v_off + v_dim],
+                        [
+                            s0[s] * v_scale,
+                            s1[s] * v_scale,
+                            s2[s] * v_scale,
+                            s3[s] * v_scale,
+                        ],
+                    );
+                }
+            }
+
+            // Single-head int8 path (must be bit-exact with 4:1 GQA path)
+            out_1q.fill(0.0);
+            for qh in 0..num_heads {
+                let kh = qh / group_rep;
+                let q_vec = &q_i8[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
+                let q_scale_attn = q_scales[t * num_heads + qh] * attn_scale;
+                for (s, sc) in scores_1q.iter_mut().enumerate() {
+                    let k_vec = &k_i8[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
+                    *sc = (dot_i8_i8(q_vec, k_vec) as f32)
+                        * (q_scale_attn * k_scales[s * num_kv_heads + kh]);
+                }
+                softmax_inplace(&mut scores_1q);
+                let oh = &mut out_1q[qh * v_dim..(qh + 1) * v_dim];
+                for (s, &w) in scores_1q.iter().enumerate() {
+                    let v_vec = &v_i8[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
+                    axpy_f32_i8(oh, v_vec, w * v_scales[s * num_kv_heads + kh]);
+                }
+            }
+
+            for (i, (&a, &b)) in out_4q.iter().zip(out_1q.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "t={t} idx={i}: 4q={a} != 1q={b}");
+            }
+
+            // Reference fake_quant8 f32 path
+            out_ref.fill(0.0);
+            for qh in 0..num_heads {
+                let kh = qh / group_rep;
+                let q_vec = &q_f32[t * q_stride + qh * qk_dim..t * q_stride + (qh + 1) * qk_dim];
+                for (s, sc) in scores_ref.iter_mut().enumerate() {
+                    let k_vec =
+                        &k_f32[s * k_stride + kh * qk_dim..s * k_stride + (kh + 1) * qk_dim];
+                    *sc = dot_f32(q_vec, k_vec) * attn_scale;
+                }
+                softmax_inplace(&mut scores_ref);
+                let oh = &mut out_ref[qh * v_dim..(qh + 1) * v_dim];
+                for (s, &w) in scores_ref.iter().enumerate() {
+                    let v_vec = &v_f32[s * v_stride + kh * v_dim..s * v_stride + (kh + 1) * v_dim];
+                    axpy_f32(oh, v_vec, w);
+                }
+            }
+
+            let max_diff = out_4q
+                .iter()
+                .zip(out_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "t={t}: encoder 4:1 GQA int8 vs fake_quant8 f32 max_diff={max_diff}"
+            );
+        }
     }
 }
