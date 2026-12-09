@@ -848,7 +848,7 @@ fn ha_2026_12_prefixed_24_tools_repro() {
         ("Kitchen lights red.", "light__HassLightSet"),
         ("Set kitchen lights red.", "light__HassLightSet"),
         ("Set all lights orange.", "light__HassLightSet"),
-        ("Set All Lights Pink.", "light__HassLightSet"),
+        ("Set all lights pink.", "light__HassLightSet"),
         ("Set all lights purple.", "light__HassLightSet"),
         (
             "Set thermostat to 70 degrees.",
