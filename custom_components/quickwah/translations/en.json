@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Quickwah",
-        "description": "Register the compact, enum-constrained Quickwah Assist LLM API for small local models."
+        "description": "The fastest & lightest local CPU-only smart home voice assistant."
       }
     },
     "abort": {
