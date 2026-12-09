@@ -150,12 +150,16 @@ jobs:
         run: cargo test --doc --workspace
 
   miri:
-    name: Miri [AMD64]
+    name: Miri [${{ matrix.crate }} / AMD64]
     if: >-
       github.event_name == 'workflow_dispatch' ||
       startsWith(github.head_ref, 'release-please--')
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [cact-core, whistle-engine, needle-engine, tts-engine]
     env:
       RAYON_NUM_THREADS: "1"
       MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-deterministic-floats -Zmiri-ignore-leaks"
@@ -176,14 +180,20 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: miri
+          key: miri-${{ matrix.crate }}
       - name: Setup Miri sysroot
         run: cargo miri setup
-      - name: Run Miri on unsafe crates
-        run: >-
-          cargo miri nextest run --no-fail-fast
-          -p cact-core -p whistle-engine -p needle-engine -p tts-engine
-          --lib --test int8_simd
+      - name: Run Miri on ${{ matrix.crate }}
+        shell: bash
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: |
+          set -euo pipefail
+          ARGS=(-p "${CRATE}" --lib)
+          if [[ "${CRATE}" == "tts-engine" ]]; then
+            ARGS+=(--test int8_simd)
+          fi
+          cargo miri nextest run --no-fail-fast "${ARGS[@]}"
 
   gitleaks:
     name: Gitleaks
