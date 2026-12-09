@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: pr-title-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   pull-requests: read
