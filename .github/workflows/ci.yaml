@@ -201,7 +201,7 @@ jobs:
         run: cargo-deny check
 
   test:
-    name: Test [rs ${{ matrix.arch }}]
+    name: Test [rs / ${{ matrix.arch }}]
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     strategy:
