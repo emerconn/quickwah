@@ -789,7 +789,8 @@ async def async_setup_entry(
 class _BaseQuickwahUpdateEntity(CoordinatorEntity[QuickwahUpdateCoordinator], UpdateEntity):
     """Shared release metadata properties for Quickwah update entities."""
 
-    _attr_has_entity_name = False
+    _attr_has_entity_name = True
+    _attr_name = None
 
     def __init__(
         self,
@@ -829,7 +830,6 @@ class _BaseQuickwahUpdateEntity(CoordinatorEntity[QuickwahUpdateCoordinator], Up
 class QuickwahIntegrationUpdateEntity(_BaseQuickwahUpdateEntity):
     """Installable update entity for the Home Assistant Quickwah custom integration."""
 
-    _attr_name = "Quickwah Integration"
     _attr_title = "Quickwah Integration"
     _attr_supported_features = UpdateEntityFeature.INSTALL | UpdateEntityFeature.RELEASE_NOTES
 
@@ -895,7 +895,6 @@ class QuickwahServiceUpdateEntity(_BaseQuickwahUpdateEntity):
         super().__init__(coordinator, entry, service)
         title = _SERVICE_TITLES[service]
         self._service: ServiceKind = service
-        self._attr_name = title
         self._attr_title = title
         self._attr_unique_id = f"{entry.entry_id}_update_{service}"
 
