@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use futures_util::{SinkExt, StreamExt};
-use quickwah::ha_keywords::{HaSyncConfig, KeywordCompiler, sync_once};
-use quickwah::wyoming::{
+use quickwah_stt::ha_keywords::{HaSyncConfig, KeywordCompiler, sync_once};
+use quickwah_stt::wyoming::{
     ServerState, ServerStreamConfig, StreamingSession, Transcriber, WhistleTranscriber,
     WyomingEvent, read_event, run_server, write_event,
 };

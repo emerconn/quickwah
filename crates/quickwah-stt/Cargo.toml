@@ -1,0 +1,27 @@
+[package]
+name = "quickwah-stt"
+description = "Pure-Rust Wyoming Protocol STT server powered by Cactus Whistle"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+ha-client = { path = "../ha-client" }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+whistle-engine = { path = "../whistle-engine" }
+wyoming = { path = "../wyoming" }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

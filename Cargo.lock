@@ -683,6 +683,7 @@ dependencies = [
  "ha-client",
  "needle-engine",
  "quickwah-agent",
+ "quickwah-stt",
  "quickwah-tts",
  "rayon",
  "serde_json",
@@ -709,6 +710,22 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "quickwah-stt"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "futures-util",
+ "ha-client",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "whistle-engine",
+ "wyoming",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ members = [
     "crates/ha-client",
     "crates/wyoming",
     "crates/quickwah",
+    "crates/quickwah-stt",
     "crates/quickwah-agent",
     "crates/quickwah-tts",
 ]

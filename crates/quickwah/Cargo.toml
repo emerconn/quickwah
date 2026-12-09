@@ -16,8 +16,7 @@ workspace = true
 default = ["all"]
 stt = [
     "dep:arc-swap",
-    "dep:ha-client",
-    "dep:serde_json",
+    "dep:quickwah-stt",
     "dep:whistle-engine",
     "dep:wyoming",
 ]
@@ -55,11 +54,6 @@ path = "src/bin/quickwah.rs"
 required-features = ["stt", "agent", "tts"]
 
 [[test]]
-name = "integration"
-path = "tests/integration.rs"
-required-features = ["stt"]
-
-[[test]]
 name = "all_in_one"
 path = "tests/all_in_one.rs"
 required-features = ["stt", "agent", "tts"]
@@ -71,9 +65,9 @@ clap = { version = "4", features = ["derive", "env"] }
 ha-client = { path = "../ha-client", optional = true }
 needle-engine = { path = "../needle-engine", optional = true }
 quickwah-agent = { path = "../quickwah-agent", optional = true }
+quickwah-stt = { path = "../quickwah-stt", optional = true }
 quickwah-tts = { path = "../quickwah-tts", optional = true }
 rayon = "1"
-serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -83,4 +77,5 @@ wyoming = { path = "../wyoming", optional = true }
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+serde_json = "1"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

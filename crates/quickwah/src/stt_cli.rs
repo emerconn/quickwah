@@ -7,18 +7,19 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use clap::Parser;
+use quickwah_stt::{
+    HaSyncConfig, ServerState, ServerStreamConfig, WhistleTranscriber, clean_and_dedupe_keywords,
+    run_server, run_sync_loop,
+};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use whistle_engine::{
     Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, StreamConfig, WhistleModel,
 };
+use wyoming::parse_wyoming_uri;
 
-use crate::ha_keywords::{HaSyncConfig, clean_and_dedupe_keywords, run_sync_loop};
 use crate::runtime::{init_rayon, init_tracing, wait_for_shutdown_signal};
-use crate::wyoming::{
-    ServerState, ServerStreamConfig, WhistleTranscriber, parse_wyoming_uri, run_server,
-};
 
 /// Minimum allowed interim streaming decode interval in milliseconds.
 pub const MIN_STREAM_INTERVAL_MS: u64 = 250;
