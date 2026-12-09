@@ -1047,6 +1047,70 @@ def test_llm_api_enum_and_speech_invariants(monkeypatch: pytest.MonkeyPatch) -> 
     assert err.data == {"error": "Unknown target"}
 
 
+def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SetLightsTool puts action and brightness before color and executes cleanly."""
+    stubs = _install_ha_stubs(monkeypatch)
+    llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
+
+    tool = llm_mod.SetLightsTool(
+        targets={"all": ["light.lamp_1", "light.lamp_2"], "living_room": ["light.lamp_1"]},
+        labels={"all": "all", "living_room": "Living Room"},
+        default_target=None,
+    )
+    assert list(tool.parameters.keys()) == ["action", "area", "brightness", "color"]
+
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def fake_call(
+        domain: str,
+        service: str,
+        service_data: dict[str, Any],
+        *,
+        blocking: bool = False,
+        context: Any = None,
+    ) -> None:
+        del blocking, context
+        calls.append((domain, service, service_data))
+
+    hass = _make_fake_hass()
+    hass.services = types.SimpleNamespace(async_call=fake_call)
+    ctx = types.SimpleNamespace(context=None)
+
+    res_on = asyncio.run(tool.async_call(hass, stubs["ToolInput"](tool_args={"action": "on"}), ctx))
+    assert res_on.data["result"] == "Turned all lights on."
+    assert calls[-1] == ("light", "turn_on", {"entity_id": ["light.lamp_1", "light.lamp_2"]})
+
+    res_off = asyncio.run(
+        tool.async_call(hass, stubs["ToolInput"](tool_args={"action": "off"}), ctx)
+    )
+    assert res_off.data["result"] == "Turned all lights off."
+    assert calls[-1] == ("light", "turn_off", {"entity_id": ["light.lamp_1", "light.lamp_2"]})
+
+    res_dim = asyncio.run(
+        tool.async_call(
+            hass,
+            stubs["ToolInput"](tool_args={"area": "living_room", "brightness": 50}),
+            ctx,
+        )
+    )
+    assert res_dim.data["result"] == "Set the Living Room lights to 50%."
+    assert calls[-1] == ("light", "turn_on", {"entity_id": ["light.lamp_1"], "brightness_pct": 50})
+
+    res_color = asyncio.run(
+        tool.async_call(
+            hass,
+            stubs["ToolInput"](tool_args={"action": "on", "color": "red"}),
+            ctx,
+        )
+    )
+    assert res_color.data["result"] == "Set all lights to red."
+    assert calls[-1] == (
+        "light",
+        "turn_on",
+        {"entity_id": ["light.lamp_1", "light.lamp_2"], "rgb_color": [255, 0, 0]},
+    )
+
+
 def test_pipeline_entity_labels_deduplicated_and_clean(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify STT/TTS dropdowns show clean names and only append entity_id on duplicates."""
     _install_ha_stubs(monkeypatch)
