@@ -420,12 +420,11 @@ pub fn looks_like_raw_json_or_markup(text: &str) -> bool {
     {
         return true;
     }
-    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
     {
-        if serde_json::from_str::<Value>(trimmed).is_ok() {
-            return true;
-        }
+        return true;
     }
     // Catch truncated JSON envelopes like `{"data":{"result":...`
     trimmed.starts_with("{\"") || trimmed.starts_with("[{\"")
@@ -792,8 +791,9 @@ mod tests {
         let populated = ExecutedToolCall {
             name: "todo__get_items".to_owned(),
             arguments: json!({}),
-            result_raw: r#"{"data":{"items":[{"summary":"Milk"},{"summary":"Eggs"}]},"error":false}"#
-                .to_owned(),
+            result_raw:
+                r#"{"data":{"items":[{"summary":"Milk"},{"summary":"Eggs"}]},"error":false}"#
+                    .to_owned(),
             result_json: Some(json!({
                 "data": {"items": [{"summary": "Milk"}, {"summary": "Eggs"}]},
                 "error": false
@@ -813,9 +813,7 @@ mod tests {
         assert!(looks_like_raw_json_or_markup(
             r#"{"data":{"items":[]},"error":false}"#
         ));
-        assert!(looks_like_raw_json_or_markup(
-            r#"<tool_call>[]</tool_call>"#
-        ));
+        assert!(looks_like_raw_json_or_markup("<tool_call>[]</tool_call>"));
         assert!(!looks_like_raw_json_or_markup(
             "The living room thermostat is currently 70 degrees."
         ));

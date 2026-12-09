@@ -216,20 +216,31 @@ impl ConversationAgent {
         } else {
             format_entity_context(&self.entities, &self.config)
         };
-        // Place entity/area `<context>` inside the `system` turn (never inside the `user` turn
-        // after `</tools>`): Needle 3 treats text inside the open `user` turn as part of the
-        // user's query, which triggers multi-entity hallucinations and `<think>` repetition loops.
-        // Because the compact registry summary is static across utterances, keeping it in `system`
-        // also preserves 100% `PrefixKey` KV cache reuse between turns.
-        let system = match (system, entity_context) {
-            (Some(mut sys), Some(ctx)) => {
-                sys.push('\n');
-                sys.push_str(&ctx);
-                Some(sys)
+        // Place entity/area `<context>` (and time/date context, only when the utterance is
+        // time/date-sensitive) inside the `system` turn — NEVER inside the open `user` turn
+        // after `</tools>`. Needle 3 treats everything after `</tools>` in the `user` turn as
+        // part of the user's query, so injecting `<context>` or `Current time is 17:13:20` there
+        // causes multi-entity hallucinations, stray numeric arguments (e.g. `temperature: 17`),
+        // and `<think>` repetition loops.
+        let mut system = system;
+        if let Some(dyn_ctx) = dynamic_context.filter(|_| utterance_needs_clock(&utterance)) {
+            match system {
+                Some(ref mut sys) => {
+                    sys.push('\n');
+                    sys.push_str(dyn_ctx);
+                }
+                None => system = Some(dyn_ctx.to_owned()),
             }
-            (None, Some(ctx)) => Some(ctx),
-            (sys, None) => sys,
-        };
+        }
+        if let Some(ctx) = entity_context {
+            match system {
+                Some(ref mut sys) => {
+                    sys.push('\n');
+                    sys.push_str(&ctx);
+                }
+                None => system = Some(ctx),
+            }
+        }
 
         // 4. Shortlist tools when count exceeds cap (<= 20–24) using lexical + optional probe embeddings.
         let shortlist_start = Instant::now();
@@ -258,12 +269,7 @@ impl ConversationAgent {
         // 6. Format static prefix (`<s>...<tools>[...]</tools>`) and compute deterministic PrefixKey.
         let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
         let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
-        let mut turn_suffix = String::new();
-        if let Some(dyn_ctx) = dynamic_context {
-            turn_suffix.push('\n');
-            turn_suffix.push_str(dyn_ctx);
-        }
-        turn_suffix.push_str(&format_first_user_turn(&utterance));
+        let turn_suffix = format_first_user_turn(&utterance);
 
         let max_new_tokens = req
             .requested_max_tokens()
@@ -522,15 +528,17 @@ impl ConversationAgent {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty() && !looks_like_raw_json_or_markup(t))
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                debug!(
-                    raw_output = %result.raw_output,
-                    parsed_text = ?result.parsed.text,
-                    "tool follow-up model output was empty or raw JSON; using safe spoken fallback"
-                );
-                safe_query_followup_fallback(executed)
-            });
+            .map_or_else(
+                || {
+                    debug!(
+                        raw_output = %result.raw_output,
+                        parsed_text = ?result.parsed.text,
+                        "tool follow-up model output was empty or raw JSON; using safe spoken fallback"
+                    );
+                    safe_query_followup_fallback(executed)
+                },
+                str::to_owned,
+            );
 
         Ok(ChatCompletionResponse::text_reply(
             completion_id,
@@ -774,6 +782,38 @@ fn is_dynamic_clock_line(trimmed: &str) -> bool {
         || lower.starts_with("the current time is ")
         || lower.starts_with("today's date is ")
         || lower.starts_with("current date is ")
+}
+
+/// Returns `true` when the user utterance explicitly references time, dates, or scheduling so
+/// Home Assistant's live clock line is relevant to include in the `system` turn.
+fn utterance_needs_clock(utterance: &str) -> bool {
+    let lower = utterance.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "time"
+                    | "clock"
+                    | "date"
+                    | "today"
+                    | "tomorrow"
+                    | "yesterday"
+                    | "tonight"
+                    | "morning"
+                    | "afternoon"
+                    | "evening"
+                    | "night"
+                    | "weekday"
+                    | "day"
+                    | "calendar"
+                    | "schedule"
+                    | "alarm"
+                    | "remind"
+                    | "reminder"
+                    | "when"
+            )
+        })
 }
 
 fn is_entity_catalog_header(trimmed: &str) -> bool {

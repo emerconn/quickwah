@@ -846,10 +846,25 @@ async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache() {
     let last = backend.last_request();
     assert!(!last.prefix_text.contains("Current time is"));
     assert!(!last.prefix_text.contains("Static Context:"));
-    assert!(last.turn_suffix.contains("Current time is 17:14:05"));
+    assert!(!last.turn_suffix.contains("Current time is"));
     assert!(last.prefix_text.contains("<context>"));
     assert!(last.prefix_text.contains("Living Room Vacuum"));
     assert!(!last.turn_suffix.contains("<context>"));
+
+    // Time-related utterances include the live clock in the `system` turn (never in `turn_suffix`).
+    let time_turn = json!({
+        "model": "needle3",
+        "messages": [
+            {"role": "system", "content": make_ha_system("17:15:30")},
+            {"role": "user", "content": "what time is it today"}
+        ],
+        "tools": ha_assist_tools()
+    });
+    let (s3, _, _) = post_chat(addr, &time_turn, None).await;
+    assert_eq!(s3, 200);
+    let time_req = backend.last_request();
+    assert!(time_req.prefix_text.contains("Current time is 17:15:30"));
+    assert!(!time_req.turn_suffix.contains("Current time is"));
 
     let _ = shutdown.send(true);
 }
