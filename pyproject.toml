@@ -27,9 +27,6 @@ known-first-party = ["custom_components"]
     "S105", # synthetic test tokens/passwords
     "S106", # synthetic test token arguments
 ]
-"scripts/**" = [
-    "S310", # urllib.request.urlopen on operator-provided local/HA URLs
-]
 
 [tool.mypy]
 python_version = "3.12"
