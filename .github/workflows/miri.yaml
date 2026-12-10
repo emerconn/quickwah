@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
         include:
           - { crate: needle-engine, partition: 1, total: 1 }
