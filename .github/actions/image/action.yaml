@@ -36,6 +36,10 @@ inputs:
     description: Whether to export layers back to GitHub Actions BuildKit cache
     required: false
     default: "false"
+  cache-only:
+    description: Warm BuildKit cache only (outputs type=cacheonly, skips load and smoke test)
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -51,12 +55,14 @@ runs:
         target: ${{ inputs.target || inputs.variant }}
         platforms: ${{ inputs.platform }}
         build-args: ${{ inputs.prebuilt-bin != '' && format('PREBUILT_BIN={0}', inputs.prebuilt-bin) || '' }}
-        load: true
-        tags: ${{ inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch) }}
+        load: ${{ inputs.cache-only != 'true' }}
+        outputs: ${{ inputs.cache-only == 'true' && 'type=cacheonly' || '' }}
+        tags: ${{ inputs.cache-only == 'true' && '' || (inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch)) }}
         cache-from: ${{ inputs.use-gha-cache == 'true' && format('type=gha,scope={0}', inputs.cache-scope || format('ci-docker-all-{0}', inputs.arch)) || '' }}
         cache-to: ${{ inputs.use-gha-cache == 'true' && inputs.export-gha-cache == 'true' && format('type=gha,mode=max,scope={0}', inputs.cache-scope || format('ci-docker-all-{0}', inputs.arch)) || '' }}
 
     - name: Smoke test container
+      if: inputs.cache-only != 'true'
       shell: bash
       env:
         IMAGE_TAG: ${{ inputs.variant == 'all' && format('quickwah:smoke-{0}', inputs.arch) || format('quickwah-{0}:smoke-{1}', inputs.variant, inputs.arch) }}

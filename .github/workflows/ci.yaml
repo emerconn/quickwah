@@ -347,14 +347,15 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Warm BuildKit model-layer cache
         if: (github.event_name == 'push' || github.event_name == 'schedule') && needs.preflight.outputs.dockerfile == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        uses: $/.github/actions/image
         with:
-          context: .
+          arch: amd64
+          platform: linux/amd64
+          variant: all
           target: all-base
-          platforms: linux/amd64
-          outputs: type=cacheonly
-          cache-from: type=gha,scope=ci-docker-all-amd64
-          cache-to: type=gha,mode=max,scope=ci-docker-all-amd64
+          setup-buildx: "false"
+          export-gha-cache: "true"
+          cache-only: "true"
       - name: Build & smoke test image [all]
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         uses: $/.github/actions/image
@@ -452,14 +453,15 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Warm BuildKit model-layer cache
         if: (github.event_name == 'push' || github.event_name == 'schedule') && needs.preflight.outputs.dockerfile == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        uses: $/.github/actions/image
         with:
-          context: .
+          arch: arm64
+          platform: linux/arm64
+          variant: all
           target: all-base
-          platforms: linux/arm64
-          outputs: type=cacheonly
-          cache-from: type=gha,scope=ci-docker-all-arm64
-          cache-to: type=gha,mode=max,scope=ci-docker-all-arm64
+          setup-buildx: "false"
+          export-gha-cache: "true"
+          cache-only: "true"
       - name: Build & smoke test image [all]
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         uses: $/.github/actions/image
