@@ -29,12 +29,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -204,6 +204,43 @@ def build_quickwah_tools(
     ]
 
 
+class _HttpStatusError(Exception):
+    def __init__(self, code: int, reason: str) -> None:
+        super().__init__(f"HTTP {code}: {reason}")
+        self.code = code
+        self.reason = reason
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout_s: int = 30,
+    raise_for_status: bool = True,
+) -> tuple[int, str]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Unsupported URL (expected http:// or https://): {url!r}")
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    conn_cls = (
+        http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    )
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_s)
+    try:
+        conn.request(method, target, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        if raise_for_status and not (200 <= resp.status < 300):
+            raise _HttpStatusError(resp.status, resp.reason)
+        return resp.status, raw
+    finally:
+        conn.close()
+
+
 def _fetch_ha_json(
     url: str,
     headers: dict[str, str],
@@ -211,14 +248,13 @@ def _fetch_ha_json(
     body: dict[str, Any] | None = None,
 ) -> Any:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(
+    _, raw = _http_request(
         url,
-        data=data,
-        headers=headers,
         method="POST" if data is not None else "GET",
+        headers=headers,
+        body=data,
+        timeout_s=timeout_s,
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read().decode("utf-8")
     return json.loads(raw)
 
 
@@ -335,13 +371,12 @@ def wait_for_agent(base_url: str, headers: dict[str, str], agent_id: str, timeou
     deadline = time.monotonic() + timeout_s
     url = f"{base_url}/api/states/{agent_id}"
     while time.monotonic() < deadline:
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                if resp.status == 200:
-                    return
-        except Exception:
-            time.sleep(1)
+        with contextlib.suppress(Exception):
+            status, _ = _http_request(url, headers=headers, timeout_s=3, raise_for_status=False)
+            if status == 200:
+                return
+        # Intentional readiness-poll backoff until deadline.
+        time.sleep(1)  # nosemgrep
     raise SystemExit(f"Timed out waiting {timeout_s}s for {agent_id} at {base_url}")
 
 
@@ -349,13 +384,12 @@ def wait_for_agent_health(agent_url: str, timeout_s: int) -> None:
     deadline = time.monotonic() + timeout_s
     url = f"{agent_url}/healthz"
     while time.monotonic() < deadline:
-        try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                if resp.status == 200:
-                    return
-        except Exception:
-            time.sleep(1)
+        with contextlib.suppress(Exception):
+            status, _ = _http_request(url, timeout_s=3, raise_for_status=False)
+            if status == 200:
+                return
+        # Intentional readiness-poll backoff until deadline.
+        time.sleep(1)  # nosemgrep
     raise SystemExit(f"Timed out waiting {timeout_s}s for {url}")
 
 
@@ -367,15 +401,15 @@ def run_prompt(
     timeout_s: int,
 ) -> tuple[str | None, float, dict[str, Any]]:
     body = json.dumps({"text": text, "agent_id": agent_id}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url}/api/conversation/process",
-        data=body,
-        headers=headers,
-        method="POST",
-    )
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    _, raw = _http_request(
+        f"{base_url}/api/conversation/process",
+        method="POST",
+        headers=headers,
+        body=body,
+        timeout_s=timeout_s,
+    )
+    payload = json.loads(raw)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     speech = payload.get("response", {}).get("speech", {}).get("plain", {}).get("speech")
     return speech, elapsed_ms, payload
@@ -423,15 +457,15 @@ def run_dry_run_prompt(
             "tools": tools,
         }
     ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{agent_url}/v1/chat/completions",
-        data=body,
-        headers=headers,
-        method="POST",
-    )
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    _, raw = _http_request(
+        f"{agent_url}/v1/chat/completions",
+        method="POST",
+        headers=headers,
+        body=body,
+        timeout_s=timeout_s,
+    )
+    payload = json.loads(raw)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     choices = payload.get("choices") or []
     message = choices[0].get("message", {}) if choices else {}
@@ -618,7 +652,7 @@ def main() -> int:
                     else:
                         summary = "(empty)"
                     print(f"[{elapsed_ms:6.0f} ms] {text:<44} => {summary}")
-            except urllib.error.HTTPError as exc:
+            except _HttpStatusError as exc:
                 errors += 1
                 print(
                     f"[  ERROR  ] {text:<44} => HTTP {exc.code}: {exc.reason}",
@@ -667,7 +701,7 @@ def main() -> int:
                 )
             else:
                 print(f"[{elapsed_ms:6.0f} ms] {text:<44} => {speech}")
-        except urllib.error.HTTPError as exc:
+        except _HttpStatusError as exc:
             errors += 1
             print(
                 f"[  ERROR  ] {text:<44} => HTTP {exc.code}: {exc.reason}",

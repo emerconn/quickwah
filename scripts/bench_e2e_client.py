@@ -190,7 +190,8 @@ def wait_wyoming(port, timeout):
                     return (time.perf_counter() - t0) * 1000.0
         except OSError as exc:
             last_err = exc
-        time.sleep(0.05)
+        # Intentional readiness-poll backoff until deadline.
+        time.sleep(0.05)  # nosemgrep
     raise SystemExit(f"timed out waiting for Wyoming server on 127.0.0.1:{port} ({last_err})")
 
 
@@ -210,7 +211,8 @@ def wait_http(port, path, timeout):
             last_err = f"HTTP {resp.status}"
         except OSError as exc:
             last_err = exc
-        time.sleep(0.05)
+        # Intentional readiness-poll backoff until deadline.
+        time.sleep(0.05)  # nosemgrep
     raise SystemExit(f"timed out waiting for HTTP server on 127.0.0.1:{port}{path} ({last_err})")
 
 

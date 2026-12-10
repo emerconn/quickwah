@@ -56,7 +56,8 @@ def wait_ready(port, timeout):
                     return
         except OSError as exc:
             last_err = exc
-        time.sleep(0.05)
+        # Intentional readiness-poll backoff until deadline.
+        time.sleep(0.05)  # nosemgrep
     raise SystemExit(f"timed out waiting for Wyoming server on 127.0.0.1:{port} ({last_err})")
 
 
