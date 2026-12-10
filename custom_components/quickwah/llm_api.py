@@ -166,6 +166,25 @@ def _format_target_phrase(key: str, label: str, noun_plural: str) -> str:
     return f"the {label} {noun_plural}"
 
 
+def _select_tool_name(
+    obj_id: str,
+    colliding_prefixes: tuple[str, ...],
+    used_names: set[str],
+) -> str:
+    """Derive a collision-free `set_<suffix>` name so select helpers never hijack core tools."""
+    slug = obj_id.strip("_")
+    for prefix in colliding_prefixes:
+        if slug.startswith(prefix) and len(slug) > len(prefix):
+            stripped = slug[len(prefix) :].lstrip("_")
+            if stripped and f"set_{stripped}" not in used_names:
+                slug = stripped
+                break
+    candidate = f"set_{slug}"
+    if candidate in used_names:
+        candidate = f"select_{obj_id.strip('_')}"
+    return candidate
+
+
 class SetLightsTool(llm.Tool):
     """Turn lights on or off, or set their brightness or color.
 
@@ -220,7 +239,11 @@ class SetLightsTool(llm.Tool):
         )
         color = args.get("color")
 
-        if action == "off" or (brightness is not None and int(brightness) <= 0):
+        has_color = isinstance(color, str) and color in COLOR_SERVICE_DATA
+        positive_brightness = brightness is not None and int(brightness) > 0
+        if (action == "off" and not has_color and not positive_brightness) or (
+            brightness is not None and int(brightness) <= 0
+        ):
             await hass.services.async_call(
                 "light",
                 "turn_off",
@@ -259,9 +282,7 @@ class SetThermostatTool(llm.Tool):
 
     name = "set_thermostat"
     title = "Set Thermostat"
-    description = (
-        "Set thermostat target temperature in degrees or HVAC mode (heat, cool, auto, off)."
-    )
+    description = "Set HVAC mode (heat, cool, auto, off) or target temperature in degrees."
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
 
@@ -600,8 +621,20 @@ class QuickwahAssistAPI(llm.API):
             )
             tools.append(SetLightsTool(light_targets, light_labels, default_light))
 
-        # 1b. Select / Input Select helpers (registered before climate so specific
-        #     `set_<object_id>` tools like `set_thermostat_sensor` aren't shadowed by `set_thermostat`).
+        # Precompute climate targets so select helpers strip colliding `thermostat_` prefixes.
+        climate_targets, climate_labels = _build_domain_targets(
+            self.hass, assistant, ("climate",), include_all=False, entities_first=True
+        )
+        switch_targets, switch_labels = _build_domain_targets(
+            self.hass, assistant, ("switch", "fan"), include_all=False, entities_first=True
+        )
+        cover_targets, cover_labels = _build_domain_targets(
+            self.hass, assistant, ("cover",), include_all=False, entities_first=True
+        )
+
+        # 1b. Select / Input Select helpers (registered before climate with colliding domain
+        #     prefixes stripped, e.g. `thermostat_sensor` -> `set_sensor`, so Needle 3 routes
+        #     HVAC commands to `set_thermostat` and sensor commands to `set_sensor`).
         ent_reg_sel = er.async_get(self.hass)
         exposed_selects: list[tuple[str, str, list[str]]] = []
         for state in self.hass.states.async_all():
@@ -622,9 +655,25 @@ class QuickwahAssistAPI(llm.API):
             exposed_selects.append((eid, disp, opts))
 
         if 1 <= len(exposed_selects) <= 3:
+            colliding_prefixes_list: list[str] = []
+            used_names: set[str] = {"get_state"}
+            if light_targets:
+                colliding_prefixes_list.extend(("lights_", "light_"))
+                used_names.add("set_lights")
+            if climate_targets:
+                colliding_prefixes_list.append("thermostat_")
+                used_names.add("set_thermostat")
+            if switch_targets:
+                colliding_prefixes_list.extend(("switch_", "fan_"))
+                used_names.add("set_switch")
+            if cover_targets:
+                colliding_prefixes_list.append("cover_")
+                used_names.add("set_cover")
+            colliding_prefixes = tuple(colliding_prefixes_list)
             for eid, disp, opts in exposed_selects:
                 obj_id = eid.split(".", 1)[-1]
-                tool_name = f"set_{obj_id}"
+                tool_name = _select_tool_name(obj_id, colliding_prefixes, used_names)
+                used_names.add(tool_name)
                 key = disp.lower()
                 tools.append(
                     SelectOptionTool(tool_name, {key: [eid]}, {key: disp}, opts, default_target=key)
@@ -651,9 +700,6 @@ class QuickwahAssistAPI(llm.API):
                 )
 
         # 2. Climate / Thermostat
-        climate_targets, climate_labels = _build_domain_targets(
-            self.hass, assistant, ("climate",), include_all=False, entities_first=True
-        )
         if climate_targets:
             modes: list[str] = []
             min_temp = 50.0
@@ -686,16 +732,10 @@ class QuickwahAssistAPI(llm.API):
             )
 
         # 3. Switches & Fans
-        switch_targets, switch_labels = _build_domain_targets(
-            self.hass, assistant, ("switch", "fan"), include_all=False, entities_first=True
-        )
         if switch_targets:
             tools.append(SetSwitchTool(switch_targets, switch_labels))
 
         # 4. Covers
-        cover_targets, cover_labels = _build_domain_targets(
-            self.hass, assistant, ("cover",), include_all=False, entities_first=True
-        )
         if cover_targets:
             tools.append(SetCoverTool(cover_targets, cover_labels))
 

@@ -952,18 +952,26 @@ fn quickwah_custom_llm_api_6_tools_l20() {
     let tools = vec![
         ha_tool(
             "set_lights",
-            "Turn lights on or off, or set their brightness level (0-100) or color.",
+            "Turn lights on or off, or set their brightness (0-100) or color.",
             &json!({
+                "action": {"type": "string", "enum": ["on", "off"]},
                 "area": {"type": "string", "enum": light_targets},
-                "color": {"type": "string", "enum": colors},
-                "level": {"type": "integer", "minimum": 0, "maximum": 100},
-                "state": {"type": "string", "enum": ["on", "off"]}
+                "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
+                "color": {"type": "string", "enum": colors}
             }),
             &[],
         ),
         ha_tool(
+            "set_sensor",
+            "Set Thermostat sensor to one of: Living room, Bedroom.",
+            &json!({
+                "option": {"type": "string", "enum": ["Living room", "Bedroom"]}
+            }),
+            &["option"],
+        ),
+        ha_tool(
             "set_thermostat",
-            "Set thermostat target temperature in degrees or HVAC mode (heat, cool, auto, off).",
+            "Set HVAC mode (heat, cool, auto, off) or target temperature in degrees.",
             &json!({
                 "mode": {"type": "string", "enum": ["off", "heat", "cool", "heat_cool"]},
                 "temperature": {"type": "number", "minimum": 50, "maximum": 90}
@@ -972,9 +980,9 @@ fn quickwah_custom_llm_api_6_tools_l20() {
         ),
         ha_tool(
             "get_state",
-            "Check the current status or temperature of a device or room.",
+            "Check the current status, temperature, or weather.",
             &json!({
-                "target": {"type": "string", "enum": ["thermostat", "living room", "bedroom", "garage", "hallway", "kitchen", "office"]}
+                "target": {"type": "string", "enum": ["thermostat", "weather", "outside", "bedroom", "garage", "hallway", "kitchen", "living room", "office"]}
             }),
             &["target"],
         ),
@@ -986,7 +994,7 @@ fn quickwah_custom_llm_api_6_tools_l20() {
     cfg.max_tools = 6;
     let agent = ConversationAgent::new(backend, cfg);
 
-    let sys = "You are a Home Assistant voice assistant. Control smart home devices using the provided tools.\nControl the smart home using the provided tools.";
+    let sys = "You are a Home Assistant voice assistant.\nControl the smart home using the provided tools.";
     let cases = [
         ("Set all lights to red.", "set_lights"),
         ("Set all lights to blue.", "set_lights"),
@@ -996,9 +1004,21 @@ fn quickwah_custom_llm_api_6_tools_l20() {
         ("Set all lights to 1% brightness.", "set_lights"),
         ("Turn all lights off.", "set_lights"),
         ("Turn kitchen lights on.", "set_lights"),
-        ("Set the thermostat to cool.", "set_thermostat"),
+        ("Set thermostat to heat.", "set_thermostat"),
         ("Set the thermostat to heat.", "set_thermostat"),
+        ("Set the thermostat to cool.", "set_thermostat"),
+        ("Set the thermostat to off.", "set_thermostat"),
         ("Set thermostat to 68.", "set_thermostat"),
+        (
+            "Set the thermostat to heat at 65 degrees.",
+            "set_thermostat",
+        ),
+        (
+            "Set the thermos that to heat at 65 degrees.",
+            "set_thermostat",
+        ),
+        ("Said Thermostat Heat.", "set_thermostat"),
+        ("Set the thermostat sensor to bedroom.", "set_sensor"),
         ("What is the thermostat set to?", "get_state"),
     ];
     let mut failures = Vec::new();
