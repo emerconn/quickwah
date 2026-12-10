@@ -32,9 +32,11 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -44,20 +46,27 @@ READ_ONLY_PROMPTS: list[str] = [
     "What is the thermostat set to?",
     "What is the weather?",
     "What is the temperature outside?",
+    "What is the status of the kitchen?",
 ]
 
 WRITE_PROMPTS: list[str] = [
     "All lights on.",
     "All lights off.",
-    "Turn all lights on.",
-    "Turn all lights off.",
+    "Turn kitchen lights on.",
+    "Turn bedroom lights off.",
     "Set all lights to red.",
-    "Set all lights to blue.",
+    "Set kitchen lights to blue at 20 percent.",
     "Set all lights to 1 percent.",
     "Set all lights to 50 percent brightness.",
     "Set the thermostat to cool.",
     "Set the thermostat to heat.",
+    "Set the thermostat to fan only.",
     "Set thermostat to 68.",
+    "Turn on the coffee maker.",
+    "Turn off the bedroom fan.",
+    "Open the living room blinds.",
+    "Close the garage door.",
+    "Set the thermostat sensor to bedroom.",
 ]
 
 ALL_PROMPTS: list[str] = WRITE_PROMPTS + READ_ONLY_PROMPTS
@@ -85,7 +94,7 @@ QUICKWAH_COLORS: list[str] = [
     "cool_white",
 ]
 
-DEFAULT_HVAC_MODES: list[str] = ["off", "heat", "cool", "heat_cool"]
+DEFAULT_HVAC_MODES: list[str] = ["off", "heat", "cool", "auto", "fan_only"]
 DEFAULT_LIGHT_AREAS: list[str] = [
     "all",
     "bedroom",
@@ -95,6 +104,144 @@ DEFAULT_LIGHT_AREAS: list[str] = [
     "living room",
     "office",
 ]
+DEFAULT_SWITCH_TARGETS: list[str] = ["coffee maker", "bedroom fan", "desk fan"]
+DEFAULT_COVER_TARGETS: list[str] = ["living room blinds", "garage door"]
+DEFAULT_SELECTOR_OPTIONS: list[str] = ["Living room", "Bedroom"]
+
+
+@dataclass
+class AssertionCase:
+    """Single prompt + expected assertions + optional latency budget."""
+
+    prompt: str
+    read_only: bool = False
+    expect_contains: list[str] = field(default_factory=list)
+    expect_regex: str | None = None
+    expect_tool: str | None = None
+    expect_args: dict[str, Any] = field(default_factory=dict)
+    forbid_args: list[str] = field(default_factory=list)
+    max_latency_ms: float | None = None
+
+
+def load_assertion_file(path: Path) -> list[AssertionCase]:
+    """Load a JSON assertion suite file into typed AssertionCase entries."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    defaults: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        defaults = raw.get("defaults") or {}
+        items = raw.get("cases")
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError("Assertion file must be a JSON list or an object with a 'cases' list")
+
+    if not isinstance(items, list):
+        raise ValueError("Assertion file 'cases' must be a list")
+
+    default_max_ms = defaults.get("max_latency_ms")
+    cases: list[AssertionCase] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict) or not isinstance(item.get("prompt"), str):
+            raise ValueError(f"Assertion case #{idx} must be an object with a string 'prompt'")
+        raw_contains = item.get("expect_contains")
+        if isinstance(raw_contains, str):
+            contains = [raw_contains]
+        elif isinstance(raw_contains, list) and all(isinstance(x, str) for x in raw_contains):
+            contains = list(raw_contains)
+        elif raw_contains is None:
+            contains = []
+        else:
+            raise ValueError(f"Case #{idx} 'expect_contains' must be a string or list of strings")
+
+        raw_forbid = item.get("forbid_args") or []
+        if not isinstance(raw_forbid, list) or not all(isinstance(x, str) for x in raw_forbid):
+            raise ValueError(f"Case #{idx} 'forbid_args' must be a list of strings")
+
+        raw_args = item.get("expect_args") or {}
+        if not isinstance(raw_args, dict):
+            raise ValueError(f"Case #{idx} 'expect_args' must be an object")
+
+        max_ms_val = item.get("max_latency_ms", default_max_ms)
+        max_ms = float(max_ms_val) if max_ms_val is not None else None
+        cases.append(
+            AssertionCase(
+                prompt=item["prompt"],
+                read_only=bool(item.get("read_only", False)),
+                expect_contains=contains,
+                expect_regex=item.get("expect_regex"),
+                expect_tool=item.get("expect_tool"),
+                expect_args=dict(raw_args),
+                forbid_args=list(raw_forbid),
+                max_latency_ms=max_ms,
+            )
+        )
+    return cases
+
+
+def _parse_first_tool_call(tool_calls: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any]]:
+    if not tool_calls:
+        return None, {}
+    fn = tool_calls[0].get("function") or {}
+    name = fn.get("name")
+    raw_args = fn.get("arguments", "{}")
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args) if raw_args.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {}
+    elif isinstance(raw_args, dict):
+        parsed = raw_args
+    else:
+        parsed = {}
+    return (str(name) if name is not None else None), (parsed if isinstance(parsed, dict) else {})
+
+
+def evaluate_assertion(
+    case: AssertionCase,
+    *,
+    elapsed_ms: float,
+    text_output: str,
+    tool_calls: list[dict[str, Any]] | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Return a list of human-readable failure reasons (empty means PASS)."""
+    failures: list[str] = []
+    if case.max_latency_ms is not None and elapsed_ms > case.max_latency_ms:
+        failures.append(f"latency {elapsed_ms:.0f}ms > budget {case.max_latency_ms:.0f}ms")
+
+    if dry_run:
+        if case.expect_tool is not None or case.expect_args or case.forbid_args:
+            got_tool, got_args = _parse_first_tool_call(tool_calls or [])
+            if case.expect_tool is not None and got_tool != case.expect_tool:
+                failures.append(f"expected tool {case.expect_tool!r}, got {got_tool!r}")
+            for key, expected_val in case.expect_args.items():
+                got_val = got_args.get(key)
+                if isinstance(expected_val, str) and isinstance(got_val, str):
+                    if got_val.lower() != expected_val.lower():
+                        failures.append(f"arg {key!r}: expected {expected_val!r}, got {got_val!r}")
+                elif got_val != expected_val:
+                    failures.append(f"arg {key!r}: expected {expected_val!r}, got {got_val!r}")
+            for forbidden in case.forbid_args:
+                if forbidden in got_args:
+                    failures.append(
+                        f"forbidden arg {forbidden!r} present ({got_args[forbidden]!r})"
+                    )
+        else:
+            lower = text_output.lower()
+            for sub in case.expect_contains:
+                if sub.lower() not in lower:
+                    failures.append(f"missing substring {sub!r}")
+            if case.expect_regex and not re.search(case.expect_regex, text_output, re.IGNORECASE):
+                failures.append(f"regex {case.expect_regex!r} did not match")
+    else:
+        lower = text_output.lower()
+        for sub in case.expect_contains:
+            if sub.lower() not in lower:
+                failures.append(f"missing substring {sub!r}")
+        if case.expect_regex and not re.search(case.expect_regex, text_output, re.IGNORECASE):
+            failures.append(f"regex {case.expect_regex!r} did not match")
+
+    return failures
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -131,6 +278,10 @@ def build_quickwah_tools(
     max_temp: float = 90.0,
     thermostat_areas: list[str] | None = None,
     query_targets: list[str] | None = None,
+    switch_targets: list[str] | None = None,
+    cover_targets: list[str] | None = None,
+    selector_options: list[str] | None = None,
+    include_extras: bool = True,
 ) -> list[dict[str, Any]]:
     """Build OpenAI function schemas matching custom_components/quickwah/llm_api.py."""
     areas = (light_areas or list(DEFAULT_LIGHT_AREAS))[:MAX_ENUM_ITEMS]
@@ -154,12 +305,12 @@ def build_quickwah_tools(
             "enum": thermostat_areas[:MAX_ENUM_ITEMS],
         }
 
-    return [
+    tools: list[dict[str, Any]] = [
         {
             "type": "function",
             "function": {
                 "name": "set_lights",
-                "description": ("Turn lights on or off, or set their brightness (0-100) or color."),
+                "description": "Turn lights on or off, or set their brightness (0-100) or color.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -172,13 +323,39 @@ def build_quickwah_tools(
                 },
             },
         },
+    ]
+
+    sel_opts = (
+        selector_options
+        if selector_options is not None
+        else (list(DEFAULT_SELECTOR_OPTIONS) if include_extras else [])
+    )[:MAX_ENUM_ITEMS]
+    if sel_opts:
+        opts_hint = ", ".join(sel_opts[:6])
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_sensor",
+                    "description": f"Set Thermostat sensor to one of: {opts_hint}.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "option": {"type": "string", "enum": sel_opts},
+                        },
+                        "required": ["option"],
+                    },
+                },
+            }
+        )
+
+    tools.append(
         {
             "type": "function",
             "function": {
                 "name": "set_thermostat",
                 "description": (
-                    "Set thermostat target temperature in degrees or HVAC mode "
-                    "(heat, cool, auto, off)."
+                    "Set HVAC mode (heat, cool, auto, off) or target temperature in degrees."
                 ),
                 "parameters": {
                     "type": "object",
@@ -186,7 +363,58 @@ def build_quickwah_tools(
                     "required": [],
                 },
             },
-        },
+        }
+    )
+
+    sw_targets = (
+        switch_targets
+        if switch_targets is not None
+        else (list(DEFAULT_SWITCH_TARGETS) if include_extras else [])
+    )[:MAX_ENUM_ITEMS]
+    if sw_targets:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_switch",
+                    "description": "Turn a switch or fan on or off.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "enum": sw_targets},
+                            "state": {"type": "string", "enum": ["on", "off"]},
+                        },
+                        "required": ["target", "state"],
+                    },
+                },
+            }
+        )
+
+    cv_targets = (
+        cover_targets
+        if cover_targets is not None
+        else (list(DEFAULT_COVER_TARGETS) if include_extras else [])
+    )[:MAX_ENUM_ITEMS]
+    if cv_targets:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_cover",
+                    "description": "Open, close, or stop blinds or covers.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "enum": cv_targets},
+                            "action": {"type": "string", "enum": ["open", "close", "stop"]},
+                        },
+                        "required": ["target", "action"],
+                    },
+                },
+            }
+        )
+
+    tools.append(
         {
             "type": "function",
             "function": {
@@ -200,8 +428,9 @@ def build_quickwah_tools(
                     "required": ["target"],
                 },
             },
-        },
-    ]
+        }
+    )
+    return tools
 
 
 class _HttpStatusError(Exception):
@@ -299,6 +528,9 @@ def fetch_tools_from_ha(
 
     light_entities: list[str] = []
     climate_names: list[str] = []
+    switch_entities: list[str] = []
+    cover_entities: list[str] = []
+    selector_options: list[str] = []
     hvac_modes: list[str] = []
     min_temp = 50.0
     max_temp = 90.0
@@ -324,6 +556,14 @@ def fetch_tools_from_ha(
                 min_temp = float(attrs["min_temp"])
             if isinstance(attrs.get("max_temp"), (int, float)):
                 max_temp = float(attrs["max_temp"])
+        elif eid.startswith(("switch.", "fan.")):
+            switch_entities.append(friendly.lower())
+        elif eid.startswith("cover."):
+            cover_entities.append(friendly.lower())
+        elif eid.startswith(("select.", "input_select.")) and not selector_options:
+            opts = [o for o in (attrs.get("options") or []) if isinstance(o, str)]
+            if opts:
+                selector_options = opts[:MAX_ENUM_ITEMS]
         elif eid.startswith("weather."):
             has_weather = True
 
@@ -364,6 +604,10 @@ def fetch_tools_from_ha(
         max_temp=max_temp,
         thermostat_areas=list(dict.fromkeys(climate_names)) or None,
         query_targets=query_targets or None,
+        switch_targets=sorted(set(switch_entities))[:MAX_ENUM_ITEMS],
+        cover_targets=sorted(set(cover_entities))[:MAX_ENUM_ITEMS],
+        selector_options=selector_options,
+        include_extras=False,
     )
 
 
@@ -505,6 +749,14 @@ def main() -> int:
         help="Read commands from a text file (one per line, # comments ignored).",
     )
     parser.add_argument(
+        "--assertions",
+        type=Path,
+        help=(
+            "Path to a JSON assertion fixture file (prompt + expected substring/regex/"
+            "tool/args + max_latency_ms) returning pass/fail exit status."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help=(
@@ -585,6 +837,14 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    cases: list[AssertionCase] = []
+    if args.assertions:
+        try:
+            cases = load_assertion_file(args.assertions)
+        except Exception as exc:
+            print(f"Error loading --assertions {args.assertions}: {exc}", file=sys.stderr)
+            return 2
+
     prompts: list[str] = []
     if args.file:
         for line in args.file.read_text(encoding="utf-8").splitlines():
@@ -592,11 +852,16 @@ def main() -> int:
             if line and not line.startswith("#"):
                 prompts.append(line)
     prompts.extend(args.prompts)
-    if not prompts:
-        if args.dry_run or args.include_writes:
-            prompts = list(ALL_PROMPTS)
-        else:
-            prompts = list(READ_ONLY_PROMPTS)
+    if not cases:
+        if not prompts:
+            if args.dry_run or args.include_writes:
+                prompts = list(ALL_PROMPTS)
+            else:
+                prompts = list(READ_ONLY_PROMPTS)
+        cases = [AssertionCase(prompt=p, read_only=True) for p in prompts]
+    else:
+        for extra in prompts:
+            cases.append(AssertionCase(prompt=extra, read_only=True))
 
     if args.dry_run:
         if not args.agent_url:
@@ -626,11 +891,34 @@ def main() -> int:
             tools = build_quickwah_tools()
 
         errors = 0
-        for text in prompts:
+        passed = 0
+        for case in cases:
+            text = case.prompt
             try:
                 tool_calls, content, elapsed_ms, payload = run_dry_run_prompt(
                     agent_url, headers, args.model, tools, text, args.timeout
                 )
+                if tool_calls:
+                    summary = format_tool_calls(tool_calls)
+                elif content:
+                    summary = f"(text) {content}"
+                else:
+                    summary = "(empty)"
+                failures = (
+                    evaluate_assertion(
+                        case,
+                        elapsed_ms=elapsed_ms,
+                        text_output=summary,
+                        tool_calls=tool_calls,
+                        dry_run=True,
+                    )
+                    if args.assertions
+                    else []
+                )
+                if failures:
+                    errors += 1
+                else:
+                    passed += 1
                 if args.json:
                     print(
                         json.dumps(
@@ -640,18 +928,16 @@ def main() -> int:
                                 "elapsed_ms": round(elapsed_ms, 1),
                                 "tool_calls": tool_calls,
                                 "content": content,
+                                "passed": not failures,
+                                "failures": failures,
                                 "response": payload,
                             }
                         )
                     )
                 else:
-                    if tool_calls:
-                        summary = format_tool_calls(tool_calls)
-                    elif content:
-                        summary = f"(text) {content}"
-                    else:
-                        summary = "(empty)"
-                    print(f"[{elapsed_ms:6.0f} ms] {text:<44} => {summary}")
+                    status_tag = "FAIL" if failures else ("PASS" if args.assertions else "    ")
+                    suffix = f"  [{'; '.join(failures)}]" if failures else ""
+                    print(f"[{status_tag} {elapsed_ms:5.0f} ms] {text:<44} => {summary}{suffix}")
             except _HttpStatusError as exc:
                 errors += 1
                 print(
@@ -662,6 +948,8 @@ def main() -> int:
                 errors += 1
                 print(f"[  ERROR  ] {text:<44} => {exc}", file=sys.stderr)
 
+        if args.assertions and not args.json:
+            print(f"Summary: {passed} passed, {errors} failed (dry-run)")
         return 1 if errors else 0
 
     if not args.url:
@@ -684,23 +972,48 @@ def main() -> int:
         wait_for_agent(base_url, headers, args.agent, args.wait)
 
     errors = 0
-    for text in prompts:
+    passed = 0
+    skipped = 0
+    for case in cases:
+        if args.assertions and not case.read_only and not args.include_writes:
+            skipped += 1
+            continue
+        text = case.prompt
         try:
             speech, elapsed_ms, payload = run_prompt(
                 base_url, headers, args.agent, text, args.timeout
             )
+            speech_str = speech or ""
+            failures = (
+                evaluate_assertion(
+                    case,
+                    elapsed_ms=elapsed_ms,
+                    text_output=speech_str,
+                    dry_run=False,
+                )
+                if args.assertions
+                else []
+            )
+            if failures:
+                errors += 1
+            else:
+                passed += 1
             if args.json:
                 print(
                     json.dumps(
                         {
                             "prompt": text,
                             "elapsed_ms": round(elapsed_ms, 1),
+                            "passed": not failures,
+                            "failures": failures,
                             "response": payload,
                         }
                     )
                 )
             else:
-                print(f"[{elapsed_ms:6.0f} ms] {text:<44} => {speech}")
+                status_tag = "FAIL" if failures else ("PASS" if args.assertions else "    ")
+                suffix = f"  [{'; '.join(failures)}]" if failures else ""
+                print(f"[{status_tag} {elapsed_ms:5.0f} ms] {text:<44} => {speech}{suffix}")
         except _HttpStatusError as exc:
             errors += 1
             print(
@@ -711,6 +1024,8 @@ def main() -> int:
             errors += 1
             print(f"[  ERROR  ] {text:<44} => {exc}", file=sys.stderr)
 
+    if args.assertions and not args.json:
+        print(f"Summary: {passed} passed, {errors} failed, {skipped} skipped (write cases)")
     return 1 if errors else 0
 
 

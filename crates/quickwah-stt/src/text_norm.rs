@@ -324,4 +324,24 @@ mod tests {
             "What is the temperature outside?"
         );
     }
+
+    #[test]
+    fn distinguishes_one_percent_from_one_person_and_room_commands() {
+        assert_eq!(
+            normalize_english_numbers("Set all lights to one percent."),
+            "Set all lights to 1 percent."
+        );
+        assert_eq!(
+            normalize_english_numbers("There is one person in the bedroom."),
+            "There is one person in the bedroom."
+        );
+        assert_eq!(
+            normalize_english_numbers("Set the thermostat to sixty eight degrees."),
+            "Set the thermostat to 68 degrees."
+        );
+        assert_eq!(
+            normalize_english_numbers("Turn off the kitchen lights."),
+            "Turn off the kitchen lights."
+        );
+    }
 }

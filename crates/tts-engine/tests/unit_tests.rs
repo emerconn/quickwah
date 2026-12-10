@@ -403,3 +403,40 @@ fn tokenizer_sentence_split_and_postprocessing() {
     let pcm = samples_to_pcm16(&[-1.5, -1.0, 0.0, 1.0, 1.5]);
     assert_eq!(pcm, vec![-32_767, -32_767, 0, 32_767, 32_767]);
 }
+
+#[test]
+fn confirmation_replies_phonemize_cleanly() {
+    assert_eq!(
+        tts_engine::frontend::normalize_tts_text("Outside is 34 °F and clear night."),
+        "Outside is 34 degrees Fahrenheit and clear night."
+    );
+    assert_eq!(
+        tts_engine::frontend::normalize_tts_text("Inside is 21°C."),
+        "Inside is 21 degrees Celsius."
+    );
+    assert_eq!(
+        tts_engine::frontend::normalize_tts_text("Set all lights to 1%."),
+        "Set all lights to 1%."
+    );
+
+    let fe = tts_engine::frontend::EnglishFrontend::from_vocab(HashMap::new())
+        .expect("init EnglishFrontend");
+    for (reply, expected_phoneme_substr) in [
+        ("Set all lights to 1%.", "pəɹsˈɛnt"),
+        ("Outside is 34 °F and clear night.", "dəɡɹˈiz"),
+        ("Set the Thermostat to fan only.", "ˈOnli"),
+    ] {
+        let chunks = fe.phonemize_chunks(reply);
+        eprintln!("[tts-g2p] {reply:?} => {chunks:?}");
+        assert!(!chunks.is_empty(), "empty phoneme chunks for {reply:?}");
+        let joined = chunks.join(" ");
+        assert!(
+            !joined.contains('%') && !joined.contains('°'),
+            "raw symbol leaked into phonemes for {reply:?}: {joined:?}"
+        );
+        assert!(
+            joined.contains(expected_phoneme_substr),
+            "expected {expected_phoneme_substr:?} in phonemes for {reply:?}, got {joined:?}"
+        );
+    }
+}

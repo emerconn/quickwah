@@ -1220,6 +1220,66 @@ def test_select_tool_name_strips_colliding_domain_prefixes(monkeypatch: pytest.M
     assert tool_names.index("set_sensor") < tool_names.index("set_thermostat")
 
 
+def test_set_thermostat_rejects_out_of_range_temperature(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SetThermostatTool ignores temperatures outside [min_temp, max_temp]."""
+    _install_ha_stubs(monkeypatch)
+    llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
+
+    service_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def fake_service_call(
+        domain: str,
+        service: str,
+        data: dict[str, Any],
+        *,
+        blocking: bool = False,
+        context: Any = None,
+    ) -> None:
+        service_calls.append((domain, service, data))
+
+    hass = _make_fake_hass()
+    hass.services = types.SimpleNamespace(async_call=fake_service_call)
+    tool = llm_mod.SetThermostatTool(
+        targets={"thermostat": ["climate.thermostat"]},
+        labels={"thermostat": "Thermostat"},
+        modes=["off", "heat", "cool", "auto", "fan_only"],
+        default_target="thermostat",
+        min_temp=50.0,
+        max_temp=90.0,
+    )
+    llm_ctx = types.SimpleNamespace(context=None)
+
+    # Below min_temp -> no climate.set_temperature service call.
+    res_low = asyncio.run(
+        tool.async_call(hass, types.SimpleNamespace(tool_args={"temperature": 20}), llm_ctx)
+    )
+    assert service_calls == []
+    assert res_low.data["speech"]["plain"]["speech"] == "Updated the Thermostat."
+
+    # Above max_temp with valid mode -> sets mode only, never calls set_temperature.
+    res_high = asyncio.run(
+        tool.async_call(
+            hass,
+            types.SimpleNamespace(tool_args={"mode": "heat", "temperature": 120}),
+            llm_ctx,
+        )
+    )
+    assert service_calls == [
+        ("climate", "set_hvac_mode", {"entity_id": ["climate.thermostat"], "hvac_mode": "heat"})
+    ]
+    assert res_high.data["speech"]["plain"]["speech"] == "Set the Thermostat to heat."
+
+    # Valid temperature inside [50, 90] -> calls climate.set_temperature.
+    service_calls.clear()
+    res_ok = asyncio.run(
+        tool.async_call(hass, types.SimpleNamespace(tool_args={"temperature": 68}), llm_ctx)
+    )
+    assert service_calls == [
+        ("climate", "set_temperature", {"entity_id": ["climate.thermostat"], "temperature": 68.0})
+    ]
+    assert res_ok.data["speech"]["plain"]["speech"] == "Set the Thermostat to 68 degrees."
+
+
 def test_pipeline_entity_labels_deduplicated_and_clean(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify STT/TTS dropdowns show clean names and only append entity_id on duplicates."""
     _install_ha_stubs(monkeypatch)

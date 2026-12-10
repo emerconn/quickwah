@@ -22,17 +22,22 @@ const DEFAULT_WARMUP: usize = 1;
 const DEFAULT_SPEED: f32 = 1.0;
 
 const BENCH_PHRASES: &[(&str, &str)] = &[
-    ("short_confirm", "Done."),
+    ("confirm_1pct", "Set all lights to 1%."),
     ("light_on", "Turned on the kitchen lights."),
-    (
-        "thermostat",
-        "The living room thermostat is set to seventy two degrees.",
-    ),
+    ("weather", "Outside is 34 °F and clear night."),
     (
         "timer_multi",
         "Timer set for fifteen minutes. I will let you know when it finishes.",
     ),
 ];
+
+const SMOKE_PHRASES: &[(&str, &str)] = &[("confirm_1pct", "Set all lights to 1%.")];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Full,
+    Smoke,
+}
 
 struct Config {
     model_dir: PathBuf,
@@ -40,6 +45,7 @@ struct Config {
     runs: usize,
     warmup: usize,
     speed: f32,
+    tier: Tier,
     write_int8: Option<PathBuf>,
 }
 
@@ -47,8 +53,10 @@ fn parse_args() -> Result<Config, String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut voice: Option<String> = None;
     let mut runs = DEFAULT_RUNS;
+    let mut runs_explicit = false;
     let mut warmup = DEFAULT_WARMUP;
     let mut speed = DEFAULT_SPEED;
+    let mut tier = Tier::Full;
     let mut write_int8: Option<PathBuf> = None;
 
     // Benchmark CLI flags only; argv[0] is skipped and never used for security decisions.
@@ -71,6 +79,15 @@ fn parse_args() -> Result<Config, String> {
                 if runs == 0 {
                     return Err("--runs must be >= 1".to_owned());
                 }
+                runs_explicit = true;
+            }
+            "--tier" => {
+                let val = args.next().ok_or("--tier requires 'full' or 'smoke'")?;
+                tier = match val.as_str() {
+                    "full" => Tier::Full,
+                    "smoke" => Tier::Smoke,
+                    other => return Err(format!("invalid --tier: {other} (expected full|smoke)")),
+                };
             }
             "--warmup" => {
                 let val = args.next().ok_or("--warmup requires an integer")?;
@@ -92,12 +109,16 @@ fn parse_args() -> Result<Config, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: bench_tts --model-dir <DIR> [--voice <NAME>] [--runs N] [--warmup N] [--speed F] [--write-int8 <OUT_DIR>]"
+                    "Usage: bench_tts --model-dir <DIR> [--voice <NAME>] [--tier full|smoke] [--runs N] [--warmup N] [--speed F] [--write-int8 <OUT_DIR>]"
                 );
                 process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+
+    if tier == Tier::Smoke && !runs_explicit {
+        runs = 3;
     }
 
     let model_dir = model_dir.ok_or("--model-dir is required")?;
@@ -107,6 +128,7 @@ fn parse_args() -> Result<Config, String> {
         runs,
         warmup,
         speed,
+        tier,
         write_int8,
     })
 }
@@ -206,10 +228,14 @@ fn main() {
         "Phrase", "Median ms", "TTFA ms", "Audio s", "RTF"
     );
 
-    let mut all_rtfs = Vec::with_capacity(BENCH_PHRASES.len());
-    let mut all_latencies = Vec::with_capacity(BENCH_PHRASES.len());
+    let phrases = match cfg.tier {
+        Tier::Full => BENCH_PHRASES,
+        Tier::Smoke => SMOKE_PHRASES,
+    };
+    let mut all_rtfs = Vec::with_capacity(phrases.len());
+    let mut all_latencies = Vec::with_capacity(phrases.len());
 
-    for &(name, text) in BENCH_PHRASES {
+    for &(name, text) in phrases {
         for _ in 0..cfg.warmup {
             let _ = engine
                 .synthesize_streaming(text, Some(&voice_key), cfg.speed, |_| true)

@@ -943,4 +943,56 @@ mod tests {
         assert!(!looks_like_raw_json_or_markup(&fallback));
         assert_eq!(fallback, "Sorry, I couldn't summarize that information.");
     }
+
+    #[test]
+    fn extract_ha_speech_handles_flat_and_nested_litellm_envelopes() {
+        // Flat HA speech envelope: `{"speech": {"plain": {"speech": "..."}}}`
+        let flat = json!({
+            "speech": {
+                "plain": {
+                    "speech": "  Set all lights to red.  "
+                }
+            }
+        });
+        assert_eq!(
+            extract_ha_speech(Some(&flat)).as_deref(),
+            Some("Set all lights to red.")
+        );
+
+        // Nested HA LiteLLM envelope: `{"data": {"speech": {"plain": {"speech": "..."}}}, "error": false}`
+        let nested = json!({
+            "data": {
+                "result": "Outside is 34 °F and clear night.",
+                "speech": {
+                    "plain": {
+                        "speech": "Outside is 34 °F and clear night."
+                    }
+                }
+            },
+            "error": false
+        });
+        assert_eq!(
+            extract_ha_speech(Some(&nested)).as_deref(),
+            Some("Outside is 34 °F and clear night.")
+        );
+
+        // Empty / whitespace-only / missing speech returns None.
+        let blank = json!({"data": {"speech": {"plain": {"speech": "   "}}}});
+        assert_eq!(extract_ha_speech(Some(&blank)), None);
+        let no_speech = json!({"data": {"result": "ok"}, "error": false});
+        assert_eq!(extract_ha_speech(Some(&no_speech)), None);
+        assert_eq!(extract_ha_speech(None), None);
+
+        // End-to-end through `resolve_tool_followup` for a `get_state` query with nested speech.
+        let query_call = ExecutedToolCall {
+            name: "get_state".to_owned(),
+            arguments: json!({"target": "outside"}),
+            result_raw: nested.to_string(),
+            result_json: Some(nested),
+        };
+        assert_eq!(
+            resolve_tool_followup(&[query_call]),
+            FollowupResolution::NaturalQueryReply("Outside is 34 °F and clear night.".to_owned())
+        );
+    }
 }

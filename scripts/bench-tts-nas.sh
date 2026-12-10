@@ -17,7 +17,8 @@
 # Optional env overrides:
 #   NAS_SSH        ssh destination, e.g. user@host (auto-resolved if unset)
 #   HOMELAB_DIR    path to local homelab repo      (default: ../homelab)
-#   BENCH_RUNS     measured runs per phrase        (default: 5)
+#   BENCH_TIER     smoke (NAS default) or full     (default: smoke)
+#   BENCH_RUNS     measured runs per phrase        (smoke: 3, full: 5)
 #   BENCH_WARMUP   warmup runs per phrase          (default: 1)
 #   BENCH_VOICE    voice name override             (default: engine default)
 #   BENCH_SPEED    speech speed multiplier         (default: 1.0)
@@ -59,7 +60,8 @@ if [[ -z "${NAS_SSH:-}" ]]; then
     exit 1
 fi
 
-RUNS="${BENCH_RUNS:-5}"
+TIER="${BENCH_TIER:-smoke}"
+RUNS="${BENCH_RUNS:-}"
 WARMUP="${BENCH_WARMUP:-1}"
 VOICE="${BENCH_VOICE:-}"
 SPEED="${BENCH_SPEED:-1.0}"
@@ -68,6 +70,10 @@ SSH_OPTS=(-o BatchMode=yes -o LogLevel=ERROR)
 MODEL_DIRS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --tier)
+            TIER="$2"
+            shift 2
+            ;;
         --runs)
             RUNS="$2"
             shift 2
@@ -85,7 +91,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--runs N] [--warmup N] [--voice NAME] [--speed F] [MODEL_DIR ...]"
+            echo "Usage: $0 [--tier smoke|full] [--runs N] [--warmup N] [--voice NAME] [--speed F] [MODEL_DIR ...]"
             exit 0
             ;;
         *)
@@ -94,6 +100,19 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "$TIER" in
+    smoke)
+        RUNS="${RUNS:-3}"
+        ;;
+    full)
+        RUNS="${RUNS:-5}"
+        ;;
+    *)
+        echo "error: --tier must be 'smoke' or 'full' (got: $TIER)" >&2
+        exit 1
+        ;;
+esac
 
 if [[ ${#MODEL_DIRS[@]} -eq 0 ]]; then
     for candidate in /tmp/kitten_ref/pico /tmp/kitten_ref/nano; do
@@ -158,18 +177,19 @@ for dir in "${MODEL_DIRS[@]}"; do
     tar --exclude='.cache' -cf - -C "$dir" . \
         | ssh "${SSH_OPTS[@]}" "$NAS_SSH" "mkdir -p '$remote_model_dir' && tar -xf - -C '$remote_model_dir'"
 
-    echo ">> running bench_tts on NAS for '$label' (runs=$RUNS, warmup=$WARMUP, speed=$SPEED)" >&2
-    ssh "${SSH_OPTS[@]}" "$NAS_SSH" bash -s -- "$REMOTE_DIR" "$remote_model_dir" "$RUNS" "$WARMUP" "$SPEED" "$VOICE" <<'EOF'
+    echo ">> running bench_tts on NAS for '$label' (tier=$TIER, runs=$RUNS, warmup=$WARMUP, speed=$SPEED)" >&2
+    ssh "${SSH_OPTS[@]}" "$NAS_SSH" bash -s -- "$REMOTE_DIR" "$remote_model_dir" "$RUNS" "$WARMUP" "$SPEED" "$TIER" "$VOICE" <<'EOF'
 set -euo pipefail
 REMOTE_DIR="$1"
 MODEL_DIR="$2"
 RUNS="$3"
 WARMUP="$4"
 SPEED="$5"
-VOICE="${6:-}"
+TIER="$6"
+VOICE="${7:-}"
 
 cd "$REMOTE_DIR"
-args=(--model-dir "$MODEL_DIR" --runs "$RUNS" --warmup "$WARMUP" --speed "$SPEED")
+args=(--model-dir "$MODEL_DIR" --tier "$TIER" --runs "$RUNS" --warmup "$WARMUP" --speed "$SPEED")
 if [[ -n "$VOICE" ]]; then
     args+=(--voice "$VOICE")
 fi

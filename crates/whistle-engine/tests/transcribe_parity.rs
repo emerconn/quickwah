@@ -319,3 +319,96 @@ fn beam_search_serial_vs_parallel_bit_exact_parity() {
         assert_eq!(res_1t.text, res_5t.text, "text mismatch on {wav_name}");
     }
 }
+
+fn resolve_whistle_model_path(root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        std::env::var("QUICKWAH_STT_TEST_MODEL")
+            .ok()
+            .map(PathBuf::from),
+        Some(root.join("models/whistle.cact")),
+        Some(PathBuf::from(
+            "/home/emerconn/workspace/gh/emerconn/quickwah/models/whistle.cact",
+        )),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
+/// Word Error Rate (Levenshtein edit distance on normalized word tokens / reference word count).
+fn word_error_rate(reference: &str, hypothesis: &str) -> f64 {
+    let ref_words = normalize_words(reference);
+    let hyp_words = normalize_words(hypothesis);
+    if ref_words.is_empty() {
+        return if hyp_words.is_empty() { 0.0 } else { 1.0 };
+    }
+    let m = ref_words.len();
+    let n = hyp_words.len();
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(ref_words[i - 1] != hyp_words[j - 1]);
+            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[n] as f64) / (m as f64)
+}
+
+#[test]
+fn smart_home_commands_wer_regression() {
+    let root = repo_root();
+    let Some(model_path) = resolve_whistle_model_path(&root) else {
+        eprintln!("skipping: whistle.cact not present");
+        return;
+    };
+
+    let fixtures_dir = root.join("tests/fixtures/stt_commands");
+    let model = WhistleModel::from_file(&model_path).expect("load whistle.cact");
+    let mut ws = model.new_workspace();
+
+    // Curated smart-home voice command clips covering tricky pairs (`set`/`said`,
+    // `thermostat`, `1 percent`/`one person`, and room names).
+    let cases: &[(&str, &str)] = &[
+        ("set_lights_red.wav", "Set all lights to red."),
+        ("kitchen_lights_off.wav", "Turn off the kitchen lights."),
+        ("thermostat_68.wav", "Set the thermostat to 68 degrees."),
+        ("one_percent.wav", "Set all lights to 1 percent."),
+        ("one_person.wav", "There is one person in the bedroom."),
+        ("living_room_lights.wav", "Turn on the living room lights."),
+    ];
+
+    let opts = TranscribeOptions {
+        language: Some(Language::En),
+        ..TranscribeOptions::default()
+    };
+
+    let mut total_wer = 0.0f64;
+    for &(fname, reference) in cases {
+        let pcm = read_wav_f32(&fixtures_dir.join(fname));
+        let res = model
+            .transcribe(&pcm, &opts, &mut ws)
+            .unwrap_or_else(|e| panic!("transcribe {fname} failed: {e}"));
+        let wer = word_error_rate(reference, &res.text);
+        eprintln!(
+            "[stt-cmd] {fname:<24} wer={wer:.2} ref={reference:?} hyp={:?}",
+            res.text
+        );
+        assert_eq!(res.language, Language::En);
+        assert!(!res.text.trim().is_empty(), "empty transcript for {fname}");
+        // Individual clip WER cap (allows minor digit/word spelling variance like "68" vs "sixty eight").
+        assert!(
+            wer <= 0.5,
+            "WER regression on {fname}: wer={wer:.2} ref={reference:?} hyp={:?}",
+            res.text
+        );
+        total_wer += wer;
+    }
+
+    let mean_wer = total_wer / (cases.len() as f64);
+    eprintln!("[stt-cmd] mean_wer={mean_wer:.3}");
+    assert!(
+        mean_wer <= 0.25,
+        "mean WER regression across smart-home commands: {mean_wer:.3}"
+    );
+}
