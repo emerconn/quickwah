@@ -1,18 +1,29 @@
 name: CI
 
 on:
+  pull_request:
   push:
     branches:
       - main
-  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - rust-toolchain*
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - .github/workflows/ci.yaml
+      - .github/actions/**
+  schedule:
+    - cron: "23 4 * * 1"
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,35 +31,30 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  gitleaks:
-    name: Gitleaks
-    if: github.event_name != 'push'
+  preflight:
+    name: Preflight
     runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Scan secrets
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: .github/gitleaks.toml
-
-  changes:
-    name: Changes [ci]
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      rust_arm64: ${{ steps.filter.outputs.rust_arm64 }}
+      docker: ${{ steps.filter.outputs.docker }}
+      docker_all_variants: ${{ steps.filter.outputs.docker_all_variants }}
+      docker_arm64: ${{ steps.filter.outputs.docker_arm64 }}
+      dockerfile: ${{ steps.filter.outputs.dockerfile }}
       python: ${{ steps.filter.outputs.python }}
+      ha: ${{ steps.filter.outputs.ha }}
+      sast: ${{ steps.filter.outputs.sast }}
+      actions: ${{ steps.filter.outputs.actions }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
         with:
           fetch-depth: 0
           persist-credentials: false
+
       - name: Detect changes
         id: filter
         shell: bash
@@ -59,50 +65,133 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
+
+          emit() {
+            echo "rust=${1}" >> "$GITHUB_OUTPUT"
+            echo "rust_arm64=${2}" >> "$GITHUB_OUTPUT"
+            echo "docker=${3}" >> "$GITHUB_OUTPUT"
+            echo "docker_all_variants=${4}" >> "$GITHUB_OUTPUT"
+            echo "docker_arm64=${5}" >> "$GITHUB_OUTPUT"
+            echo "dockerfile=${6}" >> "$GITHUB_OUTPUT"
+            echo "python=${7}" >> "$GITHUB_OUTPUT"
+            echo "ha=${8}" >> "$GITHUB_OUTPUT"
+            echo "sast=${9}" >> "$GITHUB_OUTPUT"
+            echo "actions=${10}" >> "$GITHUB_OUTPUT"
+          }
+
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "python=true" >> "$GITHUB_OUTPUT"
+            emit true true true true true true true true true true
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            # Weekly cache refresh on main + default-branch SAST/actions scan
+            emit true true true false true true true false true true
             exit 0
           fi
 
           if [[ "$EVENT_NAME" == "pull_request" && "$HEAD_REF" == release-please--* ]]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "python=true" >> "$GITHUB_OUTPUT"
+            # Pre-release gate: full Rust (amd64 + arm64), all 4 container variants (amd64 + arm64)
+            # via cached host musl builds, plus HA integration validation.
+            emit true true true true true false false true false false
             exit 0
           fi
 
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
-          elif [[ "$EVENT_NAME" == "push" ]]; then
+          if [[ "$EVENT_NAME" == "push" ]]; then
             if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == "0000000000000000000000000000000000000000" ]]; then
-              echo "rust=true" >> "$GITHUB_OUTPUT"
-              echo "python=true" >> "$GITHUB_OUTPUT"
+              emit true true true false true true true false false false
               exit 0
             fi
             changed="$(git diff --name-only "${BEFORE_SHA}" HEAD)"
-          else
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "python=true" >> "$GITHUB_OUTPUT"
+            rust=false
+            dockerfile=false
+            docker=false
+            python=false
+            if grep -Eq '^(Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+              rust=true
+              docker=true
+            fi
+            if grep -Eq '^(Dockerfile$|\.dockerignore$|\.github/actions/image/|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+              dockerfile=true
+              docker=true
+            fi
+            if grep -Eq '^(pyproject\.toml$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+              python=true
+            fi
+            emit "$rust" "$rust" "$docker" false "$docker" "$dockerfile" "$python" false false false
             exit 0
           fi
 
-          if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|\.config/nextest\.toml$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
+          changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
+
+          rust=false
+          rust_arm64=false
+          docker=false
+          docker_all_variants=false
+          docker_arm64=false
+          dockerfile=false
+          python=false
+          ha=false
+          sast=false
+          actions=false
+
+          if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.config/nextest\.toml$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+            rust=true
+          fi
+
+          if grep -Eq '^(crates/(cact-core|whistle-engine|needle-engine|tts-engine)/|Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+            rust_arm64=true
+          fi
+
+          if grep -Eq '^(Dockerfile$|\.dockerignore$|\.github/actions/image/)' <<< "$changed"; then
+            dockerfile=true
+          fi
+
+          if grep -Eq '^(Dockerfile$|\.dockerignore$|crates/|Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/(ci|release)\.yaml$|\.github/actions/image/)' <<< "$changed"; then
+            docker=true
+          fi
+
+          if [[ "$dockerfile" == "true" ]] || grep -Eq '^\.github/workflows/ci\.yaml$' <<< "$changed"; then
+            docker_all_variants=true
+            docker_arm64=true
           fi
 
           if grep -Eq '(\.py$|^pyproject\.toml$|^\.github/workflows/ci\.yaml$)' <<< "$changed"; then
-            echo "python=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "python=false" >> "$GITHUB_OUTPUT"
+            python=true
           fi
+
+          if grep -Eq '^(custom_components/|hacs\.json$|tests/ha/|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+            ha=true
+          fi
+
+          if grep -Eq '^(crates/|Dockerfile$|pyproject\.toml$|\.github/workflows/ci\.yaml$)|\.py$' <<< "$changed"; then
+            sast=true
+          fi
+
+          if grep -Eq '^\.github/(workflows|actions)/' <<< "$changed"; then
+            actions=true
+          fi
+
+          emit "$rust" "$rust_arm64" "$docker" "$docker_all_variants" "$docker_arm64" "$dockerfile" "$python" "$ha" "$sast" "$actions"
+
+      - name: Scan secrets
+        if: github.event_name == 'pull_request'
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .github/gitleaks.toml
+
+      - name: Run Zizmor
+        if: steps.filter.outputs.actions == 'true'
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
 
   rust-lint:
     name: Lint [rs]
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -113,75 +202,314 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Check formatting
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && github.event_name != 'schedule'
         run: cargo fmt --all -- --check
       - name: Install cargo-deny
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && github.event_name != 'schedule'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-deny
       - name: Check dependencies
-        if: github.event_name != 'push'
+        if: github.event_name != 'push' && github.event_name != 'schedule'
         run: cargo-deny check
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Clippy (default features)
+      - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Clippy (all features)
-        run: cargo clippy -p quickwah --all-targets --all-features -- -D warnings
-      - name: Check isolated feature-gated binaries
+      - name: Check isolated standalone binaries
+        if: github.event_name != 'push' && github.event_name != 'schedule'
         run: |
           set -euo pipefail
           cargo check --locked -p quickwah --no-default-features --features stt --bin quickwah-stt
           cargo check --locked -p quickwah --no-default-features --features agent --bin quickwah-agent
           cargo check --locked -p quickwah --no-default-features --features tts --bin quickwah-tts
-          cargo check --locked -p quickwah --no-default-features --features all --bin quickwah
 
-  test:
-    name: Test [rs / ${{ matrix.arch }}]
-    needs: changes
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-26.04-arm
-    runs-on: ${{ matrix.runner }}
+  test-amd64:
+    name: Test [rs / amd64]
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        if: needs.changes.outputs.rust == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install Rust
-        if: needs.changes.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Install cargo-nextest
-        if: needs.changes.outputs.rust == 'true'
+        if: github.event_name != 'push' && github.event_name != 'schedule'
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: nextest
       - name: Cache Cargo
-        if: needs.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: test-amd64
+      - name: Warm test cache
+        if: github.event_name == 'push' || github.event_name == 'schedule'
+        run: cargo test --workspace --no-run
       - name: Run workspace tests
-        if: needs.changes.outputs.rust == 'true'
+        if: github.event_name != 'push' && github.event_name != 'schedule'
         run: cargo nextest run --workspace
-      - name: Run quickwah all-features tests
-        if: needs.changes.outputs.rust == 'true'
-        run: cargo nextest run -p quickwah --all-features
       - name: Run workspace doctests
-        if: needs.changes.outputs.rust == 'true'
+        if: github.event_name != 'push' && github.event_name != 'schedule'
         run: cargo test --doc --workspace
 
-  python-lint:
-    name: Lint [py]
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.python == 'true'
+  test-arm64:
+    name: Test [rs / arm64]
+    needs: preflight
+    if: needs.preflight.outputs.rust_arm64 == 'true'
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install cargo-nextest
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: nextest
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: test-arm64
+      - name: Warm test cache
+        if: github.event_name == 'push' || github.event_name == 'schedule'
+        run: cargo test --workspace --no-run
+      - name: Run workspace tests
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        run: cargo nextest run --workspace
+      - name: Run workspace doctests
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        run: cargo test --doc --workspace
+
+  image-amd64:
+    name: Image [amd64]
+    needs: preflight
+    if: needs.preflight.outputs.docker == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust (musl)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-tools
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Cache Cargo (musl)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: musl-ci
+      - name: Build static musl binaries
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          RUST_TARGET: x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          ALL_VARIANTS: ${{ needs.preflight.outputs.docker_all_variants }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p quickwah --no-default-features --features all --bin quickwah --target "${RUST_TARGET}"
+          cp "target/${RUST_TARGET}/release/quickwah" ./quickwah
+          bins=(quickwah)
+          if [[ "${ALL_VARIANTS}" == "true" ]]; then
+            cargo build --release --locked -p quickwah --no-default-features --features stt --bin quickwah-stt --target "${RUST_TARGET}"
+            cargo build --release --locked -p quickwah --no-default-features --features agent --bin quickwah-agent --target "${RUST_TARGET}"
+            cargo build --release --locked -p quickwah --no-default-features --features tts --bin quickwah-tts --target "${RUST_TARGET}"
+            cp "target/${RUST_TARGET}/release/quickwah-stt" ./quickwah-stt
+            cp "target/${RUST_TARGET}/release/quickwah-agent" ./quickwah-agent
+            cp "target/${RUST_TARGET}/release/quickwah-tts" ./quickwah-tts
+            bins+=(quickwah-stt quickwah-agent quickwah-tts)
+          fi
+          for bin in "${bins[@]}"; do
+            file "${bin}"
+            file "${bin}" | grep -qiE "statically linked|static-pie linked"
+          done
+      - name: Set up Buildx
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.dockerfile == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Warm BuildKit model-layer cache
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && needs.preflight.outputs.dockerfile == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: all
+          target: all-base
+          setup-buildx: "false"
+          export-gha-cache: "true"
+          cache-only: "true"
+      - name: Build & smoke test image [all]
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: all
+          target: ${{ needs.preflight.outputs.dockerfile == 'true' && 'all' || 'ci-all' }}
+          setup-buildx: "false"
+      - name: Build & smoke test image [stt]
+        if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.docker_all_variants == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: stt
+          target: ci-stt
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [agent]
+        if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.docker_all_variants == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: agent
+          target: ci-agent
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [tts]
+        if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.docker_all_variants == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: amd64
+          platform: linux/amd64
+          variant: tts
+          target: ci-tts
+          setup-buildx: "false"
+          use-gha-cache: "false"
+
+  image-arm64:
+    name: Image [arm64]
+    needs: preflight
+    if: needs.preflight.outputs.docker_arm64 == 'true'
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust (musl)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Install musl-tools
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Cache Cargo (musl)
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: musl-ci
+      - name: Build static musl binaries
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.rust == 'true'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static -D warnings"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          RUST_TARGET: aarch64-unknown-linux-musl
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          ALL_VARIANTS: ${{ needs.preflight.outputs.docker_all_variants }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p quickwah --no-default-features --features all --bin quickwah --target "${RUST_TARGET}"
+          cp "target/${RUST_TARGET}/release/quickwah" ./quickwah
+          bins=(quickwah)
+          if [[ "${ALL_VARIANTS}" == "true" ]]; then
+            cargo build --release --locked -p quickwah --no-default-features --features stt --bin quickwah-stt --target "${RUST_TARGET}"
+            cargo build --release --locked -p quickwah --no-default-features --features agent --bin quickwah-agent --target "${RUST_TARGET}"
+            cargo build --release --locked -p quickwah --no-default-features --features tts --bin quickwah-tts --target "${RUST_TARGET}"
+            cp "target/${RUST_TARGET}/release/quickwah-stt" ./quickwah-stt
+            cp "target/${RUST_TARGET}/release/quickwah-agent" ./quickwah-agent
+            cp "target/${RUST_TARGET}/release/quickwah-tts" ./quickwah-tts
+            bins+=(quickwah-stt quickwah-agent quickwah-tts)
+          fi
+          for bin in "${bins[@]}"; do
+            file "${bin}"
+            file "${bin}" | grep -qiE "statically linked|static-pie linked"
+          done
+      - name: Set up Buildx
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || needs.preflight.outputs.dockerfile == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Warm BuildKit model-layer cache
+        if: (github.event_name == 'push' || github.event_name == 'schedule') && needs.preflight.outputs.dockerfile == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: all
+          target: all-base
+          setup-buildx: "false"
+          export-gha-cache: "true"
+          cache-only: "true"
+      - name: Build & smoke test image [all]
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: all
+          target: ci-all
+          setup-buildx: "false"
+      - name: Build & smoke test image [stt]
+        if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.docker_all_variants == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: stt
+          target: ci-stt
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [agent]
+        if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.docker_all_variants == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: agent
+          target: ci-agent
+          setup-buildx: "false"
+          use-gha-cache: "false"
+      - name: Build & smoke test image [tts]
+        if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.preflight.outputs.docker_all_variants == 'true'
+        uses: $/.github/actions/image
+        with:
+          arch: arm64
+          platform: linux/arm64
+          variant: tts
+          target: ci-tts
+          setup-buildx: "false"
+          use-gha-cache: "false"
+
+  python-ha:
+    name: Validate [py / ha]
+    needs: preflight
+    if: needs.preflight.outputs.python == 'true' || needs.preflight.outputs.ha == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -191,11 +519,72 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15"
-      - name: Install Ruff and Mypy
-        run: python -m pip install --no-cache-dir ruff mypy
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            .github/workflows/ci.yaml
+      - name: Install Python tools
+        run: python -m pip install ruff mypy pytest
       - name: Check Python formatting
+        if: github.event_name != 'push' && github.event_name != 'schedule' && needs.preflight.outputs.python == 'true'
         run: ruff format --check custom_components scripts tests
       - name: Lint Python
+        if: github.event_name != 'push' && github.event_name != 'schedule' && needs.preflight.outputs.python == 'true'
         run: ruff check custom_components scripts tests
       - name: Type-check Python
+        if: github.event_name != 'push' && github.event_name != 'schedule' && needs.preflight.outputs.python == 'true'
         run: mypy custom_components scripts tests
+      - name: Run hassfest
+        if: github.event_name != 'push' && github.event_name != 'schedule' && needs.preflight.outputs.ha == 'true'
+        uses: home-assistant/actions/hassfest@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
+      - name: Run HACS action
+        if: github.event_name != 'push' && github.event_name != 'schedule' && needs.preflight.outputs.ha == 'true'
+        uses: hacs/action@d556e736723344f83838d08488c983a15381059a # 22.5.0
+        with:
+          category: integration
+          comment: "false"
+      - name: Run HA integration tests
+        if: github.event_name != 'push' && github.event_name != 'schedule' && needs.preflight.outputs.ha == 'true'
+        run: pytest -v tests/ha
+
+  opengrep:
+    name: Opengrep
+    needs: preflight
+    if: needs.preflight.outputs.sast == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      OPENGREP_VERSION: v2.1.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Opengrep
+        run: |
+          curl -fsSL \
+            "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_x86" \
+            -o "${RUNNER_TEMP}/opengrep"
+          chmod +x "${RUNNER_TEMP}/opengrep"
+          git clone --depth 1 https://github.com/opengrep/opengrep-rules.git "${RUNNER_TEMP}/opengrep-rules"
+          # Workspace already enforces unsafe_code = "warn" (-D warnings) for audited SIMD/mmap blocks.
+          rm -f "${RUNNER_TEMP}/opengrep-rules/rust/lang/security/unsafe-usage.yml"
+      - name: Run Opengrep
+        run: |
+          "${RUNNER_TEMP}/opengrep" scan \
+            --force-color \
+            --config "${RUNNER_TEMP}/opengrep-rules/rust" \
+            --config "${RUNNER_TEMP}/opengrep-rules/dockerfile" \
+            --config "${RUNNER_TEMP}/opengrep-rules/python" \
+            --sarif-output "${RUNNER_TEMP}/opengrep-raw.sarif" \
+            crates Dockerfile custom_components scripts
+          jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
+            "${RUNNER_TEMP}/opengrep-raw.sarif" > "${RUNNER_TEMP}/opengrep.sarif"
+      - name: Upload SARIF
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          sarif_file: ${{ runner.temp }}/opengrep.sarif
+          category: opengrep

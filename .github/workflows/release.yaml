@@ -112,6 +112,8 @@ jobs:
           platform: ${{ matrix.runner.platform }}
           variant: ${{ matrix.variant }}
           target: ${{ matrix.variant }}
+          cache-scope: ci-docker-all-${{ matrix.runner.arch }}
+          export-gha-cache: "false"
 
       - name: Extract static binary tarball
         shell: bash
@@ -155,7 +157,7 @@ jobs:
           outputs: type=image,name=${{ steps.meta.outputs.image_name }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: true
-          cache-from: type=gha,scope=ci-docker-${{ matrix.variant }}-${{ matrix.runner.arch }}
+          cache-from: type=gha,scope=ci-docker-all-${{ matrix.runner.arch }}
 
       - name: Export digest
         shell: bash
@@ -174,23 +176,19 @@ jobs:
           path: /tmp/digests
           retention-days: 1
 
-  merge-manifest:
-    name: Merge Multi-Arch Manifest [${{ matrix.variant }}]
+  merge-manifests:
+    name: Merge Multi-Arch Manifests
     needs: [build-and-push]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [stt, agent, tts, all]
     steps:
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests
-          pattern: digest-${{ matrix.variant }}-*
+          pattern: digest-*
           merge-multiple: true
 
       - name: Set up Buildx
@@ -203,10 +201,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push manifest list
+      - name: Push manifest lists
         shell: bash
-        env:
-          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           IMAGE_PREFIX="${REGISTRY}/${GITHUB_REPOSITORY,,}"
@@ -221,31 +217,33 @@ jobs:
             MINOR="${BASH_REMATCH[2]}"
           fi
 
-          if [[ "${VARIANT}" == "all" ]]; then
-            VARIANT_IMAGE="${IMAGE_PREFIX}"
-          else
-            VARIANT_IMAGE="${IMAGE_PREFIX}-${VARIANT}"
-          fi
-          TAGS=(-t "${VARIANT_IMAGE}:sha-${SHORT_SHA}")
-          if [[ "${IS_SEMVER_TAG}" == "true" ]]; then
-            TAGS+=(
-              -t "${VARIANT_IMAGE}:${GITHUB_REF_NAME}"
-              -t "${VARIANT_IMAGE}:v${MAJOR}.${MINOR}"
-              -t "${VARIANT_IMAGE}:latest"
-            )
-          fi
+          for VARIANT in stt agent tts all; do
+            if [[ "${VARIANT}" == "all" ]]; then
+              VARIANT_IMAGE="${IMAGE_PREFIX}"
+            else
+              VARIANT_IMAGE="${IMAGE_PREFIX}-${VARIANT}"
+            fi
+            TAGS=(-t "${VARIANT_IMAGE}:sha-${SHORT_SHA}")
+            if [[ "${IS_SEMVER_TAG}" == "true" ]]; then
+              TAGS+=(
+                -t "${VARIANT_IMAGE}:${GITHUB_REF_NAME}"
+                -t "${VARIANT_IMAGE}:v${MAJOR}.${MINOR}"
+                -t "${VARIANT_IMAGE}:latest"
+              )
+            fi
 
-          SOURCES=()
-          for f in "/tmp/digests/${VARIANT}"/*; do
-            SOURCES+=("${VARIANT_IMAGE}@sha256:$(basename "${f}")")
+            SOURCES=()
+            for f in "/tmp/digests/${VARIANT}"/*; do
+              SOURCES+=("${VARIANT_IMAGE}@sha256:$(basename "${f}")")
+            done
+
+            docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+            docker buildx imagetools inspect "${VARIANT_IMAGE}:sha-${SHORT_SHA}"
           done
-
-          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
-          docker buildx imagetools inspect "${VARIANT_IMAGE}:sha-${SHORT_SHA}"
 
   github-release:
     name: Publish GitHub Release
-    needs: [build-and-push, merge-manifest]
+    needs: [ha-integration-release, build-and-push, merge-manifests]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
