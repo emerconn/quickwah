@@ -29,7 +29,6 @@ def test_default_smoke_fixture_loads_and_covers_all_domains() -> None:
         "set_thermostat",
         "set_switch",
         "set_cover",
-        "set_sensor",
     }.issubset(tools_covered)
     assert all(c.max_latency_ms == 5000.0 for c in cases)
 

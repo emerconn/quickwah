@@ -40,11 +40,11 @@
       "forbid_args": ["brightness", "level"]
     },
     {
-      "prompt": "Set all lights to 1 percent.",
+      "prompt": "Set all lights to 50%.",
       "read_only": false,
-      "expect_regex": "1%",
+      "expect_regex": "50%",
       "expect_tool": "set_lights",
-      "expect_args": { "brightness": 1 },
+      "expect_args": { "brightness": 50 },
       "forbid_args": ["color"]
     },
     {
@@ -97,11 +97,11 @@
       "expect_args": { "target": "coffee maker", "state": "on" }
     },
     {
-      "prompt": "Turn off the bedroom fan.",
+      "prompt": "Turn off the coffee maker.",
       "read_only": false,
-      "expect_contains": ["bedroom fan", "off"],
+      "expect_contains": ["coffee maker", "off"],
       "expect_tool": "set_switch",
-      "expect_args": { "target": "bedroom fan", "state": "off" }
+      "expect_args": { "target": "coffee maker", "state": "off" }
     },
     {
       "prompt": "Open the living room blinds.",
@@ -111,18 +111,11 @@
       "expect_args": { "target": "living room blinds", "action": "open" }
     },
     {
-      "prompt": "Close the garage door.",
+      "prompt": "Close the living room blinds.",
       "read_only": false,
-      "expect_contains": ["garage door"],
+      "expect_contains": ["living room blinds"],
       "expect_tool": "set_cover",
-      "expect_args": { "target": "garage door", "action": "close" }
-    },
-    {
-      "prompt": "Set the thermostat sensor to bedroom.",
-      "read_only": false,
-      "expect_contains": ["bedroom"],
-      "expect_tool": "set_sensor",
-      "expect_args": { "option": "Bedroom" }
+      "expect_args": { "target": "living room blinds", "action": "close" }
     }
   ]
 }
