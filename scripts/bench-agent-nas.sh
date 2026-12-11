@@ -15,9 +15,10 @@
 # Optional env overrides:
 #   NAS_SSH           ssh destination, e.g. user@host (auto-resolved if unset)
 #   HOMELAB_DIR       path to local homelab repo      (default: ../homelab)
-#   BENCH_RUNS        measured runs per cell          (default: 5)
+#   BENCH_TIER        smoke (NAS default) or full     (default: smoke)
+#   BENCH_RUNS        measured runs per cell          (smoke: 3, full: 5)
 #   BENCH_WARMUP      warmup runs per cell            (default: 1)
-#   BENCH_DEPTHS      comma-separated ladder depths   (default: 2,4,8,12,16,20)
+#   BENCH_DEPTHS      comma-separated ladder depths   (smoke: 20, full: 12,16,20)
 #   BENCH_MAX_TOKENS  max generated tokens            (default: 128)
 #   SKIP_BUILD        set to 1 to reuse existing musl binary
 set -euo pipefail
@@ -48,9 +49,42 @@ if [[ -z "${NAS_SSH:-}" ]]; then
     exit 1
 fi
 
-RUNS="${BENCH_RUNS:-5}"
+TIER="${BENCH_TIER:-smoke}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tier)
+            TIER="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--tier smoke|full]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+case "$TIER" in
+    smoke)
+        DEFAULT_RUNS=3
+        DEFAULT_DEPTHS="20"
+        ;;
+    full)
+        DEFAULT_RUNS=5
+        DEFAULT_DEPTHS="12,16,20"
+        ;;
+    *)
+        echo "error: --tier must be 'smoke' or 'full' (got: $TIER)" >&2
+        exit 1
+        ;;
+esac
+
+RUNS="${BENCH_RUNS:-$DEFAULT_RUNS}"
 WARMUP="${BENCH_WARMUP:-1}"
-DEPTHS="${BENCH_DEPTHS:-2,4,8,12,16,20}"
+DEPTHS="${BENCH_DEPTHS:-$DEFAULT_DEPTHS}"
 MAX_TOKENS="${BENCH_MAX_TOKENS:-128}"
 SSH_OPTS=(-o BatchMode=yes -o LogLevel=ERROR)
 

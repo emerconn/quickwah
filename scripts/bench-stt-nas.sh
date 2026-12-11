@@ -15,10 +15,12 @@
 #   NAS_DOCKER        docker command on the NAS       (default: auto-detected)
 #   NAS_PROD_NAME     production container name       (default: quickwah)
 #   HOMELAB_DIR       path to local homelab repo      (default: ../homelab)
-#   BENCH_BURST_RUNS  measured burst runs per cell    (default: 5)
-#   BENCH_LIVE_RUNS   measured live runs per cell     (default: 3)
+#   BENCH_TIER        smoke (NAS default) or full     (default: smoke)
+#   BENCH_BURST_RUNS  measured burst runs per cell    (smoke: 3, full: 5)
+#   BENCH_LIVE_RUNS   measured live runs per cell     (smoke: 2, full: 3)
 #   BENCH_CHUNK_MS    audio chunk duration in ms      (default: 64)
-#   BENCH_LAYERS      space-separated decoder depths  (default: "8 6 4")
+#   BENCH_LAYERS      space-separated decoder depths  (smoke: "8", full: "8 6 4")
+#   BENCH_CLIPS       space-separated clips           (smoke: "jfk_short jfk", full: "silence jfk_short jfk")
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,12 +49,50 @@ if [[ -z "${NAS_SSH:-}" ]]; then
     exit 1
 fi
 
+TIER="${BENCH_TIER:-smoke}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tier)
+            TIER="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--tier smoke|full]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+case "$TIER" in
+    smoke)
+        DEFAULT_BURST_RUNS=3
+        DEFAULT_LIVE_RUNS=2
+        DEFAULT_LAYERS="8"
+        DEFAULT_CLIPS="jfk_short jfk"
+        ;;
+    full)
+        DEFAULT_BURST_RUNS=5
+        DEFAULT_LIVE_RUNS=3
+        DEFAULT_LAYERS="8 6 4"
+        DEFAULT_CLIPS="silence jfk_short jfk"
+        ;;
+    *)
+        echo "error: --tier must be 'smoke' or 'full' (got: $TIER)" >&2
+        exit 1
+        ;;
+esac
+
 NAS_DOCKER="${NAS_DOCKER:-sudo /usr/local/bin/docker}"
 PROD="${NAS_PROD_NAME:-quickwah}"
-BURST_RUNS="${BENCH_BURST_RUNS:-5}"
-LIVE_RUNS="${BENCH_LIVE_RUNS:-3}"
+BURST_RUNS="${BENCH_BURST_RUNS:-$DEFAULT_BURST_RUNS}"
+LIVE_RUNS="${BENCH_LIVE_RUNS:-$DEFAULT_LIVE_RUNS}"
 CHUNK_MS="${BENCH_CHUNK_MS:-64}"
-LAYERS="${BENCH_LAYERS:-8 6 4}"
+LAYERS="${BENCH_LAYERS:-$DEFAULT_LAYERS}"
+CLIPS="${BENCH_CLIPS:-$DEFAULT_CLIPS}"
 IMAGE="quickwah-bench:local"
 SSH_OPTS=(-o BatchMode=yes -o LogLevel=ERROR)
 
@@ -126,7 +166,7 @@ for L in $LAYERS; do
         "\$IMAGE" --stt-uri "tcp://127.0.0.1:\$PORT" >/dev/null
     python3 scripts/bench_client.py --wait-ready "\$PORT" --timeout 30
 
-    for clip in silence jfk_short jfk; do
+    for clip in $CLIPS; do
         wav="tests/fixtures/\$clip.wav"
         burst_out=\$(python3 scripts/bench_client.py "\$PORT" "\$wav" $BURST_RUNS burst --warmup 1 --chunk-ms $CHUNK_MS)
         live_out=\$(python3 scripts/bench_client.py "\$PORT" "\$wav" $LIVE_RUNS live --warmup 0 --chunk-ms $CHUNK_MS)

@@ -135,7 +135,7 @@ jobs:
           sast=false
           actions=false
 
-          if grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.config/nextest\.toml$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+          if grep -Eq '^(crates/|tests/fixtures/|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.config/nextest\.toml$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
             rust=true
           fi
 
@@ -289,6 +289,76 @@ jobs:
       - name: Run workspace doctests
         if: github.event_name != 'push' && github.event_name != 'schedule'
         run: cargo test --doc --workspace
+
+  model-regression:
+    name: Model Regression [rs / amd64]
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true' && github.event_name != 'push' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: nextest
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: model-regression-amd64
+      - name: Cache model weights
+        id: cache-models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: models
+          key: models-v1-b6e02f04-c9d915ec-b3bf0e13
+      - name: Download & verify model weights
+        if: steps.cache-models.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p models/kitten-tts
+
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o models/whistle.cact \
+            "https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact"
+          printf '%s  models/whistle.cact\n' \
+            "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb" | sha256sum -c -
+
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o models/needle3.cact \
+            "https://huggingface.co/Cactus-Compute/needle3/resolve/c95d25b4efa1e9601e785d92438e4ade0dbddbf8/needle3.cact"
+          printf '%s  models/needle3.cact\n' \
+            "c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38" | sha256sum -c -
+
+          tts_base="https://huggingface.co/KittenML/kitten-tts-2-pico/resolve/a5632deac7d92f6178db814d933eba746a97f2dc"
+          curl -fsSL --retry 3 --retry-delay 2 -o models/kitten-tts/config.json "${tts_base}/config.json"
+          curl -fsSL --retry 3 --retry-delay 2 -o models/kitten-tts/vocab.json "${tts_base}/vocab.json"
+          curl -fsSL --retry 3 --retry-delay 2 -o models/kitten-tts/voices_en.npz "${tts_base}/voices_en.npz"
+          curl -fsSL --retry 3 --retry-delay 2 -o models/kitten-tts/kitten_tts_2_pico_en.safetensors "${tts_base}/kitten_tts_2_pico_en.safetensors"
+          sha256sum -c - <<'SUMS'
+          1600abd72549d49eca909e12778e3562a7999f2aa90686072952f48a427a63b2  models/kitten-tts/config.json
+          f96ba7baac25095152c28d9d23bca33685cd7411aad802f9fb1c9a3d2b06d046  models/kitten-tts/vocab.json
+          48496124eef320b70ccf741d871e401889597d5e14e15e6b2116bdc6100f1a0c  models/kitten-tts/voices_en.npz
+          b3bf0e1381ad0642fc294ccdd8de13009452695571b648b3d30d265a6bcfd5d5  models/kitten-tts/kitten_tts_2_pico_en.safetensors
+          SUMS
+      - name: Run real-model regression suites
+        env:
+          QUICKWAH_AGENT_TEST_MODEL: ${{ github.workspace }}/models/needle3.cact
+          QUICKWAH_STT_TEST_MODEL: ${{ github.workspace }}/models/whistle.cact
+          QUICKWAH_TTS_TEST_MODEL_DIR: ${{ github.workspace }}/models/kitten-tts
+        run: |
+          set -euo pipefail
+          cargo nextest run --release --locked \
+            -p quickwah-agent --test real_model_reliability \
+            -p whistle-engine --test transcribe_parity \
+            -p tts-engine --test confirmation_regression
 
   image-amd64:
     name: Image [amd64]

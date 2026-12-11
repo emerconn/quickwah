@@ -1941,4 +1941,179 @@ Always answer concisely.";
         );
         assert_eq!(calls[0].arguments, serde_json::json!({"color": "green"}));
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn raw_tools_have_target_enums_controls_context_injection() {
+        use std::sync::Mutex;
+
+        struct CapturingBackend {
+            seen_system: Mutex<Option<String>>,
+        }
+        impl AgentBackend for CapturingBackend {
+            fn infer(
+                &self,
+                req: &InferenceRequest,
+            ) -> Result<crate::backend::InferenceResult, AgentError> {
+                *self.seen_system.lock().unwrap() = req.system.clone();
+                Ok(crate::backend::InferenceResult {
+                    raw_output: String::new(),
+                    parsed: needle_engine::ParsedResponse {
+                        thinking: None,
+                        text: Some("ok".to_owned()),
+                        tool_calls: Vec::new(),
+                        has_tool_call_block: false,
+                    },
+                    confidence: Some(1.0),
+                    prefix_cache_hit: false,
+                    prompt_tokens: 16,
+                    completion_tokens: 1,
+                })
+            }
+        }
+
+        // Empty tools -> false.
+        assert!(!raw_tools_have_target_enums(&[]));
+
+        // Plain string `area`/`target` without `enum` -> false.
+        let plain_tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "HassTurnOff",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "area": {"type": "string"},
+                        "name": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        assert!(!raw_tools_have_target_enums(&plain_tools));
+
+        // Explicit `area` enum within MAX_ENUM_ITEMS -> true.
+        let area_enum_tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "set_lights",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "area": {"type": "string", "enum": ["all", "kitchen", "bedroom"]}
+                    }
+                }
+            }
+        })];
+        assert!(raw_tools_have_target_enums(&area_enum_tools));
+
+        // Explicit `target` enum within MAX_ENUM_ITEMS (unwrapped shape too) -> true.
+        let target_enum_tools = vec![serde_json::json!({
+            "name": "get_state",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["thermostat", "weather"]}
+                }
+            }
+        })];
+        assert!(raw_tools_have_target_enums(&target_enum_tools));
+
+        // Oversized enum (> MAX_ENUM_ITEMS) -> false.
+        let oversized: Vec<String> = (0..=MAX_ENUM_ITEMS).map(|i| format!("area_{i}")).collect();
+        let oversized_tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "set_lights",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "area": {"type": "string", "enum": oversized}
+                    }
+                }
+            }
+        })];
+        assert!(!raw_tools_have_target_enums(&oversized_tools));
+
+        // Verify ConversationAgent skips `<context>` injection when target enums exist
+        // and injects `<context>` when they do not.
+        let reg = ha_client::HaRegistry::new(
+            vec![ha_client::HaEntity {
+                entity_id: "light.kitchen_ceiling".into(),
+                domain: "light".into(),
+                name: Some("Kitchen Ceiling".into()),
+                original_name: None,
+                friendly_name: Some("Kitchen Ceiling".into()),
+                area_id: Some("kitchen".into()),
+                aliases: Vec::new(),
+                state: Some("on".into()),
+            }],
+            vec![ha_client::HaArea {
+                area_id: "kitchen".into(),
+                name: "Kitchen".into(),
+                floor_id: None,
+                aliases: Vec::new(),
+            }],
+            Vec::new(),
+        );
+
+        // With target-enum tools -> `<context>` skipped.
+        let backend_enum = Arc::new(CapturingBackend {
+            seen_system: Mutex::new(None),
+        });
+        let agent_enum = ConversationAgent::new(
+            Arc::clone(&backend_enum) as Arc<dyn AgentBackend>,
+            AgentConfig::default(),
+        )
+        .with_ha_registry(Arc::new(ArcSwap::from_pointee(reg.clone())));
+        let req_enum: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "quickwah-agent",
+            "messages": [
+                {"role": "system", "content": "Control the smart home."},
+                {"role": "user", "content": "Turn kitchen lights on."}
+            ],
+            "tools": area_enum_tools
+        }))
+        .unwrap();
+        agent_enum.handle_chat_completion(&req_enum).unwrap();
+        let sys_enum = backend_enum
+            .seen_system
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            !sys_enum.contains("<context>"),
+            "expected <context> to be skipped for target-enum tools, got: {sys_enum:?}"
+        );
+
+        // With plain tools -> `<context>` injected.
+        let backend_plain = Arc::new(CapturingBackend {
+            seen_system: Mutex::new(None),
+        });
+        let agent_plain = ConversationAgent::new(
+            Arc::clone(&backend_plain) as Arc<dyn AgentBackend>,
+            AgentConfig::default(),
+        )
+        .with_ha_registry(Arc::new(ArcSwap::from_pointee(reg)));
+        let req_plain: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "quickwah-agent",
+            "messages": [
+                {"role": "system", "content": "Control the smart home."},
+                {"role": "user", "content": "Turn kitchen lights off."}
+            ],
+            "tools": plain_tools
+        }))
+        .unwrap();
+        agent_plain.handle_chat_completion(&req_plain).unwrap();
+        let sys_plain = backend_plain
+            .seen_system
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            sys_plain.contains("<context>"),
+            "expected <context> to be injected for plain tools, got: {sys_plain:?}"
+        );
+    }
 }

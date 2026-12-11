@@ -51,10 +51,11 @@ impl EnglishFrontend {
         Ok(Self { g2p, vocab })
     }
 
-    /// Convert English text to Misaki IPA phonemes.
+    /// Convert English text to Misaki IPA phonemes after lightweight spoken-symbol normalization.
     #[must_use]
     pub fn phonemize(&self, text: &str) -> String {
-        self.g2p.phonemize(text)
+        let normalized = normalize_tts_text(text);
+        self.g2p.phonemize(&normalized)
     }
 
     /// Convert text into one or more phoneme chunks (split on sentence boundaries,
@@ -104,6 +105,41 @@ impl EnglishFrontend {
     pub fn tokenize_phonemes(&self, phonemes: &str) -> Vec<usize> {
         tokenize_with_vocab(phonemes, &self.vocab)
     }
+}
+
+/// Lightweight spoken-symbol normalization for TTS inputs (e.g., `"34 °F"` -> `"34 degrees Fahrenheit"`).
+///
+/// Leaves ordinary prose untouched so `loqui-g2p` handles numbers, percentages, and contractions.
+#[must_use]
+pub fn normalize_tts_text(text: &str) -> String {
+    if !text.contains('°') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 24);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '°' {
+            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            match chars.peek().copied() {
+                Some('F' | 'f') => {
+                    chars.next();
+                    out.push_str("degrees Fahrenheit");
+                }
+                Some('C' | 'c') => {
+                    chars.next();
+                    out.push_str("degrees Celsius");
+                }
+                _ => {
+                    out.push_str("degrees");
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Pure function mapping IPA phoneme string -> `[0] + ids + [10, 0]`.

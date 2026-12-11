@@ -15,9 +15,15 @@
 # EXIT/INT/TERM trap.
 #
 # Usage:
-#   ./scripts/bench-e2e-nas.sh [--target desktop|nas|pi4] [--depths "4 8 12 16 20"]
-#                              [--runs 5] [--voice eleanor]
+#   ./scripts/bench-e2e-nas.sh [--target desktop|nas|pi4] [--tier full|smoke]
+#                              [--depths "12 16 20"] [--runs 5] [--voice eleanor]
 #                              [--skip-build] [--skip-standalone]
+#
+# Tiers (default: full on desktop, smoke on nas/pi4):
+#   full  - Agent (L=12/16/20 x cold/warm x compact ~300-tok & full ~650-tok),
+#           STT (silence/jfk_short/jfk + streaming configs), TTS (voices/lengths).
+#   smoke - Production defaults only (1 cold + 3 warm L=20 agent turns,
+#           1 short + 1 medium STT clip, 1 confirmation TTS line).
 #
 # Optional env overrides:
 #   NAS_SSH          ssh destination for NAS (auto-resolved from ~/.config/quickwah/nas.env or ../homelab)
@@ -26,10 +32,11 @@
 #   PI4_DOCKER       docker command on Pi 4  (default: docker)
 #   NAS_PROD_NAME    production container on NAS (default: quickwah)
 #   HOMELAB_DIR      path to local homelab repo  (default: ../homelab)
+#   BENCH_TIER       benchmark tier (full|smoke; default: full on desktop, smoke on nas/pi4)
 #   TTS_VOICE        voice name                  (default: eleanor)
-#   BENCH_RUNS       measured cached runs        (default: 5)
-#   BENCH_DEPTHS     space-separated L depths    (default: "4 8 12 16 20")
-#   BENCH_PROMPT     agent prompt preset         (default: ha_assist_multi)
+#   BENCH_RUNS       measured cached runs        (smoke: 3, full: 5)
+#   BENCH_DEPTHS     space-separated L depths    (smoke: "20", full: "12 16 20")
+#   BENCH_PROMPT     agent prompt preset         (default: quickwah_compact)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,9 +52,10 @@ if [[ -n "$git_common_dir" && -d "$git_common_dir" ]]; then
 fi
 
 TARGET="nas"
-DEPTHS="${BENCH_DEPTHS:-4 8 12 16 20}"
-RUNS="${BENCH_RUNS:-5}"
-PROMPT="${BENCH_PROMPT:-ha_assist_multi}"
+TIER="${BENCH_TIER:-}"
+DEPTHS="${BENCH_DEPTHS:-}"
+RUNS="${BENCH_RUNS:-}"
+PROMPT="${BENCH_PROMPT:-quickwah_compact}"
 TTS_VOICE="${TTS_VOICE:-eleanor}"
 SKIP_BUILD=0
 SKIP_STANDALONE=0
@@ -56,6 +64,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --target)
             TARGET="$2"
+            shift 2
+            ;;
+        --tier)
+            TIER="$2"
             shift 2
             ;;
         --depths)
@@ -83,7 +95,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,32p' "${BASH_SOURCE[0]}"
+            sed -n '2,40p' "${BASH_SOURCE[0]}"
             exit 0
             ;;
         *)
@@ -107,6 +119,30 @@ case "$TARGET" in
         exit 1
         ;;
 esac
+
+if [[ -z "$TIER" ]]; then
+    if [[ "$TARGET" == "desktop" ]]; then
+        TIER="full"
+    else
+        TIER="smoke"
+    fi
+fi
+
+case "$TIER" in
+    smoke)
+        DEPTHS="${DEPTHS:-20}"
+        RUNS="${RUNS:-3}"
+        ;;
+    full)
+        DEPTHS="${DEPTHS:-12 16 20}"
+        RUNS="${RUNS:-5}"
+        ;;
+    *)
+        echo "error: --tier must be 'full' or 'smoke' (got: $TIER)" >&2
+        exit 1
+        ;;
+esac
+echo ">> benchmark target=$TARGET tier=$TIER depths='$DEPTHS' runs=$RUNS" >&2
 
 # Locate sibling homelab directory for SSH target auto-resolution.
 HOMELAB="${HOMELAB_DIR:-$REPO/../homelab}"
@@ -212,6 +248,7 @@ STOP_PROD="$stop_prod"
 PROD="$prod_name"
 WORK_DIR="$work_dir"
 WAV="$wav_path"
+TIER="$TIER"
 TTS_VOICE="$TTS_VOICE"
 PROMPT="$PROMPT"
 RUNS="$RUNS"
@@ -310,7 +347,7 @@ if [[ "\$SKIP_STANDALONE" != "1" ]]; then
     echo "| Container | Startup (ms) | Metric | Median Latency (ms) | Idle/Peak RSS (MiB) | CPU-s / req |"
     echo "| --- | ---: | --- | ---: | ---: | ---: |"
 
-    # 1a. quickwah-stt (L=8)
+    # 1a. quickwah-stt (L=8) — smoke: jfk_short + jfk; full: silence + jfk_short + jfk
     \$D rm -f qw-bench-stt >/dev/null 2>&1 || true
     \$D run -d --name qw-bench-stt --network host \
         -e QUICKWAH_STT_LANGUAGE=en \
@@ -319,39 +356,60 @@ if [[ "\$SKIP_STANDALONE" != "1" ]]; then
         "\$IMG_STT" >/dev/null
     ready_ms="\$(python3 scripts/bench_e2e_client.py wait-wyoming "\$STT_PORT" --timeout 30 | python3 -c 'import json,sys; print(json.load(sys.stdin)["ready_ms"])')"
     idle_mem="\$(container_mem_mib qw-bench-stt | cut -d/ -f1)"
-    cpu0="\$(container_cpu_s qw-bench-stt)"
-    stt_burst="\$(python3 scripts/bench_e2e_client.py stt "\$STT_PORT" "\$WAV" "\$RUNS" burst --warmup 1)"
-    cpu1="\$(container_cpu_s qw-bench-stt)"
-    stt_live="\$(python3 scripts/bench_e2e_client.py stt "\$STT_PORT" "\$WAV" 3 live --warmup 0)"
-    peak_mem="\$(container_mem_mib qw-bench-stt | cut -d/ -f2)"
-    burst_ms="\$(printf '%s' "\$stt_burst" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')"
-    live_ms="\$(printf '%s' "\$stt_live" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')"
-    cpu_per="\$(awk -v a="\$cpu0" -v b="\$cpu1" -v n="\$((RUNS + 1))" 'BEGIN { printf "%.2f", (b - a) / n }')"
-    echo "   standalone stt burst: \$stt_burst" >&2
-    echo "   standalone stt live:  \$stt_live" >&2
-    echo "| \\\`quickwah-stt\\\` (L=8) | \$ready_ms | jfk_short.wav burst / live | \${burst_ms} / \${live_ms} | \${idle_mem} / \${peak_mem} | \$cpu_per |"
+    stt_clips="jfk_short jfk"
+    stt_chunks="64"
+    if [[ "\$TIER" == "full" ]]; then
+        stt_clips="silence jfk_short jfk"
+        stt_chunks="64 128"
+    fi
+    for clip in \$stt_clips; do
+        clip_wav="\$WORK_DIR/tests/fixtures/\${clip}.wav"
+        for chunk_ms in \$stt_chunks; do
+            cpu0="\$(container_cpu_s qw-bench-stt)"
+            stt_burst="\$(python3 scripts/bench_e2e_client.py stt "\$STT_PORT" "\$clip_wav" "\$RUNS" burst --warmup 1 --chunk-ms "\$chunk_ms")"
+            cpu1="\$(container_cpu_s qw-bench-stt)"
+            stt_live="\$(python3 scripts/bench_e2e_client.py stt "\$STT_PORT" "\$clip_wav" 2 live --warmup 0 --chunk-ms "\$chunk_ms")"
+            peak_mem="\$(container_mem_mib qw-bench-stt | cut -d/ -f2)"
+            burst_ms="\$(printf '%s' "\$stt_burst" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')"
+            live_ms="\$(printf '%s' "\$stt_live" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')"
+            cpu_per="\$(awk -v a="\$cpu0" -v b="\$cpu1" -v n="\$((RUNS + 1))" 'BEGIN { printf "%.2f", (b - a) / n }')"
+            echo "   standalone stt \${clip}.wav (\${chunk_ms}ms) burst: \$stt_burst" >&2
+            echo "   standalone stt \${clip}.wav (\${chunk_ms}ms) live:  \$stt_live" >&2
+            echo "| \\\`quickwah-stt\\\` (L=8) | \$ready_ms | \${clip}.wav (\${chunk_ms}ms) burst / live | \${burst_ms} / \${live_ms} | \${idle_mem} / \${peak_mem} | \$cpu_per |"
+        done
+    done
     \$D rm -f qw-bench-stt >/dev/null
 
-    # 1b. quickwah-agent (L=12)
-    \$D rm -f qw-bench-agent >/dev/null 2>&1 || true
-    \$D run -d --name qw-bench-agent --network host \
-        -e QUICKWAH_AGENT_BIND="127.0.0.1:\$AGENT_PORT" \
-        -e QUICKWAH_AGENT_DEPTH=12 \
-        "\$IMG_AGENT" >/dev/null
-    ready_ms="\$(python3 scripts/bench_e2e_client.py wait-http "\$AGENT_PORT" --path /healthz --timeout 30 | python3 -c 'import json,sys; print(json.load(sys.stdin)["ready_ms"])')"
-    idle_mem="\$(container_mem_mib qw-bench-agent | cut -d/ -f1)"
-    cpu0="\$(container_cpu_s qw-bench-agent)"
-    agent_out="\$(python3 scripts/bench_e2e_client.py agent "\$AGENT_PORT" "\$RUNS" --prompt "\$PROMPT" --cold-runs 1)"
-    cpu1="\$(container_cpu_s qw-bench-agent)"
-    peak_mem="\$(container_mem_mib qw-bench-agent | cut -d/ -f2)"
-    cold_ms="\$(printf '%s' "\$agent_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cold_median_ms"])')"
-    cached_ms="\$(printf '%s' "\$agent_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cached_median_ms"])')"
-    cpu_per="\$(awk -v a="\$cpu0" -v b="\$cpu1" -v n="\$((RUNS + 2))" 'BEGIN { printf "%.2f", (b - a) / n }')"
-    echo "   standalone agent L=12: \$agent_out" >&2
-    echo "| \\\`quickwah-agent\\\` (L=12) | \$ready_ms | \$PROMPT cold / cached | \${cold_ms} / \${cached_ms} | \${idle_mem} / \${peak_mem} | \$cpu_per |"
-    \$D rm -f qw-bench-agent >/dev/null
+    # 1b. quickwah-agent — smoke: L=20 quickwah_compact; full: L=12/16/20 x compact & full prompts
+    agent_depths="20"
+    agent_prompts="quickwah_compact"
+    if [[ "\$TIER" == "full" ]]; then
+        agent_depths="\$DEPTHS"
+        agent_prompts="quickwah_compact ha_assist_multi"
+    fi
+    for aL in \$agent_depths; do
+        \$D rm -f qw-bench-agent >/dev/null 2>&1 || true
+        \$D run -d --name qw-bench-agent --network host \
+            -e QUICKWAH_AGENT_BIND="127.0.0.1:\$AGENT_PORT" \
+            -e QUICKWAH_AGENT_DEPTH="\$aL" \
+            "\$IMG_AGENT" >/dev/null
+        ready_ms="\$(python3 scripts/bench_e2e_client.py wait-http "\$AGENT_PORT" --path /healthz --timeout 30 | python3 -c 'import json,sys; print(json.load(sys.stdin)["ready_ms"])')"
+        idle_mem="\$(container_mem_mib qw-bench-agent | cut -d/ -f1)"
+        for ap in \$agent_prompts; do
+            cpu0="\$(container_cpu_s qw-bench-agent)"
+            agent_out="\$(python3 scripts/bench_e2e_client.py agent "\$AGENT_PORT" "\$RUNS" --prompt "\$ap" --cold-runs 1)"
+            cpu1="\$(container_cpu_s qw-bench-agent)"
+            peak_mem="\$(container_mem_mib qw-bench-agent | cut -d/ -f2)"
+            cold_ms="\$(printf '%s' "\$agent_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cold_median_ms"])')"
+            cached_ms="\$(printf '%s' "\$agent_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cached_median_ms"])')"
+            cpu_per="\$(awk -v a="\$cpu0" -v b="\$cpu1" -v n="\$((RUNS + 2))" 'BEGIN { printf "%.2f", (b - a) / n }')"
+            echo "   standalone agent L=\$aL \$ap: \$agent_out" >&2
+            echo "| \\\`quickwah-agent\\\` (L=\$aL) | \$ready_ms | \$ap cold / cached | \${cold_ms} / \${cached_ms} | \${idle_mem} / \${peak_mem} | \$cpu_per |"
+        done
+        \$D rm -f qw-bench-agent >/dev/null
+    done
 
-    # 1c. quickwah-tts (KittenTTS 2 Pico)
+    # 1c. quickwah-tts (KittenTTS 2 Pico) — smoke: 1 confirmation line; full: voices x lengths
     \$D rm -f qw-bench-tts >/dev/null 2>&1 || true
     \$D run -d --name qw-bench-tts --network host \
         -e QUICKWAH_TTS_URI="tcp://127.0.0.1:\$TTS_PORT" \
@@ -359,16 +417,30 @@ if [[ "\$SKIP_STANDALONE" != "1" ]]; then
         "\$IMG_TTS" >/dev/null
     ready_ms="\$(python3 scripts/bench_e2e_client.py wait-wyoming "\$TTS_PORT" --timeout 60 | python3 -c 'import json,sys; print(json.load(sys.stdin)["ready_ms"])')"
     idle_mem="\$(container_mem_mib qw-bench-tts | cut -d/ -f1)"
-    cpu0="\$(container_cpu_s qw-bench-tts)"
-    tts_out="\$(python3 scripts/bench_e2e_client.py tts "\$TTS_PORT" "\$RUNS" --warmup 1 --voice "\$TTS_VOICE")"
-    cpu1="\$(container_cpu_s qw-bench-tts)"
-    peak_mem="\$(container_mem_mib qw-bench-tts | cut -d/ -f2)"
-    tts_ms="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')"
-    tts_ttfa_ms="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["first_chunk_median_ms"])')"
-    tts_rtf="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_rtf"])')"
-    cpu_per="\$(awk -v a="\$cpu0" -v b="\$cpu1" -v n="\$((RUNS + 1))" 'BEGIN { printf "%.2f", (b - a) / n }')"
-    echo "   standalone tts: \$tts_out" >&2
-    echo "| \\\`quickwah-tts\\\` (Pico) | \$ready_ms | reply TTFA / total (RTF \$tts_rtf) | \${tts_ttfa_ms} / \${tts_ms} | \${idle_mem} / \${peak_mem} | \$cpu_per |"
+    tts_voices="\$TTS_VOICE"
+    tts_phrases=("Set all lights to 1%.")
+    if [[ "\$TIER" == "full" ]]; then
+        tts_voices="\$TTS_VOICE jasper"
+        tts_phrases=(
+            "Set all lights to 1%."
+            "Outside is 34 °F and clear night."
+            "Timer set for fifteen minutes. I will let you know when it finishes."
+        )
+    fi
+    for tv in \$tts_voices; do
+        for tp in "\${tts_phrases[@]}"; do
+            cpu0="\$(container_cpu_s qw-bench-tts)"
+            tts_out="\$(python3 scripts/bench_e2e_client.py tts "\$TTS_PORT" "\$RUNS" --warmup 1 --voice "\$tv" --text "\$tp")"
+            cpu1="\$(container_cpu_s qw-bench-tts)"
+            peak_mem="\$(container_mem_mib qw-bench-tts | cut -d/ -f2)"
+            tts_ms="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_ms"])')"
+            tts_ttfa_ms="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["first_chunk_median_ms"])')"
+            tts_rtf="\$(printf '%s' "\$tts_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["median_rtf"])')"
+            cpu_per="\$(awk -v a="\$cpu0" -v b="\$cpu1" -v n="\$((RUNS + 1))" 'BEGIN { printf "%.2f", (b - a) / n }')"
+            echo "   standalone tts (\$tv): \$tts_out" >&2
+            echo "| \\\`quickwah-tts\\\` (\$tv) | \$ready_ms | TTFA / total (RTF \$tts_rtf) | \${tts_ttfa_ms} / \${tts_ms} | \${idle_mem} / \${peak_mem} | \$cpu_per |"
+        done
+    done
     \$D rm -f qw-bench-tts >/dev/null
     echo ""
 fi
@@ -455,8 +527,8 @@ else
     docker save "$IMG_STT" "$IMG_AGENT" "$IMG_TTS" "$IMG_ALL" \
         | ssh "${SSH_OPTS[@]}" "$REMOTE_SSH" "$REMOTE_DOCKER load" >&2
 
-    echo ">> uploading benchmark client & fixture onto $TARGET" >&2
-    tar -cf - tests/fixtures/jfk_short.wav scripts/bench_e2e_client.py \
+    echo ">> uploading benchmark client & fixtures onto $TARGET" >&2
+    tar -cf - tests/fixtures/silence.wav tests/fixtures/jfk_short.wav tests/fixtures/jfk.wav scripts/bench_e2e_client.py \
         | ssh "${SSH_OPTS[@]}" "$REMOTE_SSH" \
         'rm -rf ~/quickwah-e2e-bench && mkdir -p ~/quickwah-e2e-bench && tar -xf - -C ~/quickwah-e2e-bench'
 

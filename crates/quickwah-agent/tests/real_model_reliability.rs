@@ -919,13 +919,8 @@ fn ha_2026_12_prefixed_24_tools_repro() {
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
 
-#[test]
 #[allow(clippy::too_many_lines)]
-fn quickwah_custom_llm_api_6_tools_l20() {
-    let Some(path) = resolve_model_path() else {
-        return;
-    };
-    let model = Arc::new(NeedleModel::from_file(&path).unwrap());
+fn quickwah_custom_tools(hvac_modes: &[&str]) -> Vec<Value> {
     let light_targets = [
         "all",
         "bedroom",
@@ -949,7 +944,7 @@ fn quickwah_custom_llm_api_6_tools_l20() {
         "warm_white",
         "cool_white",
     ];
-    let tools = vec![
+    vec![
         ha_tool(
             "set_lights",
             "Turn lights on or off, or set their brightness (0-100) or color.",
@@ -973,7 +968,7 @@ fn quickwah_custom_llm_api_6_tools_l20() {
             "set_thermostat",
             "Set HVAC mode (heat, cool, auto, off) or target temperature in degrees.",
             &json!({
-                "mode": {"type": "string", "enum": ["off", "heat", "cool", "heat_cool"]},
+                "mode": {"type": "string", "enum": hvac_modes},
                 "temperature": {"type": "number", "minimum": 50, "maximum": 90}
             }),
             &[],
@@ -986,7 +981,27 @@ fn quickwah_custom_llm_api_6_tools_l20() {
             }),
             &["target"],
         ),
-    ];
+    ]
+}
+
+const QUICKWAH_API_SYSTEM_PROMPT: &str =
+    "You are a Home Assistant voice assistant.\nControl the smart home using the provided tools.";
+
+fn parse_first_call_args(resp: &quickwah_agent::ChatCompletionResponse) -> Option<(String, Value)> {
+    let calls = resp.choices[0].message.tool_calls.as_deref()?;
+    let first = calls.first()?;
+    let args: Value = serde_json::from_str(&first.function.arguments).ok()?;
+    Some((first.function.name.clone(), args))
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn quickwah_custom_llm_api_6_tools_l20() {
+    let Some(path) = resolve_model_path() else {
+        return;
+    };
+    let model = Arc::new(NeedleModel::from_file(&path).unwrap());
+    let tools = quickwah_custom_tools(&["off", "heat", "cool", "heat_cool"]);
 
     let backend = Arc::new(NeedleBackend::new(Arc::clone(&model), 4));
     let mut cfg = AgentConfig::default();
@@ -994,7 +1009,6 @@ fn quickwah_custom_llm_api_6_tools_l20() {
     cfg.max_tools = 6;
     let agent = ConversationAgent::new(backend, cfg);
 
-    let sys = "You are a Home Assistant voice assistant.\nControl the smart home using the provided tools.";
     let cases = [
         ("Set all lights to red.", "set_lights"),
         ("Set all lights to blue.", "set_lights"),
@@ -1026,7 +1040,7 @@ fn quickwah_custom_llm_api_6_tools_l20() {
         let req: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "quickwah-agent",
             "messages": [
-                {"role": "system", "content": sys},
+                {"role": "system", "content": QUICKWAH_API_SYSTEM_PROMPT},
                 {"role": "user", "content": utt}
             ],
             "tools": tools
@@ -1050,5 +1064,382 @@ fn quickwah_custom_llm_api_6_tools_l20() {
             failures.push(format!("{utt:?}: expected [{expected}], got {calls:?}"));
         }
     }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn quickwah_config_matrix_depths_think_budget_and_warm_cache() {
+    let Some(path) = resolve_model_path() else {
+        return;
+    };
+    let model = Arc::new(NeedleModel::from_file(&path).unwrap());
+    let tools = quickwah_custom_tools(&["off", "heat", "cool", "heat_cool"]);
+
+    // Config matrix: depth (L=20 default, L=16, L=12) x max_think_tokens (Some(0) vs Some(16)).
+    let configs: &[(usize, Option<usize>)] = &[
+        (20, None),
+        (20, Some(0)),
+        (20, Some(16)),
+        (16, Some(0)),
+        (16, Some(16)),
+        (12, Some(0)),
+        (12, Some(16)),
+    ];
+
+    // Alternating light -> thermostat -> query turns to verify warm prefix cache hits
+    // and ensure slots/tools never bleed across consecutive turns.
+    let turns: &[(&str, &str)] = &[
+        ("Set all lights to red.", "set_lights"),
+        ("Set thermostat to 68.", "set_thermostat"),
+        ("What is the weather?", "get_state"),
+        ("Turn kitchen lights off.", "set_lights"),
+    ];
+
+    let mut failures = Vec::new();
+    for &(depth, max_think_tokens) in configs {
+        let backend = Arc::new(NeedleBackend::new(Arc::clone(&model), 4));
+        let mut cfg = AgentConfig::default();
+        cfg.depth = depth;
+        cfg.max_think_tokens = max_think_tokens;
+        cfg.max_tools = 6;
+        let agent = ConversationAgent::new(Arc::clone(&backend) as Arc<dyn AgentBackend>, cfg);
+
+        for (idx, &(utt, expected_tool)) in turns.iter().enumerate() {
+            let req: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "quickwah-agent",
+                "messages": [
+                    {"role": "system", "content": QUICKWAH_API_SYSTEM_PROMPT},
+                    {"role": "user", "content": utt}
+                ],
+                "tools": tools
+            }))
+            .unwrap();
+            let resp = agent.handle_chat_completion(&req).unwrap();
+            let parsed = parse_first_call_args(&resp);
+            eprintln!(
+                "[matrix L={depth} think={max_think_tokens:?} turn={idx}] utt={utt:?} parsed={parsed:?}"
+            );
+            match parsed {
+                Some((ref name, ref args)) if name == expected_tool => {
+                    // Verify no slot bleed from previous turns.
+                    if expected_tool == "set_lights"
+                        && utt.contains("red")
+                        && max_think_tokens.is_none()
+                        && (args.get("brightness").is_some() || args.get("level").is_some())
+                    {
+                        failures.push(format!(
+                            "L={depth} think={max_think_tokens:?} {utt:?}: unexpected brightness/level in {args}"
+                        ));
+                    }
+                    if expected_tool == "set_thermostat" && args.get("color").is_some() {
+                        failures.push(format!(
+                            "L={depth} think={max_think_tokens:?} {utt:?}: color bled into thermostat call {args}"
+                        ));
+                    }
+                    if expected_tool == "set_lights"
+                        && utt.contains("off")
+                        && args.get("color").is_some()
+                    {
+                        failures.push(format!(
+                            "L={depth} think={max_think_tokens:?} {utt:?}: previous color bled into off call {args}"
+                        ));
+                    }
+                }
+                other => {
+                    failures.push(format!(
+                        "L={depth} think={max_think_tokens:?} {utt:?}: expected {expected_tool}, got {other:?}"
+                    ));
+                }
+            }
+        }
+
+        // First turn is cold (1 miss), remaining 3 turns must reuse the cached prefix (3 hits).
+        let stats = backend.prefix_cache_stats();
+        eprintln!(
+            "[matrix L={depth} think={max_think_tokens:?}] prefix_cache hits={} misses={}",
+            stats.hits, stats.misses
+        );
+        if stats.misses < 1 || stats.hits < 3 {
+            failures.push(format!(
+                "L={depth} think={max_think_tokens:?}: expected >=1 miss and >=3 warm hits, got {stats:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn quickwah_lights_thermostat_selectors_queries_and_stt_mishearings_l20() {
+    let Some(path) = resolve_model_path() else {
+        return;
+    };
+    let model = Arc::new(NeedleModel::from_file(&path).unwrap());
+    let tools = quickwah_custom_tools(&["off", "heat", "cool", "auto", "fan_only"]);
+
+    let backend = Arc::new(NeedleBackend::new(Arc::clone(&model), 4));
+    let mut cfg = AgentConfig::default();
+    cfg.depth = 20;
+    cfg.max_tools = 6;
+    let agent = ConversationAgent::new(Arc::clone(&backend) as Arc<dyn AgentBackend>, cfg);
+
+    let run = |utt: &str| {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "quickwah-agent",
+            "messages": [
+                {"role": "system", "content": QUICKWAH_API_SYSTEM_PROMPT},
+                {"role": "user", "content": utt}
+            ],
+            "tools": tools
+        }))
+        .unwrap();
+        agent.handle_chat_completion(&req).unwrap()
+    };
+
+    let mut failures = Vec::new();
+
+    // 1. Lights: color-only must not emit brightness/level.
+    for (utt, expected_color) in [
+        ("Set all lights to red.", "red"),
+        ("Kitchen lights red.", "red"),
+    ] {
+        let resp = run(utt);
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[lights color-only] {utt:?} => {parsed:?}");
+        match parsed {
+            Some((name, args)) if name == "set_lights" => {
+                if args.get("color").and_then(Value::as_str) != Some(expected_color) {
+                    failures.push(format!(
+                        "{utt:?}: expected color={expected_color}, got {args}"
+                    ));
+                }
+                if args.get("brightness").is_some() || args.get("level").is_some() {
+                    failures.push(format!(
+                        "{utt:?}: color-only emitted brightness/level: {args}"
+                    ));
+                }
+            }
+            other => failures.push(format!("{utt:?}: expected set_lights, got {other:?}")),
+        }
+    }
+
+    // 2. Lights: brightness-only must not emit color.
+    for (utt, expected_brightness) in [
+        ("Set all lights to 1 percent.", 1),
+        ("Set all lights to 50%.", 50),
+        ("Set all lights to 100%.", 100),
+    ] {
+        let resp = run(utt);
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[lights brightness-only] {utt:?} => {parsed:?}");
+        match parsed {
+            Some((name, args)) if name == "set_lights" => {
+                if args.get("brightness").and_then(Value::as_i64) != Some(expected_brightness) {
+                    failures.push(format!(
+                        "{utt:?}: expected brightness={expected_brightness}, got {args}"
+                    ));
+                }
+                if args.get("color").is_some() {
+                    failures.push(format!("{utt:?}: brightness-only emitted color: {args}"));
+                }
+            }
+            other => failures.push(format!("{utt:?}: expected set_lights, got {other:?}")),
+        }
+    }
+
+    // 3. Lights: combined color + brightness + area, and on/off.
+    {
+        let utt = "Set kitchen lights to blue at 20 percent.";
+        let resp = run(utt);
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[lights combined] {utt:?} => {parsed:?}");
+        match parsed {
+            Some((name, args)) if name == "set_lights" => {
+                if args.get("area").and_then(Value::as_str) != Some("kitchen")
+                    || args.get("color").and_then(Value::as_str) != Some("blue")
+                    || args.get("brightness").and_then(Value::as_i64) != Some(20)
+                {
+                    failures.push(format!(
+                        "{utt:?}: expected area=kitchen color=blue brightness=20, got {args}"
+                    ));
+                }
+            }
+            other => failures.push(format!("{utt:?}: expected set_lights, got {other:?}")),
+        }
+    }
+
+    // 4. Thermostat: HVAC modes (heat, cool, auto, off, fan_only), temp-only, mode+temp.
+    for (utt, expected_mode, expected_temp) in [
+        ("Set the thermostat to heat.", Some("heat"), None),
+        ("Set the thermostat to cool.", Some("cool"), None),
+        ("Set the thermostat to auto.", Some("auto"), None),
+        ("Set the thermostat to off.", Some("off"), None),
+        ("Set the thermostat to fan only.", Some("fan_only"), None),
+        ("Set thermostat to 68.", None, Some(68.0)),
+        (
+            "Set the thermostat to heat at 65 degrees.",
+            Some("heat"),
+            Some(65.0),
+        ),
+    ] {
+        let resp = run(utt);
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[thermostat] {utt:?} => {parsed:?}");
+        match parsed {
+            Some((name, args)) if name == "set_thermostat" => {
+                if let Some(m) = expected_mode {
+                    if args.get("mode").and_then(Value::as_str) != Some(m) {
+                        failures.push(format!("{utt:?}: expected mode={m}, got {args}"));
+                    }
+                }
+                if let Some(t) = expected_temp {
+                    let got_t = args.get("temperature").and_then(Value::as_f64);
+                    if got_t.is_none_or(|v| (v - t).abs() > 0.5) {
+                        failures.push(format!("{utt:?}: expected temperature={t}, got {args}"));
+                    }
+                }
+            }
+            other => failures.push(format!("{utt:?}: expected set_thermostat, got {other:?}")),
+        }
+    }
+
+    // 5. Dynamic selectors: must route to `set_sensor` and not collide with `set_thermostat`.
+    {
+        let (utt, expected_opt) = ("Set the thermostat sensor to bedroom.", "Bedroom");
+        let resp = run(utt);
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[selector] {utt:?} => {parsed:?}");
+        match parsed {
+            Some((name, args)) if name == "set_sensor" => {
+                if args.get("option").and_then(Value::as_str) != Some(expected_opt) {
+                    failures.push(format!(
+                        "{utt:?}: expected option={expected_opt}, got {args}"
+                    ));
+                }
+            }
+            other => failures.push(format!("{utt:?}: expected set_sensor, got {other:?}")),
+        }
+    }
+
+    // 5b. Multi-select fallback (`select_option`) routing.
+    {
+        let select_tools = vec![
+            quickwah_custom_tools(&["off", "heat", "cool", "auto", "fan_only"])
+                .into_iter()
+                .next()
+                .unwrap(),
+            ha_tool(
+                "select_option",
+                "Set Thermostat sensor, Away mode to one of: Living room, Bedroom, Home, Away.",
+                &json!({
+                    "option": {"type": "string", "enum": ["Living room", "Bedroom", "Home", "Away"]},
+                    "target": {"type": "string", "enum": ["thermostat sensor", "away mode"]}
+                }),
+                &["option", "target"],
+            ),
+        ];
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "quickwah-agent",
+            "messages": [
+                {"role": "system", "content": QUICKWAH_API_SYSTEM_PROMPT},
+                {"role": "user", "content": "Select Away for away mode."}
+            ],
+            "tools": select_tools
+        }))
+        .unwrap();
+        let resp = agent.handle_chat_completion(&req).unwrap();
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[select_option] \"Select Away for away mode.\" => {parsed:?}");
+        match parsed {
+            Some((name, args)) if name == "select_option" => {
+                if args.get("option").and_then(Value::as_str) != Some("Away") {
+                    failures.push(format!("select_option: expected option=Away, got {args}"));
+                }
+            }
+            other => failures.push(format!(
+                "select_option: expected select_option, got {other:?}"
+            )),
+        }
+    }
+
+    // 6. State & weather queries (`get_state`).
+    for (utt, expected_targets) in [
+        ("What is the thermostat set to?", &["thermostat"][..]),
+        ("What is the weather?", &["weather", "outside"][..]),
+        (
+            "What is the temperature outside?",
+            &["outside", "weather"][..],
+        ),
+        ("What is the status of the kitchen?", &["kitchen"][..]),
+    ] {
+        let resp = run(utt);
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[get_state] {utt:?} => {parsed:?}");
+        match parsed {
+            Some((name, args)) if name == "get_state" => {
+                let got = args.get("target").and_then(Value::as_str).unwrap_or("");
+                if !expected_targets.contains(&got) {
+                    failures.push(format!(
+                        "{utt:?}: expected target in {expected_targets:?}, got {args}"
+                    ));
+                }
+            }
+            other => failures.push(format!("{utt:?}: expected get_state, got {other:?}")),
+        }
+    }
+
+    // 7. Realistic Whistle STT mishearings.
+    for (utt, expected_tool) in [
+        ("Said all lights to blue.", "set_lights"),
+        ("Set the thermos that to 68.", "set_thermostat"),
+        ("What is the thermostat said to?", "get_state"),
+    ] {
+        let resp = run(utt);
+        let parsed = parse_first_call_args(&resp);
+        eprintln!("[stt-mishearing] {utt:?} => {parsed:?}");
+        match parsed {
+            Some((name, _)) if name == expected_tool => {}
+            other => failures.push(format!("{utt:?}: expected {expected_tool}, got {other:?}")),
+        }
+    }
+
+    // 8. Negative / out-of-scope prompts must not fire a random control tool.
+    let control_tools = [
+        "set_lights",
+        "set_thermostat",
+        "set_sensor",
+        "set_switch",
+        "set_cover",
+    ];
+    for utt in [
+        "Tell me a short joke about cats.",
+        "What is the capital of France?",
+    ] {
+        let resp = run(utt);
+        let tool_calls = resp.choices[0].message.tool_calls.as_deref().unwrap_or(&[]);
+        eprintln!(
+            "[out-of-scope] {utt:?} => finish={} calls={tool_calls:?} content={:?}",
+            resp.choices[0].finish_reason, resp.choices[0].message.content
+        );
+        if tool_calls
+            .iter()
+            .any(|c| control_tools.contains(&c.function.name.as_str()))
+        {
+            failures.push(format!(
+                "{utt:?}: out-of-scope prompt unexpectedly fired a control tool: {tool_calls:?}"
+            ));
+        }
+    }
+    {
+        let resp = run("What is the capital of France?");
+        let tool_calls = resp.choices[0].message.tool_calls.as_deref().unwrap_or(&[]);
+        if !tool_calls.is_empty() {
+            failures.push(format!(
+                "general knowledge question unexpectedly fired tools: {tool_calls:?}"
+            ));
+        }
+    }
+
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }

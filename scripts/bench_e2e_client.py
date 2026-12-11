@@ -131,12 +131,97 @@ HA_ASSIST_TOOLS = [
     },
 ]
 
+QUICKWAH_COMPACT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "set_lights",
+            "description": "Turn lights on or off, or set their brightness (0-100) or color.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["on", "off"]},
+                    "area": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "bedroom",
+                            "garage",
+                            "hallway",
+                            "kitchen",
+                            "living room",
+                            "office",
+                        ],
+                    },
+                    "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "color": {
+                        "type": "string",
+                        "enum": [
+                            "red",
+                            "green",
+                            "blue",
+                            "yellow",
+                            "orange",
+                            "purple",
+                            "pink",
+                            "cyan",
+                            "magenta",
+                            "white",
+                            "warm_white",
+                            "cool_white",
+                        ],
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_thermostat",
+            "description": "Set HVAC mode (heat, cool, auto, off) or target temperature in degrees.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["off", "heat", "cool", "auto", "fan_only"]},
+                    "temperature": {"type": "number", "minimum": 50, "maximum": 90},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_state",
+            "description": "Check the current status, temperature, or weather.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["thermostat", "weather", "outside", "kitchen", "bedroom"],
+                    }
+                },
+                "required": ["target"],
+            },
+        },
+    },
+]
+
 PROMPTS = {
     "kitchen_lights": {
         "system": "date: 2026-09-18 Fri 09:41",
         "tools": [SET_LIGHTS_TOOL],
         "utterance": "turn on the kitchen lights",
         "reply": "Turned on the kitchen lights.",
+    },
+    "quickwah_compact": {
+        "system": "You are a Home Assistant voice assistant.\nControl the smart home using the provided tools.",
+        "tools": QUICKWAH_COMPACT_TOOLS,
+        "utterance": "Set all lights to 1 percent.",
+        "reply": "Set all lights to 1%.",
     },
     "ha_assist_multi": {
         "system": "date: 2026-09-18 Fri 09:41",

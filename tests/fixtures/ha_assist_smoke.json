@@ -1,0 +1,121 @@
+{
+  "defaults": {
+    "max_latency_ms": 5000
+  },
+  "cases": [
+    {
+      "prompt": "What is the thermostat set to?",
+      "read_only": true,
+      "expect_regex": "(thermostat|degrees|heat|cool|off|auto)",
+      "expect_tool": "get_state",
+      "expect_args": { "target": "thermostat" }
+    },
+    {
+      "prompt": "What is the weather?",
+      "read_only": true,
+      "expect_regex": "(outside|weather|degrees|°|clear|cloud|rain|sun|snow|wind)",
+      "expect_tool": "get_state",
+      "expect_args": { "target": "weather" }
+    },
+    {
+      "prompt": "What is the temperature outside?",
+      "read_only": true,
+      "expect_regex": "(outside|degrees|°)",
+      "expect_tool": "get_state",
+      "expect_args": { "target": "outside" }
+    },
+    {
+      "prompt": "What is the status of the kitchen?",
+      "read_only": true,
+      "expect_contains": ["kitchen"],
+      "expect_tool": "get_state",
+      "expect_args": { "target": "kitchen" }
+    },
+    {
+      "prompt": "Set all lights to red.",
+      "read_only": false,
+      "expect_contains": ["lights", "red"],
+      "expect_tool": "set_lights",
+      "expect_args": { "color": "red" },
+      "forbid_args": ["brightness", "level"]
+    },
+    {
+      "prompt": "Set all lights to 50%.",
+      "read_only": false,
+      "expect_regex": "50%",
+      "expect_tool": "set_lights",
+      "expect_args": { "brightness": 50 },
+      "forbid_args": ["color"]
+    },
+    {
+      "prompt": "Set kitchen lights to blue at 20 percent.",
+      "read_only": false,
+      "expect_contains": ["kitchen", "blue", "20%"],
+      "expect_tool": "set_lights",
+      "expect_args": { "area": "kitchen", "color": "blue", "brightness": 20 }
+    },
+    {
+      "prompt": "Turn bedroom lights off.",
+      "read_only": false,
+      "expect_contains": ["bedroom", "off"],
+      "expect_tool": "set_lights",
+      "expect_args": { "area": "bedroom", "action": "off" }
+    },
+    {
+      "prompt": "Set thermostat to 68.",
+      "read_only": false,
+      "expect_contains": ["68"],
+      "expect_tool": "set_thermostat",
+      "expect_args": { "temperature": 68 }
+    },
+    {
+      "prompt": "Set the thermostat to heat.",
+      "read_only": false,
+      "expect_contains": ["heat"],
+      "expect_tool": "set_thermostat",
+      "expect_args": { "mode": "heat" }
+    },
+    {
+      "prompt": "Set the thermostat to cool.",
+      "read_only": false,
+      "expect_contains": ["cool"],
+      "expect_tool": "set_thermostat",
+      "expect_args": { "mode": "cool" }
+    },
+    {
+      "prompt": "Set the thermostat to fan only.",
+      "read_only": false,
+      "expect_contains": ["fan only"],
+      "expect_tool": "set_thermostat",
+      "expect_args": { "mode": "fan_only" }
+    },
+    {
+      "prompt": "Switch on the coffee maker.",
+      "read_only": false,
+      "expect_contains": ["coffee maker", "on"],
+      "expect_tool": "set_switch",
+      "expect_args": { "target": "coffee maker", "state": "on" }
+    },
+    {
+      "prompt": "Switch off the coffee maker.",
+      "read_only": false,
+      "expect_contains": ["coffee maker", "off"],
+      "expect_tool": "set_switch",
+      "expect_args": { "target": "coffee maker", "state": "off" }
+    },
+    {
+      "prompt": "Open living room blinds.",
+      "read_only": false,
+      "expect_contains": ["living room blinds"],
+      "expect_tool": "set_cover",
+      "expect_args": { "target": "living room blinds", "action": "open" }
+    },
+    {
+      "prompt": "Close the living room blinds.",
+      "read_only": false,
+      "expect_contains": ["living room blinds"],
+      "expect_tool": "set_cover",
+      "expect_args": { "target": "living room blinds", "action": "close" }
+    }
+  ]
+}

@@ -188,3 +188,11 @@ runs:
         print(f"Smoke test failed ({variant}): {last_err}", file=sys.stderr)
         sys.exit(1)
         PY
+
+        if [[ "${VARIANT}" == "all" || "${VARIANT}" == "agent" ]]; then
+          python3 scripts/test_ha_assist.py \
+            --dry-run \
+            --no-ha-schemas \
+            --agent-url http://127.0.0.1:8080 \
+            --assertions tests/fixtures/ha_assist_smoke.json
+        fi
