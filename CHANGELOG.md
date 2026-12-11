@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.17.1](https://github.com/emerconn/quickwah/compare/v0.17.0...v0.17.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **ha:** prevent select tool prefix collisions and contradictory light turn-off ([#277](https://github.com/emerconn/quickwah/issues/277)) ([a86fd09](https://github.com/emerconn/quickwah/commit/a86fd095b3b988df038ff7ccea0f6b214df1c714))
+* **scripts:** resolve all open Opengrep code scanning alerts ([#282](https://github.com/emerconn/quickwah/issues/282)) ([c0948ca](https://github.com/emerconn/quickwah/commit/c0948cabbc4ad614c8ea249cebc69e836beeae58))
+* **scripts:** resolve Opengrep code scanning alerts ([c0948ca](https://github.com/emerconn/quickwah/commit/c0948cabbc4ad614c8ea249cebc69e836beeae58))
+
+
+### CI
+
+* consolidate workflows, speed up PR builds, and optimize caching ([#278](https://github.com/emerconn/quickwah/issues/278)) ([11936da](https://github.com/emerconn/quickwah/commit/11936da4c2c2cdef9151092e5af20b37bb8d689a))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#280](https://github.com/emerconn/quickwah/issues/280)) ([4bd2c36](https://github.com/emerconn/quickwah/commit/4bd2c362c75cd44a930f0cd068e87291abbf8a19))
+* **deps:** update github actions ([#279](https://github.com/emerconn/quickwah/issues/279)) ([71e1a40](https://github.com/emerconn/quickwah/commit/71e1a409bbcdce53501620f712d6d5ae793da51f))
+
+
+### Tests
+
+* add config-matrix regression suites and tiered benchmarks ([#283](https://github.com/emerconn/quickwah/issues/283)) ([0a5fe21](https://github.com/emerconn/quickwah/commit/0a5fe219f7524c89e20d2f5bb3e977dbc8ab2515))
+
 ## [0.17.0](https://github.com/emerconn/quickwah/compare/v0.16.0...v0.17.0) (2026-12-09)
 
 
