@@ -90,21 +90,21 @@
       "expect_args": { "mode": "fan_only" }
     },
     {
-      "prompt": "Turn on the coffee maker.",
+      "prompt": "Switch on the coffee maker.",
       "read_only": false,
       "expect_contains": ["coffee maker", "on"],
       "expect_tool": "set_switch",
       "expect_args": { "target": "coffee maker", "state": "on" }
     },
     {
-      "prompt": "Turn off the coffee maker.",
+      "prompt": "Switch off the coffee maker.",
       "read_only": false,
       "expect_contains": ["coffee maker", "off"],
       "expect_tool": "set_switch",
       "expect_args": { "target": "coffee maker", "state": "off" }
     },
     {
-      "prompt": "Open the living room blinds.",
+      "prompt": "Open living room blinds.",
       "read_only": false,
       "expect_contains": ["living room blinds"],
       "expect_tool": "set_cover",
