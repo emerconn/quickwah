@@ -623,6 +623,7 @@ name = "needle-engine"
 version = "0.17.0"
 dependencies = [
  "cact-core",
+ "fancy-regex",
  "rayon",
  "serde",
  "serde_json",

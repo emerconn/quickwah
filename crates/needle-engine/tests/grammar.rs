@@ -907,6 +907,7 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: Some(first),
+                min_call_token_prob: None,
             };
         }
         generated.push(first);
@@ -921,6 +922,7 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: None,
+                min_call_token_prob: None,
             };
         }
         let logits = decode_step(model, &active_layers, cache, first, true, ws)
@@ -953,6 +955,7 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: Some(next_token),
+                min_call_token_prob: None,
             };
         }
         generated.push(next_token);
@@ -970,12 +973,14 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: Some(TOOL_CALL_CLOSE_ID),
+                min_call_token_prob: None,
             };
         }
         if generated.len() >= opts.max_new_tokens {
             return GenerateOutput {
                 tokens: generated,
                 stop_token: None,
+                min_call_token_prob: None,
             };
         }
         let logits = decode_step(model, &active_layers, cache, next_token, true, ws)

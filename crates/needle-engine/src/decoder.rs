@@ -90,12 +90,15 @@ impl Default for GenerateOptions {
 }
 
 /// Result of greedy autoregressive generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GenerateOutput {
     /// Generated token IDs (excluding any terminating stop token).
     pub tokens: Vec<u32>,
     /// The stop token that terminated generation, if generation stopped before `max_new_tokens`.
     pub stop_token: Option<u32>,
+    /// Minimum grammar-masked softmax probability observed across non-forced token choices
+    /// inside `<tool_call>...</tool_call>`, or `None` if no non-forced choice occurred.
+    pub min_call_token_prob: Option<f32>,
 }
 
 /// Reusable scratch buffers for batched prompt prefill.
@@ -1272,6 +1275,7 @@ pub fn generate_greedy(
         return Ok(GenerateOutput {
             tokens: Vec::new(),
             stop_token: None,
+            min_call_token_prob: None,
         });
     }
 
@@ -1303,6 +1307,7 @@ pub fn generate_greedy(
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: Some(first),
+                min_call_token_prob: None,
             });
         }
         generated.push(first);
@@ -1317,6 +1322,7 @@ pub fn generate_greedy(
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: None,
+                min_call_token_prob: None,
             });
         }
         if in_think && opts.max_think_tokens.is_some_and(|cap| think_tokens >= cap) {
@@ -1337,6 +1343,7 @@ pub fn generate_greedy(
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: Some(next_token),
+                min_call_token_prob: None,
             });
         }
         generated.push(next_token);
@@ -1351,6 +1358,7 @@ pub fn generate_greedy(
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: None,
+                min_call_token_prob: None,
             });
         }
         let seg = &generated[segment_start..];
@@ -1365,6 +1373,7 @@ pub fn generate_greedy(
             return Ok(GenerateOutput {
                 tokens: generated,
                 stop_token: opts.stop_tokens.first().copied(),
+                min_call_token_prob: None,
             });
         } else {
             let logits = decode_step(model, &active_layers, cache, next_token, true, ws)?
