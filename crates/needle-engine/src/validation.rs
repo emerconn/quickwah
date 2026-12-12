@@ -389,21 +389,27 @@ pub fn validate_and_ground_calls(
 
                     if !is_required && !has_default {
                         if is_location_prop(&prop_name) {
-                            let evidenced_in_query = enum_value_evidenced(&query_norm, emitted);
+                            let is_room_prop = matches!(
+                                prop_name.as_str(),
+                                "area" | "room" | "location" | "floor" | "zone"
+                            );
+                            let is_wildcard = matches!(
+                                emitted.to_ascii_lowercase().as_str(),
+                                "all" | "everywhere"
+                            );
+                            let wildcard_evidenced = is_room_prop
+                                && is_wildcard
+                                && ["all", "every", "everywhere", "whole"]
+                                    .iter()
+                                    .any(|w| contains_whole_phrase_raw(&query_norm, w));
+                            let evidenced_in_query =
+                                wildcard_evidenced || enum_value_evidenced(&query_norm, emitted);
                             let evidenced_in_sys = system_location
                                 .as_deref()
                                 .is_some_and(|loc| enum_value_evidenced(loc, emitted));
                             if !evidenced_in_query && !evidenced_in_sys {
                                 ungrounded.push(format!("{}.{prop_name}", call.name));
-                                let is_room_prop = matches!(
-                                    prop_name.as_str(),
-                                    "area" | "room" | "location" | "floor" | "zone"
-                                );
-                                let is_wildcard = matches!(
-                                    emitted.to_ascii_lowercase().as_str(),
-                                    "all" | "everywhere"
-                                );
-                                if !opts.triggered && is_room_prop && !is_wildcard {
+                                if !opts.triggered && is_room_prop {
                                     withhold_call = true;
                                 } else {
                                     keys_to_drop.push(prop_name.clone());
