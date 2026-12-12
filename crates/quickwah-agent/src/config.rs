@@ -6,10 +6,11 @@ use needle_engine::MAX_LAYERS;
 
 /// Default maximum number of active tools kept in a Needle 3 prompt.
 ///
-/// Kept at `6` so realistic Home Assistant Assist tool schemas plus compact entity/area context
-/// stay comfortably inside Needle 3's 1,024-token sliding window with high accuracy at both
-/// reduced (`L=12`) and full (`L=20`) ladder depths (`docs/NEEDLE_SPEC.md` §3.3, §5.2).
-pub const DEFAULT_MAX_TOOLS: usize = 6;
+/// Set to `16` so compact 6–15 tool catalogs (`custom_components/quickwah` and Cactus's 14-tool
+/// Smart Home sandbox) stay at 100% `PrefixKvCache` hit rate with zero extra `embed()` passes,
+/// while bloated built-in HA Assist payloads are still shortlisted by byte budget in
+/// `ConversationAgent::shortlist_request_tools`.
+pub const DEFAULT_MAX_TOOLS: usize = 16;
 
 /// Hard upper bound on active tools in a Needle 3 prompt.
 pub const HARD_MAX_TOOLS: usize = 24;

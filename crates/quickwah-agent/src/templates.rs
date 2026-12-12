@@ -139,6 +139,7 @@ pub fn resolve_tool_followup(calls: &[ExecutedToolCall]) -> FollowupResolution {
 
 /// Formats a fast templated confirmation for a single executed action tool call.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn format_action_confirmation(call: &ExecutedToolCall) -> String {
     if let Some(err_msg) = extract_error_message(call) {
         return err_msg;
@@ -164,6 +165,7 @@ pub fn format_action_confirmation(call: &ExecutedToolCall) -> String {
         "hasslightset" | "hass_light_set" | "set_lights" => {
             format_light_set(&call.arguments, target.as_deref())
         }
+        "adjust_lights" => format_adjust_lights(&call.arguments, target.as_deref()),
         "hassclimatesettemperature" | "hass_climate_set_temperature" | "set_temperature" => {
             let temp = call.arguments.get("temperature").and_then(value_as_display);
             match (target, temp) {
@@ -173,6 +175,37 @@ pub fn format_action_confirmation(call: &ExecutedToolCall) -> String {
                 (None, None) => "Updated the temperature.".to_owned(),
             }
         }
+        "set_thermostat_mode" => {
+            if let Some(mode) = call
+                .arguments
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("Set the thermostat to {mode}.")
+            } else {
+                "Updated the thermostat mode.".to_owned()
+            }
+        }
+        "adjust_thermostat" => format_adjust_thermostat(&call.arguments),
+        "set_lock" => format_set_lock(&call.arguments, target.as_deref()),
+        "run_scene" => {
+            if let Some(scene) = call
+                .arguments
+                .get("scene")
+                .or_else(|| call.arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("Activated {} scene.", with_the(scene))
+            } else {
+                "Activated the scene.".to_owned()
+            }
+        }
+        "control_media" => format_control_media(&call.arguments, target.as_deref()),
+        "control_vacuum" => format_control_vacuum(&call.arguments),
         "hasssetvolume" | "hass_set_volume" | "set_volume" => {
             let vol = call
                 .arguments
@@ -430,8 +463,8 @@ pub fn looks_like_raw_json_or_markup(text: &str) -> bool {
     trimmed.starts_with("{\"") || trimmed.starts_with("[{\"")
 }
 
-/// Safe spoken fallback when a query tool's model follow-up pass produces empty output or echoes
-/// raw JSON/tool markup.
+/// Safe spoken fallback when a query tool's output is unstructured or multi-line (e.g.
+/// `GetLiveContext`) so raw JSON/tool markup is never spoken verbatim to TTS.
 #[must_use]
 pub fn safe_query_followup_fallback(calls: &[ExecutedToolCall]) -> String {
     for call in calls {
@@ -440,6 +473,11 @@ pub fn safe_query_followup_fallback(calls: &[ExecutedToolCall]) -> String {
         }
         if let Some(reply) = format_query_reply(call) {
             return reply;
+        }
+    }
+    for call in calls {
+        if let Some(summary) = summarize_live_context_result(call) {
+            return summary;
         }
     }
     for call in calls {
@@ -457,6 +495,60 @@ pub fn safe_query_followup_fallback(calls: &[ExecutedToolCall]) -> String {
         }
     }
     "Sorry, I couldn't summarize that information.".to_owned()
+}
+
+/// Summarizes up to 5 bulleted `- <name>: <state>` lines from a multi-line `GetLiveContext`
+/// `result` payload into concise spoken sentences.
+fn summarize_live_context_result(call: &ExecutedToolCall) -> Option<String> {
+    let text = call
+        .result_json
+        .as_ref()
+        .and_then(|json| {
+            json.get("result")
+                .or_else(|| json.get("data").and_then(|d| d.get("result")))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or(call.result_raw.as_str());
+
+    if !text.contains('\n') {
+        return None;
+    }
+
+    let mut sentences = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(entry) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        let Some((lhs, rhs)) = entry.split_once(':') else {
+            continue;
+        };
+        let subject = lhs.trim();
+        let state = rhs.trim();
+        if subject.is_empty()
+            || state.is_empty()
+            || matches!(
+                subject.to_ascii_lowercase().as_str(),
+                "names" | "domain" | "areas" | "aliases" | "description"
+            )
+        {
+            continue;
+        }
+        let clean_subject = subject
+            .split_once('.')
+            .map_or(subject, |(_, entity_part)| entity_part)
+            .replace('_', " ");
+        sentences.push(format!("{clean_subject} is {state}."));
+        if sentences.len() >= 5 {
+            break;
+        }
+    }
+
+    if sentences.is_empty() {
+        None
+    } else {
+        Some(sentences.join(" "))
+    }
 }
 
 fn format_light_set(args: &Value, target: Option<&str>) -> String {
@@ -499,6 +591,116 @@ fn format_light_set(args: &Value, target: Option<&str>) -> String {
         (None, Some(c), _) => format!("Set {subject} to {c}."),
         (None, None, Some(ct)) => format!("Set {subject} color temperature to {ct}."),
         (None, None, None) => format!("Updated {subject}."),
+    }
+}
+
+fn format_adjust_lights(args: &Value, target: Option<&str>) -> String {
+    let area_lights = args
+        .get("area")
+        .or_else(|| args.get("area_name"))
+        .or_else(|| args.get("room"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|a| format!("the {a} lights"));
+    let subject = area_lights.as_deref().or(target).unwrap_or("the lights");
+    let dir = args
+        .get("direction")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match dir.as_deref() {
+        Some("brighten" | "brighter" | "up" | "increase") => format!("Brightened {subject}."),
+        Some("dim" | "dimmer" | "down" | "decrease") => format!("Dimmed {subject}."),
+        _ => format!("Adjusted {subject}."),
+    }
+}
+
+fn format_adjust_thermostat(args: &Value) -> String {
+    let dir = args
+        .get("direction")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let delta = args
+        .get("delta")
+        .or_else(|| args.get("step"))
+        .or_else(|| args.get("degrees"))
+        .and_then(value_as_display);
+    match (dir.as_deref(), delta) {
+        (Some("warmer" | "up" | "increase"), Some(d)) => {
+            format!("Turned the thermostat up by {d} degrees.")
+        }
+        (Some("warmer" | "up" | "increase"), None) => "Turned the thermostat up.".to_owned(),
+        (Some("cooler" | "down" | "decrease"), Some(d)) => {
+            format!("Turned the thermostat down by {d} degrees.")
+        }
+        (Some("cooler" | "down" | "decrease"), None) => "Turned the thermostat down.".to_owned(),
+        _ => "Adjusted the thermostat.".to_owned(),
+    }
+}
+
+fn format_set_lock(args: &Value, target: Option<&str>) -> String {
+    let door = args
+        .get("door")
+        .or_else(|| args.get("target"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(with_the);
+    let subject = door.as_deref().or(target).unwrap_or("the door");
+    let state = args
+        .get("state")
+        .or_else(|| args.get("action"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match state.as_deref() {
+        Some("lock" | "locked") => format!("Locked {subject}."),
+        Some("unlock" | "unlocked") => format!("Unlocked {subject}."),
+        _ => format!("Updated {subject}."),
+    }
+}
+
+fn format_control_media(args: &Value, target: Option<&str>) -> String {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match action.as_deref() {
+        Some("play" | "resume") => match target {
+            Some(t) => format!("Resumed {t}."),
+            None => "Resumed playback.".to_owned(),
+        },
+        Some("pause") => match target {
+            Some(t) => format!("Paused {t}."),
+            None => "Paused playback.".to_owned(),
+        },
+        Some("stop") => match target {
+            Some(t) => format!("Stopped {t}."),
+            None => "Stopped playback.".to_owned(),
+        },
+        Some("next") => "Skipped to the next track.".to_owned(),
+        Some("previous") => "Went back to the previous track.".to_owned(),
+        Some("mute") => "Muted playback.".to_owned(),
+        Some("unmute") => "Unmuted playback.".to_owned(),
+        Some("louder" | "volume_up" | "volume up") => "Turned the volume up.".to_owned(),
+        Some("quieter" | "volume_down" | "volume down") => "Turned the volume down.".to_owned(),
+        _ => "Updated media playback.".to_owned(),
+    }
+}
+
+fn format_control_vacuum(args: &Value) -> String {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match action.as_deref() {
+        Some("start" | "clean") => "Started the vacuum.".to_owned(),
+        Some("stop") => "Stopped the vacuum.".to_owned(),
+        Some("pause") => "Paused the vacuum.".to_owned(),
+        Some("dock" | "return" | "return_to_base" | "return to base") => {
+            "Sending the vacuum back to its dock.".to_owned()
+        }
+        Some("locate") => "Locating the vacuum.".to_owned(),
+        _ => "Updated the vacuum.".to_owned(),
     }
 }
 
@@ -941,7 +1143,73 @@ mod tests {
         };
         let fallback = safe_query_followup_fallback(&[live_ctx]);
         assert!(!looks_like_raw_json_or_markup(&fallback));
-        assert_eq!(fallback, "Sorry, I couldn't summarize that information.");
+        assert_eq!(fallback, "kitchen is on.");
+
+        let unstructured_blob = ExecutedToolCall {
+            name: "HassGetState".to_owned(),
+            arguments: json!({}),
+            result_raw: r#"{"custom_blob":[1,2,3]}"#.to_owned(),
+            result_json: Some(json!({"custom_blob": [1, 2, 3]})),
+        };
+        assert_eq!(
+            safe_query_followup_fallback(&[unstructured_blob]),
+            "Sorry, I couldn't summarize that information."
+        );
+    }
+
+    #[test]
+    fn fast_confirmation_covers_cactus_parity_action_tools() {
+        let cases = [
+            (
+                "adjust_lights",
+                json!({"area": "kitchen", "direction": "dimmer"}),
+                "Dimmed the kitchen lights.",
+            ),
+            (
+                "set_thermostat_mode",
+                json!({"mode": "heat"}),
+                "Set the thermostat to heat.",
+            ),
+            (
+                "adjust_thermostat",
+                json!({"direction": "warmer", "delta": 2}),
+                "Turned the thermostat up by 2 degrees.",
+            ),
+            (
+                "set_lock",
+                json!({"door": "front door", "state": "lock"}),
+                "Locked the front door.",
+            ),
+            (
+                "run_scene",
+                json!({"scene": "movie night"}),
+                "Activated the movie night scene.",
+            ),
+            (
+                "control_media",
+                json!({"action": "pause"}),
+                "Paused playback.",
+            ),
+            (
+                "control_vacuum",
+                json!({"action": "dock"}),
+                "Sending the vacuum back to its dock.",
+            ),
+        ];
+
+        for (name, args, expected) in cases {
+            let call = ExecutedToolCall {
+                name: name.to_owned(),
+                arguments: args,
+                result_raw: r#"{"success":true}"#.to_owned(),
+                result_json: Some(json!({"success": true})),
+            };
+            assert_eq!(
+                resolve_tool_followup(&[call]),
+                FollowupResolution::FastConfirmation(expected.to_owned()),
+                "mismatch for {name}"
+            );
+        }
     }
 
     #[test]

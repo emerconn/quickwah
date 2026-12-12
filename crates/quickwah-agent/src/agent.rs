@@ -16,7 +16,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use ha_client::HaRegistry;
 
-use needle_engine::prompt::{NormalizedTools, format_tool_result_turn_raw, to_snake_case};
+use needle_engine::prompt::{NormalizedTools, to_snake_case};
 use needle_engine::{format_first_user_turn, format_prefix, normalize_openai_tools};
 use serde_json::Value;
 use tracing::{debug, info};
@@ -24,7 +24,9 @@ use tracing::{debug, info};
 use crate::AgentError;
 use crate::backend::{AgentBackend, InferenceRequest, PrefixKey};
 use crate::config::AgentConfig;
-use crate::gating::{ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, evaluate_confidence};
+use crate::gating::{
+    ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, evaluate_confidence_with_trigger,
+};
 use crate::openai::{
     ChatCompletionRequest, ChatCompletionResponse, ChatMessage, FunctionCallOutput, ToolCallOutput,
     Usage,
@@ -33,8 +35,7 @@ use crate::shortlist::{
     EntitySummary, HybridShortlister, ShortlistConfig, ToolShortlister, extract_tool_search_text,
 };
 use crate::templates::{
-    ExecutedToolCall, FollowupResolution, looks_like_raw_json_or_markup, resolve_tool_followup,
-    safe_query_followup_fallback,
+    ExecutedToolCall, FollowupResolution, resolve_tool_followup, safe_query_followup_fallback,
 };
 
 /// Maximum cached tool search-text embeddings retained in [`ConversationAgent`].
@@ -119,7 +120,11 @@ impl ConversationAgent {
 
         // 1. Check if this is a post-tool-execution follow-up turn (`role: "tool"` at the tail).
         if let Some(executed) = extract_trailing_tool_results(&req.messages) {
-            return self.handle_tool_followup(req, &executed, completion_id, model_name);
+            return Ok(Self::handle_tool_followup(
+                &executed,
+                completion_id,
+                model_name,
+            ));
         }
 
         // 2. Empty tool list `[]` or `tool_choice: "none"` -> refusal / no matching tool call.
@@ -138,45 +143,25 @@ impl ConversationAgent {
     }
 
     fn handle_tool_followup(
-        &self,
-        req: &ChatCompletionRequest,
         executed: &[ExecutedToolCall],
         completion_id: String,
         model_name: String,
-    ) -> Result<ChatCompletionResponse, AgentError> {
-        match resolve_tool_followup(executed) {
-            FollowupResolution::FastConfirmation(reply) => {
-                info!(
-                    tool_count = executed.len(),
-                    kind = "fast_confirmation",
-                    reply = %reply,
-                    "completed agent tool follow-up"
-                );
-                Ok(ChatCompletionResponse::text_reply(
-                    completion_id,
-                    model_name,
-                    reply,
-                    Usage::default(),
-                ))
-            }
-            FollowupResolution::NaturalQueryReply(reply) => {
-                info!(
-                    tool_count = executed.len(),
-                    kind = "natural_query_reply",
-                    reply = %reply,
-                    "completed agent tool follow-up"
-                );
-                Ok(ChatCompletionResponse::text_reply(
-                    completion_id,
-                    model_name,
-                    reply,
-                    Usage::default(),
-                ))
-            }
-            FollowupResolution::NeedsModelReply => {
-                self.run_tool_result_model_pass(req, executed, completion_id, model_name)
-            }
-        }
+    ) -> ChatCompletionResponse {
+        let (kind, reply) = match resolve_tool_followup(executed) {
+            FollowupResolution::FastConfirmation(reply) => ("fast_confirmation", reply),
+            FollowupResolution::NaturalQueryReply(reply) => ("natural_query_reply", reply),
+            FollowupResolution::NeedsModelReply => (
+                "deterministic_fallback",
+                safe_query_followup_fallback(executed),
+            ),
+        };
+        info!(
+            tool_count = executed.len(),
+            kind,
+            reply = %reply,
+            "completed agent tool follow-up"
+        );
+        ChatCompletionResponse::text_reply(completion_id, model_name, reply, Usage::default())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -230,8 +215,12 @@ impl ConversationAgent {
         if let Some(dyn_ctx) = dynamic_context.filter(|_| utterance_needs_clock(&utterance)) {
             match system {
                 Some(ref mut sys) => {
-                    sys.push('\n');
-                    sys.push_str(dyn_ctx);
+                    if !sys.contains('\n') && !sys.contains("<context>") {
+                        *sys = format!("{dyn_ctx}; {sys}");
+                    } else {
+                        sys.push('\n');
+                        sys.push_str(dyn_ctx);
+                    }
                 }
                 None => system = Some(dyn_ctx.to_owned()),
             }
@@ -284,6 +273,8 @@ impl ConversationAgent {
         let infer_req = InferenceRequest {
             system,
             normalized_tools: normalized.tools,
+            triggers: normalized.triggers,
+            utterance: utterance.clone(),
             prefix_key,
             prefix_text,
             turn_suffix,
@@ -372,8 +363,13 @@ impl ConversationAgent {
         );
         dedupe_tool_calls(&mut restored_calls);
 
-        // 9. Apply confidence_head sigmoid gating (act / confirm / refuse).
-        match evaluate_confidence(result.confidence, self.config.confidence, &restored_calls) {
+        // 9. Apply confidence_head sigmoid gating (act / confirm / refuse) with trigger bypass.
+        match evaluate_confidence_with_trigger(
+            result.confidence,
+            self.config.confidence,
+            &restored_calls,
+            result.triggered,
+        ) {
             ConfidenceDecision::Act => {
                 let mut openai_calls = Vec::with_capacity(restored_calls.len());
                 let mut logged_calls = Vec::with_capacity(restored_calls.len());
@@ -422,9 +418,18 @@ impl ConversationAgent {
         utterance: &str,
     ) -> Result<Vec<Value>, AgentError> {
         let cap = self.config.effective_max_tools();
-        if raw_tools.len() <= cap {
+        let oversized_payload =
+            raw_tools.len() > 6 && estimated_raw_tools_json_bytes(raw_tools) > 4800;
+        if raw_tools.len() <= cap && !oversized_payload {
             return Ok(raw_tools.to_vec());
         }
+        let target_cap = if oversized_payload
+            && (raw_tools.len() <= cap || self.config.max_tools == crate::config::DEFAULT_MAX_TOOLS)
+        {
+            cap.min(6)
+        } else {
+            cap
+        };
 
         let query_embedding = self.backend.embed(utterance, self.config.depth)?;
         let tool_embeddings = if query_embedding.is_some() {
@@ -447,7 +452,7 @@ impl ConversationAgent {
         };
 
         let shortlist_cfg = ShortlistConfig {
-            max_items: cap,
+            max_items: target_cap,
             ..ShortlistConfig::default()
         };
         let indices = self.shortlister.shortlist_tools(
@@ -458,122 +463,6 @@ impl ConversationAgent {
             &shortlist_cfg,
         );
         Ok(indices.into_iter().map(|i| raw_tools[i].clone()).collect())
-    }
-
-    fn run_tool_result_model_pass(
-        &self,
-        req: &ChatCompletionRequest,
-        executed: &[ExecutedToolCall],
-        completion_id: String,
-        model_name: String,
-    ) -> Result<ChatCompletionResponse, AgentError> {
-        let turn_start = Instant::now();
-        let has_entities = self.ha_registry.as_ref().map_or_else(
-            || !self.entities.is_empty(),
-            |reg| !reg.load().entity_summaries_slice().is_empty(),
-        );
-        let raw_system = extract_system_prompt(&req.messages);
-        let normalized_system = raw_system
-            .as_deref()
-            .map(|s| normalize_system_prompt(s, has_entities));
-        let system = normalized_system
-            .as_ref()
-            .and_then(|ns| ns.static_system.clone());
-        let dynamic_context = normalized_system
-            .as_ref()
-            .and_then(|ns| ns.dynamic_context.as_deref());
-        let raw_tools = req.tools.as_deref().unwrap_or(&[]);
-        let utterance = extract_latest_user_utterance(&req.messages);
-        // Keep only the executed tool schema(s) in the follow-up summarization prompt so large
-        // query results (e.g. `GetLiveContext` across 30+ entities) stay well inside Needle 3's
-        // 1,024-token sliding window instead of spending ~600 tokens on unrelated tool schemas.
-        let executed_names: Vec<&str> = executed.iter().map(|c| c.name.as_str()).collect();
-        let active_tools: Vec<Value> = raw_tools
-            .iter()
-            .filter(|t| {
-                let inner = if t.get("type").and_then(Value::as_str) == Some("function") {
-                    t.get("function").unwrap_or(t)
-                } else {
-                    t
-                };
-                inner
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| executed_names.contains(&n))
-            })
-            .cloned()
-            .collect();
-        let mut normalized = normalize_openai_tools(&active_tools)?;
-        simplify_ha_tool_names(&mut normalized);
-        compact_normalized_tools(&mut normalized.tools);
-        let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
-        let prefix_key = PrefixKey::compute(&prefix_text, self.config.depth);
-
-        let mut turn_suffix = String::new();
-        if let Some(dyn_ctx) = dynamic_context {
-            turn_suffix.push('\n');
-            turn_suffix.push_str(dyn_ctx);
-        }
-        if let Some(ref utt) = utterance {
-            turn_suffix.push_str(&format_first_user_turn(utt));
-        }
-        for call in executed {
-            let truncated = truncate_for_followup(&call.result_raw, MAX_FOLLOWUP_TOOL_RESULT_CHARS);
-            turn_suffix.push_str(&format_tool_result_turn_raw(truncated));
-        }
-
-        let infer_req = InferenceRequest {
-            system,
-            normalized_tools: normalized.tools,
-            prefix_key,
-            prefix_text,
-            turn_suffix,
-            depth: self.config.depth,
-            max_new_tokens: req
-                .requested_max_tokens()
-                .unwrap_or(self.config.max_new_tokens)
-                .min(512),
-            max_think_tokens: self.config.max_think_tokens,
-            use_grammar: false,
-            compute_confidence: false,
-        };
-
-        let result = self.backend.infer(&infer_req)?;
-        let usage = Usage::new(result.prompt_tokens, result.completion_tokens);
-
-        info!(
-            prompt_tokens = result.prompt_tokens,
-            completion_tokens = result.completion_tokens,
-            prefix_cache_hit = result.prefix_cache_hit,
-            tool_count = executed.len(),
-            depth = self.config.depth,
-            elapsed_ms = format_args!("{:.1}", turn_start.elapsed().as_secs_f64() * 1000.0),
-            "completed agent tool follow-up model pass"
-        );
-        let reply = result
-            .parsed
-            .text
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty() && !looks_like_raw_json_or_markup(t))
-            .map_or_else(
-                || {
-                    debug!(
-                        raw_output = %result.raw_output,
-                        parsed_text = ?result.parsed.text,
-                        "tool follow-up model output was empty or raw JSON; using safe spoken fallback"
-                    );
-                    safe_query_followup_fallback(executed)
-                },
-                str::to_owned,
-            );
-
-        Ok(ChatCompletionResponse::text_reply(
-            completion_id,
-            model_name,
-            reply,
-            usage,
-        ))
     }
 
     fn cached_tool_embed(&self, text: &str, depth: usize) -> Result<Option<Vec<f32>>, AgentError> {
@@ -619,34 +508,28 @@ fn extract_system_prompt(messages: &[ChatMessage]) -> Option<String> {
     }
 }
 
-/// Concise static system prompt used when replacing Home Assistant's verbose Assist
-/// boilerplate so prompts stay well inside Needle 3's 1,024-token sliding window.
-const COMPACT_HA_SYSTEM_PROMPT: &str = "You are a Home Assistant voice assistant. Call the matching tool to control devices or query state.";
-
 /// Maximum characters kept for a tool's top-level `description` after compaction.
-const MAX_TOOL_DESCRIPTION_CHARS: usize = 160;
+const MAX_TOOL_DESCRIPTION_CHARS: usize = 220;
+
+/// Maximum characters kept for a parameter's `description` after compaction.
+const MAX_PARAM_DESCRIPTION_CHARS: usize = 120;
 
 /// Maximum `enum` entries retained on a parameter schema before dropping the list to a plain type.
 const MAX_ENUM_ITEMS: usize = 12;
 
-/// Noisy JSON Schema metadata keys stripped during tool schema compaction.
-const COMPACT_STRIP_SCHEMA_KEYS: &[&str] = &[
-    "default",
-    "examples",
-    "format",
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "minLength",
-    "maxLength",
-    "minItems",
-    "maxItems",
-    "pattern",
-    "uniqueItems",
-    "readOnly",
-    "writeOnly",
-];
+/// Noisy/untrained `OpenAPI` metadata keys stripped during tool schema compaction.
+///
+/// Needle 3 relies on parameter `description`, `default`, `minimum`, `maximum`, `exclusiveMinimum`,
+/// `exclusiveMaximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `pattern`, `format`, and
+/// `uniqueItems` for bounded grammar compilation and argument grounding, so those are preserved.
+const COMPACT_STRIP_SCHEMA_KEYS: &[&str] = &["examples", "readOnly", "writeOnly"];
+
+fn estimated_raw_tools_json_bytes(raw_tools: &[Value]) -> usize {
+    raw_tools
+        .iter()
+        .map(|tool| serde_json::to_string(tool).map_or(0, |s| s.len()))
+        .sum()
+}
 
 /// Strips redundant Home Assistant `<domain>__` prefixes from standard `Hass*` intent tools
 /// (e.g. `intent__HassTurnOff` -> `hass_turn_off`, `climate__HassClimateSetTemperature` ->
@@ -693,7 +576,13 @@ fn simplify_ha_tool_names(normalized: &mut NormalizedTools) {
             .tool_names
             .insert(short_snake.clone(), orig_name);
         if let Some(props) = normalized.aliases.property_names.remove(&old_snake) {
-            normalized.aliases.property_names.insert(short_snake, props);
+            normalized
+                .aliases
+                .property_names
+                .insert(short_snake.clone(), props);
+        }
+        if let Some(patterns) = normalized.triggers.remove(&old_snake) {
+            normalized.triggers.insert(short_snake, patterns);
         }
     }
 }
@@ -743,7 +632,9 @@ fn compact_schema_value(schema: &mut Value, is_root: bool) {
         obj.remove(key);
     }
     if !is_root {
-        obj.remove("description");
+        if let Some(Value::String(desc)) = obj.get_mut("description") {
+            truncate_description(desc, MAX_PARAM_DESCRIPTION_CHARS);
+        }
     }
     if let Some(Value::Array(items)) = obj.get("enum") {
         if items.len() > MAX_ENUM_ITEMS {
@@ -774,18 +665,19 @@ struct NormalizedSystemPrompt {
     dynamic_context: Option<String>,
 }
 
-/// Normalizes a system prompt so dynamic Home Assistant fields do not bust `PrefixKey`:
+/// Normalizes a system prompt into Cactus `key: value` facts so dynamic Home Assistant fields
+/// do not bust `PrefixKey` and prose boilerplate never wastes tokens inside Needle 3's window:
 ///
-/// - Lines starting with `Current time is `, `The current time is `, `Today's date is `,
-///   or `Current date is ` (case-insensitive) are moved into `dynamic_context` (placed in
-///   `turn_suffix` instead of the cached prefix).
-/// - When `strip_entity_catalog` is `true` (a live HA entity registry is available),
-///   Home Assistant's multi-paragraph Assist boilerplate and full `Static Context:`,
-///   `Live Context:`, and `Available Devices:` catalog blocks are replaced with a compact
-///   static prompt so `quickwah-agent` can inject its own compact shortlisted `<context>`
-///   in `turn_suffix`.
+/// - HA clock lines (`Current time is ...`, `Today's date is ...`, etc.) are parsed into a
+///   Cactus-formatted `date: YYYY-MM-DD <Weekday> HH:MM` dynamic fact (injected only when
+///   `utterance_needs_clock` is true).
+/// - `Current room: <room>` and `location: <room>` are normalized to `location: <room>`.
+/// - HA boilerplate prose (`"You are a voice assistant..."`, `"Control the smart home..."`, etc.)
+///   is stripped; when `strip_entity_catalog` is `true`, `Static Context:` / `Live Context:` /
+///   `Available Devices:` blocks are also stripped.
+/// - When no facts or preserved catalog lines remain, `static_system` becomes `None`.
 fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedSystemPrompt {
-    let mut static_lines: Vec<&str> = Vec::new();
+    let mut static_lines: Vec<String> = Vec::new();
     let mut dynamic_lines: Vec<&str> = Vec::new();
     let mut skipping_catalog = false;
     let mut in_code_fence = false;
@@ -797,9 +689,22 @@ fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedS
 
     for line in raw.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !is_ha_boilerplate && !skipping_catalog && !static_lines.is_empty() {
+                static_lines.push(String::new());
+            }
+            continue;
+        }
 
         if is_dynamic_clock_line(trimmed) {
             dynamic_lines.push(trimmed);
+            continue;
+        }
+
+        if let Some(loc_fact) = extract_location_fact(trimmed) {
+            if !static_lines.contains(&loc_fact) {
+                static_lines.push(loc_fact);
+            }
             continue;
         }
 
@@ -827,11 +732,27 @@ fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedS
             continue;
         }
 
-        static_lines.push(line);
+        if is_ha_prose_boilerplate_line(trimmed) {
+            continue;
+        }
+
+        static_lines.push(line.to_owned());
     }
 
-    let static_system = if is_ha_boilerplate {
-        Some(COMPACT_HA_SYSTEM_PROMPT.to_owned())
+    while static_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        static_lines.pop();
+    }
+
+    let static_system = if static_lines.is_empty() {
+        None
+    } else if static_lines.iter().all(|l| is_fact_line(l.trim())) {
+        Some(
+            static_lines
+                .iter()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     } else {
         let static_joined = static_lines.join("\n");
         let static_trimmed = static_joined.trim();
@@ -842,15 +763,125 @@ fn normalize_system_prompt(raw: &str, strip_entity_catalog: bool) -> NormalizedS
         }
     };
 
-    let dynamic_context = if dynamic_lines.is_empty() {
-        None
-    } else {
-        Some(dynamic_lines.join("\n"))
-    };
+    let dynamic_context = format_dynamic_clock_facts(&dynamic_lines);
 
     NormalizedSystemPrompt {
         static_system,
         dynamic_context,
+    }
+}
+
+fn extract_location_fact(trimmed: &str) -> Option<String> {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["current room:", "location:"] {
+        if lower.starts_with(prefix) {
+            let val = trimmed[prefix.len()..].trim().trim_end_matches('.');
+            if !val.is_empty() {
+                return Some(format!("location: {val}"));
+            }
+        }
+    }
+    None
+}
+
+fn is_ha_prose_boilerplate_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("you are a voice assistant")
+        || lower.starts_with("you are a home assistant voice assistant")
+        || lower.starts_with("you are equipped to answer")
+        || lower.starts_with("you are not equipped")
+        || lower.starts_with("control the smart home")
+        || lower.starts_with("answer in plain text")
+        || lower.starts_with("keep it simple")
+        || lower.starts_with("always answer concisely")
+        || lower.starts_with("call the matching tool")
+        || lower.starts_with("only use the provided tools")
+}
+
+fn is_fact_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() || is_entity_catalog_header(trimmed) || trimmed.starts_with("- ") {
+        return false;
+    }
+    let Some((key, val)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let key = key.trim();
+    let val = val.trim();
+    !key.is_empty()
+        && !val.is_empty()
+        && key.len() <= 24
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b' ')
+}
+
+fn weekday_short(year: i32, month: u32, day: u32) -> &'static str {
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let y = if month < 3 { year - 1 } else { year };
+    let m_idx = usize::try_from(month.clamp(1, 12)).unwrap_or(1) - 1;
+    let d = i32::try_from(day.clamp(1, 31)).unwrap_or(1);
+    let idx = usize::try_from((y + y / 4 - y / 100 + y / 400 + OFFSETS[m_idx] + d).rem_euclid(7))
+        .unwrap_or(0);
+    NAMES[idx]
+}
+
+fn format_dynamic_clock_facts(dynamic_lines: &[&str]) -> Option<String> {
+    if dynamic_lines.is_empty() {
+        return None;
+    }
+    let joined = dynamic_lines.join(" ");
+    let mut date_parts: Option<(i32, u32, u32)> = None;
+    let mut time_hm: Option<(u32, u32)> = None;
+
+    for raw_tok in joined.split_whitespace() {
+        let tok =
+            raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != ':');
+        if date_parts.is_none() {
+            let mut segs = tok.split('-');
+            if let (Some(ys), Some(ms), Some(ds), None) =
+                (segs.next(), segs.next(), segs.next(), segs.next())
+            {
+                if ys.len() == 4 && ms.len() == 2 && ds.len() == 2 {
+                    if let (Ok(y), Ok(m), Ok(d)) =
+                        (ys.parse::<i32>(), ms.parse::<u32>(), ds.parse::<u32>())
+                    {
+                        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                            date_parts = Some((y, m, d));
+                        }
+                    }
+                }
+            }
+        }
+        if time_hm.is_none() {
+            let mut segs = tok.split(':');
+            if let (Some(hs), Some(mins)) = (segs.next(), segs.next()) {
+                let valid_sec = segs
+                    .next()
+                    .is_none_or(|ss| ss.len() == 2 && ss.parse::<u32>().is_ok())
+                    && segs.next().is_none();
+                if valid_sec && (1..=2).contains(&hs.len()) && mins.len() == 2 {
+                    if let (Ok(h), Ok(min)) = (hs.parse::<u32>(), mins.parse::<u32>()) {
+                        if h < 24 && min < 60 {
+                            time_hm = Some((h, min));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match (date_parts, time_hm) {
+        (Some((y, m, d)), Some((h, min))) => {
+            let wd = weekday_short(y, m, d);
+            Some(format!("date: {y:04}-{m:02}-{d:02} {wd} {h:02}:{min:02}"))
+        }
+        (Some((y, m, d)), None) => {
+            let wd = weekday_short(y, m, d);
+            Some(format!("date: {y:04}-{m:02}-{d:02} {wd}"))
+        }
+        (None, Some((h, min))) => Some(format!("time: {h:02}:{min:02}")),
+        (None, None) => Some(dynamic_lines.join("\n")),
     }
 }
 
@@ -941,17 +972,6 @@ fn raw_tools_have_target_enums(raw_tools: &[Value]) -> bool {
                 .and_then(Value::as_array)
                 .is_some_and(|arr| !arr.is_empty() && arr.len() <= MAX_ENUM_ITEMS)
         })
-}
-
-/// Maximum characters retained from a single tool result payload in a follow-up model pass
-/// so oversized `Live Context` dumps do not overflow Needle 3's 1,024-token sliding window.
-const MAX_FOLLOWUP_TOOL_RESULT_CHARS: usize = 1200;
-
-fn truncate_for_followup(raw: &str, max_chars: usize) -> &str {
-    match raw.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => &raw[..byte_idx],
-        None => raw,
-    }
 }
 
 /// Home Assistant domains prioritized when building compact `<context>` device summaries
@@ -1574,33 +1594,52 @@ Static Context: An overview of the areas and the devices in this smart home:
     #[test]
     fn normalize_system_strips_ha_clock_and_catalog_when_live_entities_present() {
         let out = normalize_system_prompt(SAMPLE_HA_SYSTEM, true);
-        let static_sys = out.static_system.expect("static system should remain");
-        assert_eq!(static_sys, COMPACT_HA_SYSTEM_PROMPT);
-        assert!(!static_sys.contains("Current time is"));
-        assert!(!static_sys.contains("Static Context:"));
-        assert!(!static_sys.contains("Kitchen Light"));
+        assert_eq!(out.static_system, None);
         assert_eq!(
             out.dynamic_context.as_deref(),
-            Some("Current time is 17:13:20. Today's date is 2026-12-07.")
+            Some("date: 2026-12-07 Mon 17:13")
+        );
+
+        let with_room = "\
+Control the smart home using the provided tools.
+Current room: kitchen
+Today's date is 2026-12-11.
+Current time is 19:24:05.";
+        let out_room = normalize_system_prompt(with_room, true);
+        assert_eq!(out_room.static_system.as_deref(), Some("location: kitchen"));
+        assert_eq!(
+            out_room.dynamic_context.as_deref(),
+            Some("date: 2026-12-11 Fri 19:24")
         );
     }
 
     #[test]
-    fn compact_normalized_tools_strips_verbose_property_descriptions_and_huge_enums() {
+    fn compact_normalized_tools_preserves_needle_schema_metadata_and_drops_huge_enums() {
         let mut tools = vec![serde_json::json!({
             "name": "hass_turn_on",
-            "description": "Turns on/opens a device or entity in Home Assistant. This is a very long multi-sentence description that should be truncated cleanly at a word boundary.",
+            "description": "Turns on/opens a device or entity in Home Assistant. Never use this for timers or alarms. This is a very long multi-sentence description that should be truncated cleanly at a word boundary when it exceeds the top-level character limit for tool descriptions in Needle 3.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
                         "description": "The friendly name of the target entity",
-                        "minLength": 1
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "examples": ["Kitchen Light"],
+                        "readOnly": false
+                    },
+                    "brightness": {
+                        "type": "integer",
+                        "description": "Brightness percent from 0 to 100",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "default": 50
                     },
                     "state": {
                         "type": "string",
-                        "enum": ["on", "off"]
+                        "enum": ["on", "off"],
+                        "default": "on"
                     },
                     "device_class": {
                         "type": "string",
@@ -1618,13 +1657,25 @@ Static Context: An overview of the areas and the devices in this smart home:
         let desc = tools[0]["description"].as_str().unwrap();
         assert!(desc.chars().count() <= MAX_TOOL_DESCRIPTION_CHARS);
         let props = &tools[0]["parameters"]["properties"];
-        assert!(props["name"].get("description").is_none());
-        assert!(props["name"].get("minLength").is_none());
-        // Small enum (<= 12) is preserved.
+        // Parameter descriptions and JSON Schema bounds/defaults are preserved for Needle 3.
+        assert_eq!(
+            props["name"]["description"],
+            "The friendly name of the target entity"
+        );
+        assert_eq!(props["name"]["minLength"], 1);
+        assert_eq!(props["name"]["maxLength"], 64);
+        // Noisy OpenAPI keys are still stripped.
+        assert!(props["name"].get("examples").is_none());
+        assert!(props["name"].get("readOnly").is_none());
+        assert_eq!(props["brightness"]["minimum"], 0);
+        assert_eq!(props["brightness"]["maximum"], 100);
+        assert_eq!(props["brightness"]["default"], 50);
+        // Small enum (<= 12) and default are preserved.
         assert_eq!(props["state"]["enum"], serde_json::json!(["on", "off"]));
-        // Oversized enum (> 12) and property description are stripped.
+        assert_eq!(props["state"]["default"], "on");
+        // Oversized enum (> 12) is dropped, while property description is retained.
         assert!(props["device_class"].get("enum").is_none());
-        assert!(props["device_class"].get("description").is_none());
+        assert_eq!(props["device_class"]["description"], "Device class filter");
     }
 
     #[test]
@@ -1636,24 +1687,26 @@ Static Context: An overview of the areas and the devices in this smart home:
         assert!(static_sys.contains("Kitchen Light"));
         assert_eq!(
             out.dynamic_context.as_deref(),
-            Some("Current time is 17:13:20. Today's date is 2026-12-07.")
+            Some("date: 2026-12-07 Mon 17:13")
         );
     }
 
     #[test]
-    fn normalize_system_handles_fenced_available_devices_and_trailing_prose() {
+    fn normalize_system_handles_fenced_available_devices_and_preserves_custom_facts() {
         let prompt = "\
 You are a voice assistant.
+location: living room
 Available Devices:
 ```csv
 entity_id,name,state
 light.kitchen,Kitchen Light,off
 ```
-Always answer concisely.";
+Always answer concisely.
+unit: fahrenheit";
         let out = normalize_system_prompt(prompt, true);
-        let static_sys = out.static_system.expect("static system should remain");
-        assert!(static_sys.contains("You are a voice assistant."));
-        assert!(static_sys.contains("Always answer concisely."));
+        let static_sys = out.static_system.expect("facts should remain");
+        assert_eq!(static_sys, "location: living room; unit: fahrenheit");
+        assert!(!static_sys.contains("You are a voice assistant."));
         assert!(!static_sys.contains("Available Devices:"));
         assert!(!static_sys.contains("light.kitchen"));
     }
@@ -1965,6 +2018,7 @@ Always answer concisely.";
                         has_tool_call_block: false,
                     },
                     confidence: Some(1.0),
+                    triggered: false,
                     prefix_cache_hit: false,
                     prompt_tokens: 16,
                     completion_tokens: 1,
@@ -2115,5 +2169,60 @@ Always answer concisely.";
             sys_plain.contains("<context>"),
             "expected <context> to be injected for plain tools, got: {sys_plain:?}"
         );
+    }
+
+    #[test]
+    fn shortlist_request_tools_skips_compact_sets_and_caps_oversized_payloads() {
+        struct DummyBackend;
+        impl AgentBackend for DummyBackend {
+            fn infer(
+                &self,
+                _req: &InferenceRequest,
+            ) -> Result<crate::backend::InferenceResult, AgentError> {
+                unreachable!("not called in shortlist unit test")
+            }
+        }
+
+        let agent = ConversationAgent::new(Arc::new(DummyBackend), AgentConfig::default());
+        assert_eq!(agent.config().effective_max_tools(), 16);
+
+        // 13 compact tools (<= 16 and <= 4800 bytes) -> kept untouched without shortlisting.
+        let compact_tools: Vec<Value> = (0..13)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i}"),
+                        "description": "Compact smart home tool",
+                        "parameters": {"type": "object", "properties": {"area": {"type": "string"}}}
+                    }
+                })
+            })
+            .collect();
+        assert!(estimated_raw_tools_json_bytes(&compact_tools) <= 4800);
+        let kept = agent
+            .shortlist_request_tools(&compact_tools, "turn on lights")
+            .unwrap();
+        assert_eq!(kept.len(), 13);
+
+        // 10 bloated tools (> 6 and > 4800 bytes) -> shortlisted down to cap.min(6) == 6.
+        let long_desc = "Very verbose Home Assistant Assist description ".repeat(15);
+        let bloated_tools: Vec<Value> = (0..10)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("HassVerboseTool{i}"),
+                        "description": long_desc,
+                        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}}
+                    }
+                })
+            })
+            .collect();
+        assert!(estimated_raw_tools_json_bytes(&bloated_tools) > 4800);
+        let trimmed = agent
+            .shortlist_request_tools(&bloated_tools, "turn on lights")
+            .unwrap();
+        assert_eq!(trimmed.len(), 6);
     }
 }
