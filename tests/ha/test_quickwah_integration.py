@@ -2100,14 +2100,57 @@ def test_cactus_parity_tools_execution_and_spoken_enums(
         == "Vacuum is docked (92% battery)."
     )
 
-    # Verify all triggers compile cleanly and respect single-clause lookaheads.
-    for tool_obj in (adj_lights, adj_therm, lock_tool, media_tool, state_tool):
+    # Verify all triggers compile cleanly, respect single-clause lookaheads, and avoid false matches.
+    lights_tool = llm_mod.SetLightsTool(
+        targets={
+            "all": ["light.kitchen"],
+            "kitchen": ["light.kitchen"],
+            "office": ["light.office"],
+        },
+        labels={"all": "all", "kitchen": "Kitchen", "office": "Office"},
+        default_target=None,
+    )
+    cover_tool = llm_mod.SetCoverTool(
+        targets={"living room blinds": ["cover.blinds"]},
+        labels={"living room blinds": "Living Room Blinds"},
+    )
+    for tool_obj in (
+        lights_tool,
+        adj_lights,
+        mode_tool,
+        adj_therm,
+        cover_tool,
+        lock_tool,
+        scene_tool,
+        media_tool,
+        state_tool,
+    ):
+        assert len(tool_obj.description) <= 140
         for pat in getattr(tool_obj, "triggers", ()):
             compiled = re.compile(pat, re.IGNORECASE)
             assert compiled is not None
     assert re.search(adj_lights.triggers[0], "dim the lights", re.IGNORECASE)
     assert not re.search(adj_lights.triggers[0], "dim the lights and lock the door", re.IGNORECASE)
     assert not re.search(adj_lights.triggers[0], "dim the lights to 20%", re.IGNORECASE)
+    # SetLightsTool matches known rooms / unqualified lights, never unknown rooms.
+    assert any(
+        re.search(p, "Turn on the office lights.", re.IGNORECASE) for p in lights_tool.triggers
+    )
+    assert any(re.search(p, "All lights off.", re.IGNORECASE) for p in lights_tool.triggers)
+    assert not any(
+        re.search(p, "Turn on the swimming pool lights.", re.IGNORECASE)
+        for p in lights_tool.triggers
+    )
+    # GetStateTool matches home queries, never general trivia.
+    assert re.search(state_tool.triggers[0], "What is the weather?", re.IGNORECASE)
+    assert not re.search(state_tool.triggers[0], "What is the capital of France?", re.IGNORECASE)
+    # New triggers for mode, cover, and scene match single-clause requests.
+    assert any(
+        re.search(p, "Set the thermostat to fan only.", re.IGNORECASE) for p in mode_tool.triggers
+    )
+    assert not any(re.search(p, "Set thermostat to 68.", re.IGNORECASE) for p in mode_tool.triggers)
+    assert re.search(cover_tool.triggers[0], "Open the living room blinds.", re.IGNORECASE)
+    assert re.search(scene_tool.triggers[0], "Activate movie night.", re.IGNORECASE)
 
 
 def test_quickwah_api_dynamic_registration_and_facts_only_prompt(

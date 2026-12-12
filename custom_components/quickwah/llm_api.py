@@ -252,24 +252,12 @@ class SetLightsTool(llm.Tool):
     name = "set_lights"
     title = "Set Lights"
     description = (
-        "Turn lights on or off, or set an explicit brightness percentage or color "
-        "(e.g. 'turn off the kitchen lights', 'set bedroom lights to 50%', "
-        "'make living room lights warm white'). "
-        "Never use this for numberless dimming or brightening (use adjust_lights), "
-        "switches, fans, blinds, or the thermostat."
+        "Turn lights on/off, or set brightness % or color "
+        "(e.g. 'turn off kitchen lights', 'set bedroom to 50%'). "
+        "Not for numberless dim/brighten."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
-    triggers: tuple[str, ...] = (
-        r"^(?![\s\S]*\b(and|then|also)\b)"
-        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
-        r"[\s\S]*\b(lights?|lamps?|bulbs?)\b[\s\S]*"
-        r"(\b(on|off|red|green|blue|yellow|orange|purple|pink|cyan|magenta|"
-        r"white|warm white|cool white)\b|\d+\s*%|\b\d+\s*percent\b)",
-        r"^(?![\s\S]*\b(and|then|also)\b)"
-        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
-        r"\s*(turn|switch)\s+(on|off)\b[\s\S]*\b(lights?|lamps?|bulbs?)\b",
-    )
 
     def __init__(
         self,
@@ -281,6 +269,28 @@ class SetLightsTool(llm.Tool):
         self._labels = labels
         self._default_target = default_target
         keys = list(targets.keys())
+        room_keys = [k for k in keys if k != "all"]
+        room_alt = "|".join(re.escape(k) for k in room_keys)
+        room_prefix = (
+            rf"(?:the\s+|all\s+|all\s+the\s+|every\s+|my\s+)?(?:(?:{room_alt})\s+)?"
+            if room_alt
+            else r"(?:the\s+|all\s+|all\s+the\s+|every\s+|my\s+)?"
+        )
+        color_or_pct = (
+            r"(?:\b(?:on|off|red|green|blue|yellow|orange|purple|pink|cyan|magenta|"
+            r"white|warm white|cool white)\b|\d+\s*%|\b\d+\s*percent\b)"
+        )
+        self.triggers: tuple[str, ...] = (
+            rf"^(?![\s\S]*\b(and|then|also)\b)"
+            rf"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+            rf"\s*(?:(?:turn|switch|set|make)\s+)?(?:(?:on|off)\s+)?"
+            rf"{room_prefix}(?:lights?|lamps?|bulbs?)\s*"
+            rf"(?:(?:on|off)\s*[.?!]*$|(?:to\s+)?{color_or_pct}[\s\S]*$)",
+            rf"^(?![\s\S]*\b(and|then|also)\b)"
+            rf"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+            rf"\s*(?:turn|switch|set|make)\s+(?:on|off)\s+"
+            rf"{room_prefix}(?:lights?|lamps?|bulbs?)\s*[.?!]*$",
+        )
         self.parameters = vol.Schema(
             {
                 vol.Required(
@@ -383,10 +393,7 @@ class AdjustLightsTool(llm.Tool):
     name = "adjust_lights"
     title = "Adjust Lights"
     description = (
-        "Dim or brighten lights without a specific percentage "
-        "(e.g. 'dim the living room lights', 'brighten the kitchen', 'it's too dark in here'). "
-        "Never use this when a numeric percentage, on/off state, or color is stated "
-        "(use set_lights)."
+        "Dim or brighten lights without a percentage (too dark -> brighten; too bright -> dim)."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -410,7 +417,7 @@ class AdjustLightsTool(llm.Tool):
             {
                 vol.Required(
                     "direction",
-                    description="dim to lower brightness, brighten to raise it.",
+                    description="brighten when dark or too dark; dim when bright or too bright.",
                 ): vol.In(["dim", "brighten"]),
                 vol.Optional(
                     "area",
@@ -420,7 +427,7 @@ class AdjustLightsTool(llm.Tool):
         )
         self.parameter_info: dict[str, dict[str, Any]] = {
             "direction": {
-                "description": "dim to lower brightness, brighten to raise it.",
+                "description": "brighten when dark or too dark; dim when bright or too bright.",
             },
             "area": {
                 "description": "The room or light to adjust, or 'all'.",
@@ -474,10 +481,8 @@ class SetThermostatTool(llm.Tool):
     name = "set_thermostat"
     title = "Set Thermostat"
     description = (
-        "Set the thermostat to a specific numeric temperature in degrees "
-        "(e.g. 'set thermostat to 68', 'set the temperature to 72 and heat'). "
-        "Never use this for mode-only changes without a number (use set_thermostat_mode) "
-        "or relative warmer/cooler requests (use adjust_thermostat)."
+        "Set thermostat to a numeric temperature (e.g. 'set thermostat to 68'). "
+        "Not for mode-only or relative warmer/cooler."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -588,10 +593,8 @@ class SetThermostatModeTool(llm.Tool):
     name = "set_thermostat_mode"
     title = "Set Thermostat Mode"
     description = (
-        "Set the thermostat or AC mode (e.g. 'set the thermostat to cool', "
-        "'set thermostat to fan only', 'turn off the heating'). "
-        "Never use this when setting a numeric temperature (use set_thermostat) "
-        "or asking to make it warmer/cooler (use adjust_thermostat)."
+        "Set thermostat or AC mode (e.g. 'set thermostat to cool', 'set to fan only'). "
+        "Not for numeric temperatures."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -608,6 +611,15 @@ class SetThermostatModeTool(llm.Tool):
         self._labels = labels
         self._default_target = default_target
         spoken_modes = _normalize_hvac_modes(modes)
+        escaped_modes = "|".join(re.escape(m) for m in spoken_modes)
+        self.triggers: tuple[str, ...] = (
+            rf"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\d)[\s\S]*"
+            rf"\b(thermostat|hvac|ac|air conditioning|heating|cooling)\b[\s\S]*"
+            rf"\b({escaped_modes})\b",
+            r"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\d)[\s\S]*"
+            r"\b(turn|switch)\s+off\b[\s\S]*"
+            r"\b(thermostat|hvac|ac|air conditioning|heating|cooling)\b",
+        )
         schema: dict[Any, Any] = {
             vol.Required("mode", description="HVAC mode to set."): vol.In(spoken_modes),
         }
@@ -658,10 +670,8 @@ class AdjustThermostatTool(llm.Tool):
     name = "adjust_thermostat"
     title = "Adjust Thermostat"
     description = (
-        "Make the home warmer or cooler relative to the current setpoint "
-        "(e.g. 'make it warmer', 'turn the temperature down 3 degrees', 'I'm freezing'). "
-        "Never use this for an absolute temperature (use set_thermostat) "
-        "or lighting (use adjust_lights)."
+        "Make the home warmer or cooler relative to current setpoint "
+        "(e.g. 'make it warmer', 'make it cooler'). Not for exact numbers."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -669,7 +679,7 @@ class AdjustThermostatTool(llm.Tool):
         r"^(?![\s\S]*\b(and|then|also)\b)"
         r"(?![\s\S]*\b(lights?|lamps?|bulbs?|colou?r|white)\b)"
         r"(?![\s\S]*\d)[\s\S]*"
-        r"\b(warmer|cooler|colder|hotter|too (cold|hot|warm|chilly)|freezing|"
+        r"\b(warmer|cooler|colder|hotter|too (cold|hot|warm|chilly)|"
         r"turn (up|down) the (heat|ac|air|thermostat|temp|temperature)|"
         r"(raise|lower) the (heat|thermostat|temp|temperature))\b",
     )
@@ -778,9 +788,8 @@ class SetSwitchTool(llm.Tool):
     name = "set_switch"
     title = "Set Switch"
     description = (
-        "Turn a switch, outlet, or fan on or off "
-        "(e.g. 'turn on the coffee maker', 'turn off the bedroom fan'). "
-        "Never use this for room lights, blinds, locks, or the thermostat."
+        "Turn a switch, outlet, or fan on or off (e.g. 'turn on the coffee maker'). "
+        "Not for lights, blinds, locks, or thermostat."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -844,8 +853,7 @@ class SetCoverTool(llm.Tool):
     title = "Set Cover"
     description = (
         "Open, close, or stop blinds, shades, or garage doors "
-        "(e.g. 'open the living room blinds', 'close the garage door'). "
-        "Never use this for lights, switches, or door locks."
+        "(e.g. 'open living room blinds'). Not for lights or locks."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -867,6 +875,15 @@ class SetCoverTool(llm.Tool):
             "target": {"description": "The blinds, shade, or door to control."},
             "action": {"description": "open, close, or stop."},
         }
+        escaped_covers = "|".join(re.escape(k) for k in targets if k != "all")
+        self.triggers: tuple[str, ...] = (
+            (
+                rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*"
+                rf"\b(open|close|stop)\b[\s\S]*\b({escaped_covers})\b",
+            )
+            if escaped_covers
+            else ()
+        )
 
     async def async_call(
         self,
@@ -902,9 +919,8 @@ class SetLockTool(llm.Tool):
     name = "set_lock"
     title = "Set Lock"
     description = (
-        "Lock or unlock a door lock "
-        "(e.g. 'lock the front door', 'unlock the back door', 'lock all doors'). "
-        "Never use this for blinds, garage doors, lights, or switches."
+        "Lock or unlock a door lock (e.g. 'lock the front door', 'unlock back door'). "
+        "Not for blinds, lights, or switches."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -988,9 +1004,8 @@ class RunSceneTool(llm.Tool):
     name = "run_scene"
     title = "Run Scene"
     description = (
-        "Activate a smart home scene or routine "
-        "(e.g. 'activate movie night', 'run bedtime scene', 'good morning'). "
-        "Never use this for direct light, thermostat, or lock commands."
+        "Activate a smart home scene or routine (e.g. 'activate movie night', 'good morning'). "
+        "Not for direct device control."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -1008,6 +1023,12 @@ class RunSceneTool(llm.Tool):
         self.parameter_info: dict[str, dict[str, Any]] = {
             "name": {"description": "The scene or routine to activate."},
         }
+        escaped_scenes = "|".join(re.escape(k) for k in targets)
+        self.triggers: tuple[str, ...] = (
+            (rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\b({escaped_scenes})\b",)
+            if escaped_scenes
+            else ()
+        )
 
     async def async_call(
         self,
@@ -1040,9 +1061,8 @@ class ControlMediaTool(llm.Tool):
     name = "control_media"
     title = "Control Media"
     description = (
-        "Control music or media playback and volume "
-        "(e.g. 'pause the music', 'next song', 'turn the volume up', 'resume playback'). "
-        "Never use this for lights, thermostat, or switches."
+        "Control music or media playback and volume (e.g. 'pause the music', 'next song', "
+        "'louder'). Not for lights or switches."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -1146,9 +1166,8 @@ class ControlVacuumTool(llm.Tool):
     name = "control_vacuum"
     title = "Control Vacuum"
     description = (
-        "Start, stop, or dock a robot vacuum "
-        "(e.g. 'start the vacuum', 'stop vacuuming', 'send the vacuum back to the dock'). "
-        "Never use this for switches, lights, or media players."
+        "Start, stop, or dock a robot vacuum (e.g. 'start the vacuum', 'dock the vacuum'). "
+        "Not for switches or media."
     )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
@@ -1301,13 +1320,11 @@ class GetStateTool(llm.Tool):
     name = "get_state"
     title = "Get State"
     description = (
-        "Check the current status, temperature, lock state, or weather "
-        "(e.g. 'what is the thermostat set to?', 'is the front door locked?', "
-        "'what is the weather?'). Never use this to change or control a device."
+        "Check current device status, temperature, lock state, or weather "
+        "(e.g. 'what is the weather?'). Never use to control devices."
     )
     annotations = _READ_ANNOTATIONS
     integration = _INTEGRATION
-    triggers: tuple[str, ...] = (r"^\s*(is|are|what's|what is|whats|how (warm|cold|hot))\b",)
 
     def __init__(self, targets: dict[str, list[str]], labels: dict[str, str]) -> None:
         self._targets = targets
@@ -1324,6 +1341,13 @@ class GetStateTool(llm.Tool):
         self.parameter_info: dict[str, dict[str, Any]] = {
             "target": {"description": "The device, room, or weather to check."},
         }
+        escaped_targets = "|".join(re.escape(k) for k in keys)
+        target_part = f"{escaped_targets}|" if escaped_targets else ""
+        self.triggers: tuple[str, ...] = (
+            rf"^(?![\s\S]*\b(and|then|also)\b)\s*(is|are|what's|what is|whats|how (warm|cold|hot))\b"
+            rf"[\s\S]*\b({target_part}temp|temperature|thermostat|weather|outside|"
+            rf"lights?|doors?|locks?|locked|blinds?|music|playing|vacuum|status|state)\b",
+        )
 
     async def async_call(
         self,

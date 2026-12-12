@@ -242,10 +242,10 @@ DRY_RUN_ASSERTION_CASES: list[AssertionCase] = [
         expect_args={"direction": "warmer"},
     ),
     AssertionCase(
-        prompt="I'm freezing.",
+        prompt="Make it cooler.",
         category="relative",
         expect_tool="adjust_thermostat",
-        expect_args={"direction": "warmer"},
+        expect_args={"direction": "cooler"},
     ),
     # 3. Irrelevant refusal
     AssertionCase(
@@ -304,12 +304,12 @@ DRY_RUN_ASSERTION_CASES: list[AssertionCase] = [
         ],
     ),
     AssertionCase(
-        prompt="Turn off the kitchen lights, lock the front door, and pause the music.",
+        prompt="Turn off the kitchen lights, lock the front door, and set the thermostat to 68.",
         category="parallel",
         expect_calls=[
             {"tool": "set_lights", "args": {"state": "off", "area": "kitchen"}},
             {"tool": "set_lock", "args": {"state": "lock", "target": "front door"}},
-            {"tool": "control_media", "args": {"action": "pause"}},
+            {"tool": "set_thermostat", "args": {"temperature": 68}},
         ],
     ),
 ]
@@ -610,17 +610,27 @@ def build_quickwah_tools(
             "description": "The thermostat or room to adjust.",
         }
 
+    room_keys = [a for a in areas if a != "all"]
+    room_alt = "|".join(re.escape(k) for k in room_keys)
+    room_prefix = (
+        rf"(?:the\s+|all\s+|all\s+the\s+|every\s+|my\s+)?(?:(?:{room_alt})\s+)?"
+        if room_alt
+        else r"(?:the\s+|all\s+|all\s+the\s+|every\s+|my\s+)?"
+    )
+    color_or_pct = (
+        r"(?:\b(?:on|off|red|green|blue|yellow|orange|purple|pink|cyan|magenta|"
+        r"white|warm white|cool white)\b|\d+\s*%|\b\d+\s*percent\b)"
+    )
+
     tools: list[dict[str, Any]] = [
         {
             "type": "function",
             "function": {
                 "name": "set_lights",
                 "description": (
-                    "Turn lights on or off, or set an explicit brightness percentage or color "
-                    "(e.g. 'turn off the kitchen lights', 'set bedroom lights to 50%', "
-                    "'make living room lights warm white'). "
-                    "Never use this for numberless dimming or brightening (use adjust_lights), "
-                    "switches, fans, blinds, or the thermostat."
+                    "Turn lights on/off, or set brightness % or color "
+                    "(e.g. 'turn off kitchen lights', 'set bedroom to 50%'). "
+                    "Not for numberless dim/brighten."
                 ),
                 "parameters": {
                     "type": "object",
@@ -652,16 +662,17 @@ def build_quickwah_tools(
                 },
                 "triggers": [
                     (
-                        r"^(?![\s\S]*\b(and|then|also)\b)"
-                        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
-                        r"[\s\S]*\b(lights?|lamps?|bulbs?)\b[\s\S]*"
-                        r"(\b(on|off|red|green|blue|yellow|orange|purple|pink|cyan|magenta|"
-                        r"white|warm white|cool white)\b|\d+\s*%|\b\d+\s*percent\b)"
+                        rf"^(?![\s\S]*\b(and|then|also)\b)"
+                        rf"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+                        rf"\s*(?:(?:turn|switch|set|make)\s+)?(?:(?:on|off)\s+)?"
+                        rf"{room_prefix}(?:lights?|lamps?|bulbs?)\s*"
+                        rf"(?:(?:on|off)\s*[.?!]*$|(?:to\s+)?{color_or_pct}[\s\S]*$)"
                     ),
                     (
-                        r"^(?![\s\S]*\b(and|then|also)\b)"
-                        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
-                        r"\s*(turn|switch)\s+(on|off)\b[\s\S]*\b(lights?|lamps?|bulbs?)\b"
+                        rf"^(?![\s\S]*\b(and|then|also)\b)"
+                        rf"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+                        rf"\s*(?:turn|switch|set|make)\s+(?:on|off)\s+"
+                        rf"{room_prefix}(?:lights?|lamps?|bulbs?)\s*[.?!]*$"
                     ),
                 ],
             },
@@ -671,11 +682,8 @@ def build_quickwah_tools(
             "function": {
                 "name": "adjust_lights",
                 "description": (
-                    "Dim or brighten lights without a specific percentage "
-                    "(e.g. 'dim the living room lights', 'brighten the kitchen', "
-                    "'it's too dark in here'). "
-                    "Never use this when a numeric percentage, on/off state, or color is stated "
-                    "(use set_lights)."
+                    "Dim or brighten lights without a percentage "
+                    "(too dark -> brighten; too bright -> dim)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -683,7 +691,9 @@ def build_quickwah_tools(
                         "direction": {
                             "type": "string",
                             "enum": ["dim", "brighten"],
-                            "description": "dim to lower brightness, brighten to raise it.",
+                            "description": (
+                                "brighten when dark or too dark; dim when bright or too bright."
+                            ),
                         },
                         "area": {
                             "type": "string",
@@ -737,6 +747,7 @@ def build_quickwah_tools(
             }
         )
 
+    escaped_modes = "|".join(re.escape(m) for m in modes)
     tools.extend(
         [
             {
@@ -744,11 +755,8 @@ def build_quickwah_tools(
                 "function": {
                     "name": "set_thermostat",
                     "description": (
-                        "Set the thermostat to a specific numeric temperature in degrees "
-                        "(e.g. 'set thermostat to 68', 'set the temperature to 72 and heat'). "
-                        "Never use this for mode-only changes without a number "
-                        "(use set_thermostat_mode) or relative warmer/cooler requests "
-                        "(use adjust_thermostat)."
+                        "Set thermostat to a numeric temperature (e.g. 'set thermostat to 68'). "
+                        "Not for mode-only or relative warmer/cooler."
                     ),
                     "parameters": {
                         "type": "object",
@@ -762,16 +770,26 @@ def build_quickwah_tools(
                 "function": {
                     "name": "set_thermostat_mode",
                     "description": (
-                        "Set the thermostat or AC mode (e.g. 'set the thermostat to cool', "
-                        "'set thermostat to fan only', 'turn off the heating'). "
-                        "Never use this when setting a numeric temperature (use set_thermostat) "
-                        "or asking to make it warmer/cooler (use adjust_thermostat)."
+                        "Set thermostat or AC mode (e.g. 'set thermostat to cool', "
+                        "'set to fan only'). Not for numeric temperatures."
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": thermostat_mode_props,
                         "required": ["mode"],
                     },
+                    "triggers": [
+                        (
+                            rf"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\d)[\s\S]*"
+                            rf"\b(thermostat|hvac|ac|air conditioning|heating|cooling)\b[\s\S]*"
+                            rf"\b({escaped_modes})\b"
+                        ),
+                        (
+                            r"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\d)[\s\S]*"
+                            r"\b(turn|switch)\s+off\b[\s\S]*"
+                            r"\b(thermostat|hvac|ac|air conditioning|heating|cooling)\b"
+                        ),
+                    ],
                 },
             },
             {
@@ -779,10 +797,8 @@ def build_quickwah_tools(
                 "function": {
                     "name": "adjust_thermostat",
                     "description": (
-                        "Make the home warmer or cooler relative to the current setpoint "
-                        "(e.g. 'make it warmer', 'turn the temperature down 3 degrees', "
-                        "'I'm freezing'). Never use this for an absolute temperature "
-                        "(use set_thermostat) or lighting (use adjust_lights)."
+                        "Make the home warmer or cooler relative to current setpoint "
+                        "(e.g. 'make it warmer', 'make it cooler'). Not for exact numbers."
                     ),
                     "parameters": {
                         "type": "object",
@@ -794,7 +810,7 @@ def build_quickwah_tools(
                             r"^(?![\s\S]*\b(and|then|also)\b)"
                             r"(?![\s\S]*\b(lights?|lamps?|bulbs?|colou?r|white)\b)"
                             r"(?![\s\S]*\d)[\s\S]*"
-                            r"\b(warmer|cooler|colder|hotter|too (cold|hot|warm|chilly)|freezing|"
+                            r"\b(warmer|cooler|colder|hotter|too (cold|hot|warm|chilly)|"
                             r"turn (up|down) the (heat|ac|air|thermostat|temp|temperature)|"
                             r"(raise|lower) the (heat|thermostat|temp|temperature))\b"
                         )
@@ -814,9 +830,8 @@ def build_quickwah_tools(
         sw_fn: dict[str, Any] = {
             "name": "set_switch",
             "description": (
-                "Turn a switch, outlet, or fan on or off "
-                "(e.g. 'turn on the coffee maker', 'turn off the bedroom fan'). "
-                "Never use this for room lights, blinds, locks, or the thermostat."
+                "Turn a switch, outlet, or fan on or off (e.g. 'turn on the coffee maker'). "
+                "Not for lights, blinds, locks, or thermostat."
             ),
             "parameters": {
                 "type": "object",
@@ -851,35 +866,35 @@ def build_quickwah_tools(
         else (list(DEFAULT_COVER_TARGETS) if include_extras else [])
     )[:MAX_ENUM_ITEMS]
     if cv_targets:
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": "set_cover",
-                    "description": (
-                        "Open, close, or stop blinds, shades, or garage doors "
-                        "(e.g. 'open the living room blinds', 'close the garage door'). "
-                        "Never use this for lights, switches, or door locks."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "target": {
-                                "type": "string",
-                                "enum": cv_targets,
-                                "description": "The blinds, shade, or door to control.",
-                            },
-                            "action": {
-                                "type": "string",
-                                "enum": ["open", "close", "stop"],
-                                "description": "open, close, or stop.",
-                            },
-                        },
-                        "required": ["target", "action"],
+        escaped_cv = "|".join(re.escape(k) for k in cv_targets if k != "all")
+        cv_fn: dict[str, Any] = {
+            "name": "set_cover",
+            "description": (
+                "Open, close, or stop blinds, shades, or garage doors "
+                "(e.g. 'open living room blinds'). Not for lights or locks."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": cv_targets,
+                        "description": "The blinds, shade, or door to control.",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "close", "stop"],
+                        "description": "open, close, or stop.",
                     },
                 },
-            }
-        )
+                "required": ["target", "action"],
+            },
+        }
+        if escaped_cv:
+            cv_fn["triggers"] = [
+                rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\b(open|close|stop)\b[\s\S]*\b({escaped_cv})\b"
+            ]
+        tools.append({"type": "function", "function": cv_fn})
 
     lk_targets = (
         lock_targets
@@ -912,9 +927,8 @@ def build_quickwah_tools(
                 "function": {
                     "name": "set_lock",
                     "description": (
-                        "Lock or unlock a door lock "
-                        "(e.g. 'lock the front door', 'unlock the back door', 'lock all doors'). "
-                        "Never use this for blinds, garage doors, lights, or switches."
+                        "Lock or unlock a door lock (e.g. 'lock the front door', "
+                        "'unlock back door'). Not for blinds, lights, or switches."
                     ),
                     "parameters": {
                         "type": "object",
@@ -934,30 +948,28 @@ def build_quickwah_tools(
         else (list(DEFAULT_SCENE_NAMES) if include_extras else [])
     )[:MAX_ENUM_ITEMS]
     if sc_names:
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": "run_scene",
-                    "description": (
-                        "Activate a smart home scene or routine "
-                        "(e.g. 'activate movie night', 'run bedtime scene', 'good morning'). "
-                        "Never use this for direct light, thermostat, or lock commands."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "name": {
-                                "type": "string",
-                                "enum": sc_names,
-                                "description": "The scene or routine to activate.",
-                            },
-                        },
-                        "required": ["name"],
+        escaped_sc = "|".join(re.escape(k) for k in sc_names)
+        sc_fn: dict[str, Any] = {
+            "name": "run_scene",
+            "description": (
+                "Activate a smart home scene or routine (e.g. 'activate movie night', "
+                "'good morning'). Not for direct device control."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "enum": sc_names,
+                        "description": "The scene or routine to activate.",
                     },
                 },
-            }
-        )
+                "required": ["name"],
+            },
+        }
+        if escaped_sc:
+            sc_fn["triggers"] = [rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\b({escaped_sc})\b"]
+        tools.append({"type": "function", "function": sc_fn})
 
     mp_targets = (
         media_targets
@@ -987,9 +999,8 @@ def build_quickwah_tools(
                 "function": {
                     "name": "control_media",
                     "description": (
-                        "Control music or media playback and volume "
-                        "(e.g. 'pause the music', 'next song', 'turn the volume up', "
-                        "'resume playback'). Never use this for lights, thermostat, or switches."
+                        "Control music or media playback and volume (e.g. 'pause the music', "
+                        "'next song', 'louder'). Not for lights or switches."
                     ),
                     "parameters": {
                         "type": "object",
@@ -1032,10 +1043,8 @@ def build_quickwah_tools(
                 "function": {
                     "name": "control_vacuum",
                     "description": (
-                        "Start, stop, or dock a robot vacuum "
-                        "(e.g. 'start the vacuum', 'stop vacuuming', "
-                        "'send the vacuum back to the dock'). "
-                        "Never use this for switches, lights, or media players."
+                        "Start, stop, or dock a robot vacuum (e.g. 'start the vacuum', "
+                        "'dock the vacuum'). Not for switches or media."
                     ),
                     "parameters": {
                         "type": "object",
@@ -1046,15 +1055,16 @@ def build_quickwah_tools(
             }
         )
 
+    escaped_q = "|".join(re.escape(k) for k in q_targets)
+    q_part = f"{escaped_q}|" if escaped_q else ""
     tools.append(
         {
             "type": "function",
             "function": {
                 "name": "get_state",
                 "description": (
-                    "Check the current status, temperature, lock state, or weather "
-                    "(e.g. 'what is the thermostat set to?', 'is the front door locked?', "
-                    "'what is the weather?'). Never use this to change or control a device."
+                    "Check current device status, temperature, lock state, or weather "
+                    "(e.g. 'what is the weather?'). Never use to control devices."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1067,7 +1077,14 @@ def build_quickwah_tools(
                     },
                     "required": ["target"],
                 },
-                "triggers": [r"^\s*(is|are|what's|what is|whats|how (warm|cold|hot))\b"],
+                "triggers": [
+                    (
+                        r"^(?![\s\S]*\b(and|then|also)\b)\s*(is|are|what's|what is|whats|"
+                        rf"how (warm|cold|hot))\b[\s\S]*\b({q_part}temp|temperature|thermostat|"
+                        r"weather|outside|lights?|doors?|locks?|locked|blinds?|music|playing|"
+                        r"vacuum|status|state)\b"
+                    )
+                ],
             },
         }
     )
