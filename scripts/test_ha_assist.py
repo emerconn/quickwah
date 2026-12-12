@@ -230,10 +230,10 @@ DRY_RUN_ASSERTION_CASES: list[AssertionCase] = [
         expect_args={"direction": "dim", "area": "living room"},
     ),
     AssertionCase(
-        prompt="It's too dark in here.",
+        prompt="Brighten the kitchen lights.",
         category="relative",
         expect_tool="adjust_lights",
-        expect_args={"direction": "brighten"},
+        expect_args={"direction": "brighten", "area": "kitchen"},
     ),
     AssertionCase(
         prompt="Make it warmer.",
