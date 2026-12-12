@@ -372,7 +372,12 @@ pub fn validate_and_ground_calls(
                         continue;
                     };
 
-                    if is_required && !has_default && opts.strict_required_enums {
+                    if is_required
+                        && !has_default
+                        && (opts.strict_required_enums
+                            || (!opts.triggered
+                                && (is_location_prop(&prop_name) || prop_name == "name")))
+                    {
                         let evidenced = enum_value_evidenced(&query_norm, emitted)
                             || enum_value_evidenced(&system_norm, emitted);
                         if !evidenced {
@@ -390,8 +395,20 @@ pub fn validate_and_ground_calls(
                                 .is_some_and(|loc| enum_value_evidenced(loc, emitted));
                             if !evidenced_in_query && !evidenced_in_sys {
                                 ungrounded.push(format!("{}.{prop_name}", call.name));
-                                keys_to_drop.push(prop_name.clone());
-                                push_rule(&mut rules_applied, "drop_ungrounded_optional");
+                                let is_room_prop = matches!(
+                                    prop_name.as_str(),
+                                    "area" | "room" | "location" | "floor" | "zone"
+                                );
+                                let is_wildcard = matches!(
+                                    emitted.to_ascii_lowercase().as_str(),
+                                    "all" | "everywhere"
+                                );
+                                if !opts.triggered && is_room_prop && !is_wildcard {
+                                    withhold_call = true;
+                                } else {
+                                    keys_to_drop.push(prop_name.clone());
+                                    push_rule(&mut rules_applied, "drop_ungrounded_optional");
+                                }
                             }
                         } else if is_color_prop(&prop_name) {
                             let any_color_in_query = enum_strs
