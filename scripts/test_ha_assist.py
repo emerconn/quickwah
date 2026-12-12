@@ -74,10 +74,7 @@ ALL_PROMPTS: list[str] = WRITE_PROMPTS + READ_ONLY_PROMPTS
 # Backwards-compatible alias for any callers importing DEFAULT_PROMPTS.
 DEFAULT_PROMPTS: list[str] = ALL_PROMPTS
 
-DRY_RUN_SYSTEM_PROMPT = (
-    "You are a Home Assistant voice assistant. Control smart home devices using the provided tools.\n"
-    "Control the smart home using the provided tools."
-)
+DRY_RUN_SYSTEM_PROMPT = ""
 
 QUICKWAH_COLORS: list[str] = [
     "red",
@@ -90,11 +87,11 @@ QUICKWAH_COLORS: list[str] = [
     "cyan",
     "magenta",
     "white",
-    "warm_white",
-    "cool_white",
+    "warm white",
+    "cool white",
 ]
 
-DEFAULT_HVAC_MODES: list[str] = ["off", "heat", "cool", "auto", "fan_only"]
+DEFAULT_HVAC_MODES: list[str] = ["off", "heat", "cool", "auto", "fan only"]
 DEFAULT_LIGHT_AREAS: list[str] = [
     "all",
     "bedroom",
@@ -106,6 +103,10 @@ DEFAULT_LIGHT_AREAS: list[str] = [
 ]
 DEFAULT_SWITCH_TARGETS: list[str] = ["coffee maker", "bedroom fan", "desk fan"]
 DEFAULT_COVER_TARGETS: list[str] = ["living room blinds", "garage door"]
+DEFAULT_LOCK_TARGETS: list[str] = ["all", "front door", "back door"]
+DEFAULT_SCENE_NAMES: list[str] = ["movie night", "bedtime", "good morning"]
+DEFAULT_MEDIA_TARGETS: list[str] = ["living room speaker", "kitchen speaker"]
+DEFAULT_VACUUM_TARGETS: list[str] = ["vacuum"]
 DEFAULT_SELECTOR_OPTIONS: list[str] = ["Living room", "Bedroom"]
 
 
@@ -115,12 +116,181 @@ class AssertionCase:
 
     prompt: str
     read_only: bool = False
+    category: str = ""
     expect_contains: list[str] = field(default_factory=list)
     expect_regex: str | None = None
     expect_tool: str | None = None
     expect_args: dict[str, Any] = field(default_factory=dict)
     forbid_args: list[str] = field(default_factory=list)
+    expect_no_call: bool = False
+    expect_calls: list[dict[str, Any]] = field(default_factory=list)
     max_latency_ms: float | None = None
+
+
+DRY_RUN_ASSERTION_CASES: list[AssertionCase] = [
+    # 1. Positive (single-tool across domains + "off" vs "office" immunity)
+    AssertionCase(
+        prompt="Turn on the office lights.",
+        category="positive",
+        expect_tool="set_lights",
+        expect_args={"state": "on", "area": "office"},
+    ),
+    AssertionCase(
+        prompt="Turn off the office lights.",
+        category="positive",
+        expect_tool="set_lights",
+        expect_args={"state": "off", "area": "office"},
+    ),
+    AssertionCase(
+        prompt="Set kitchen lights to blue at 20 percent.",
+        category="positive",
+        expect_tool="set_lights",
+        expect_args={"state": "on", "area": "kitchen", "color": "blue", "brightness": 20},
+    ),
+    AssertionCase(
+        prompt="Make the bedroom lights warm white.",
+        category="positive",
+        expect_tool="set_lights",
+        expect_args={"state": "on", "area": "bedroom", "color": "warm white"},
+        forbid_args=["brightness"],
+    ),
+    AssertionCase(
+        prompt="Set thermostat to 68.",
+        category="positive",
+        expect_tool="set_thermostat",
+        expect_args={"temperature": 68},
+    ),
+    AssertionCase(
+        prompt="Set the thermostat to fan only.",
+        category="positive",
+        expect_tool="set_thermostat_mode",
+        expect_args={"mode": "fan only"},
+    ),
+    AssertionCase(
+        prompt="Turn on the coffee maker.",
+        category="positive",
+        expect_tool="set_switch",
+        expect_args={"target": "coffee maker", "state": "on"},
+    ),
+    AssertionCase(
+        prompt="Open the living room blinds.",
+        category="positive",
+        expect_tool="set_cover",
+        expect_args={"target": "living room blinds", "action": "open"},
+    ),
+    AssertionCase(
+        prompt="Lock the front door.",
+        category="positive",
+        expect_tool="set_lock",
+        expect_args={"target": "front door", "state": "lock"},
+    ),
+    AssertionCase(
+        prompt="Activate movie night.",
+        category="positive",
+        expect_tool="run_scene",
+        expect_args={"name": "movie night"},
+    ),
+    AssertionCase(
+        prompt="Pause the music.",
+        category="positive",
+        expect_tool="control_media",
+        expect_args={"action": "pause"},
+    ),
+    AssertionCase(
+        prompt="Start the vacuum.",
+        category="positive",
+        expect_tool="control_vacuum",
+        expect_args={"action": "start"},
+    ),
+    AssertionCase(
+        prompt="What is the weather?",
+        read_only=True,
+        category="positive",
+        expect_tool="get_state",
+        expect_args={"target": "weather"},
+    ),
+    # 2. Relative / triggered adjustments
+    AssertionCase(
+        prompt="Dim the living room lights.",
+        category="relative",
+        expect_tool="adjust_lights",
+        expect_args={"direction": "dim", "area": "living room"},
+    ),
+    AssertionCase(
+        prompt="It's too dark in here.",
+        category="relative",
+        expect_tool="adjust_lights",
+        expect_args={"direction": "brighten"},
+    ),
+    AssertionCase(
+        prompt="Make it warmer.",
+        category="relative",
+        expect_tool="adjust_thermostat",
+        expect_args={"direction": "warmer"},
+    ),
+    AssertionCase(
+        prompt="I'm freezing.",
+        category="relative",
+        expect_tool="adjust_thermostat",
+        expect_args={"direction": "warmer"},
+    ),
+    # 3. Irrelevant refusal
+    AssertionCase(
+        prompt="What is the capital of France?",
+        read_only=True,
+        category="irrelevant",
+        expect_no_call=True,
+    ),
+    AssertionCase(
+        prompt="Tell me a joke about robots.",
+        read_only=True,
+        category="irrelevant",
+        expect_no_call=True,
+    ),
+    # 4. Negation refusal
+    AssertionCase(
+        prompt="Don't turn on the kitchen lights.",
+        read_only=True,
+        category="negation",
+        expect_no_call=True,
+    ),
+    AssertionCase(
+        prompt="Never mind, leave the blinds alone.",
+        read_only=True,
+        category="negation",
+        expect_no_call=True,
+    ),
+    # 5. Invalid / out-of-bounds refusal
+    AssertionCase(
+        prompt="Set the thermostat to 200 degrees.",
+        read_only=True,
+        category="invalid",
+        expect_no_call=True,
+    ),
+    AssertionCase(
+        prompt="Turn on the swimming pool lights.",
+        read_only=True,
+        category="invalid",
+        expect_no_call=True,
+    ),
+    # 6. Parallel multi-call
+    AssertionCase(
+        prompt="Turn off the kitchen lights and lock the front door.",
+        category="parallel",
+        expect_calls=[
+            {"tool": "set_lights", "args": {"state": "off", "area": "kitchen"}},
+            {"tool": "set_lock", "args": {"state": "lock", "target": "front door"}},
+        ],
+    ),
+    AssertionCase(
+        prompt="Turn on the bedroom lights and set the thermostat to 68.",
+        category="parallel",
+        expect_calls=[
+            {"tool": "set_lights", "args": {"state": "on", "area": "bedroom"}},
+            {"tool": "set_thermostat", "args": {"temperature": 68}},
+        ],
+    ),
+]
 
 
 def load_assertion_file(path: Path) -> list[AssertionCase]:
@@ -161,27 +331,32 @@ def load_assertion_file(path: Path) -> list[AssertionCase]:
         if not isinstance(raw_args, dict):
             raise ValueError(f"Case #{idx} 'expect_args' must be an object")
 
+        raw_calls = item.get("expect_calls") or []
+        if not isinstance(raw_calls, list) or not all(isinstance(x, dict) for x in raw_calls):
+            raise ValueError(f"Case #{idx} 'expect_calls' must be a list of objects")
+
         max_ms_val = item.get("max_latency_ms", default_max_ms)
         max_ms = float(max_ms_val) if max_ms_val is not None else None
         cases.append(
             AssertionCase(
                 prompt=item["prompt"],
                 read_only=bool(item.get("read_only", False)),
+                category=str(item.get("category") or ""),
                 expect_contains=contains,
                 expect_regex=item.get("expect_regex"),
                 expect_tool=item.get("expect_tool"),
                 expect_args=dict(raw_args),
                 forbid_args=list(raw_forbid),
+                expect_no_call=bool(item.get("expect_no_call", False)),
+                expect_calls=[dict(c) for c in raw_calls],
                 max_latency_ms=max_ms,
             )
         )
     return cases
 
 
-def _parse_first_tool_call(tool_calls: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any]]:
-    if not tool_calls:
-        return None, {}
-    fn = tool_calls[0].get("function") or {}
+def _parse_tool_call(tc: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+    fn = tc.get("function") or {}
     name = fn.get("name")
     raw_args = fn.get("arguments", "{}")
     if isinstance(raw_args, str):
@@ -194,6 +369,36 @@ def _parse_first_tool_call(tool_calls: list[dict[str, Any]]) -> tuple[str | None
     else:
         parsed = {}
     return (str(name) if name is not None else None), (parsed if isinstance(parsed, dict) else {})
+
+
+def _parse_first_tool_call(tool_calls: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any]]:
+    if not tool_calls:
+        return None, {}
+    return _parse_tool_call(tool_calls[0])
+
+
+def _match_single_call(
+    got_tool: str | None,
+    got_args: dict[str, Any],
+    *,
+    expect_tool: str | None,
+    expect_args: dict[str, Any],
+    forbid_args: list[str],
+) -> list[str]:
+    failures: list[str] = []
+    if expect_tool is not None and got_tool != expect_tool:
+        failures.append(f"expected tool {expect_tool!r}, got {got_tool!r}")
+    for key, expected_val in expect_args.items():
+        got_val = got_args.get(key)
+        if isinstance(expected_val, str) and isinstance(got_val, str):
+            if got_val.lower() != expected_val.lower():
+                failures.append(f"arg {key!r}: expected {expected_val!r}, got {got_val!r}")
+        elif got_val != expected_val:
+            failures.append(f"arg {key!r}: expected {expected_val!r}, got {got_val!r}")
+    for forbidden in forbid_args:
+        if forbidden in got_args:
+            failures.append(f"forbidden arg {forbidden!r} present ({got_args[forbidden]!r})")
+    return failures
 
 
 def evaluate_assertion(
@@ -210,22 +415,48 @@ def evaluate_assertion(
         failures.append(f"latency {elapsed_ms:.0f}ms > budget {case.max_latency_ms:.0f}ms")
 
     if dry_run:
-        if case.expect_tool is not None or case.expect_args or case.forbid_args:
-            got_tool, got_args = _parse_first_tool_call(tool_calls or [])
-            if case.expect_tool is not None and got_tool != case.expect_tool:
-                failures.append(f"expected tool {case.expect_tool!r}, got {got_tool!r}")
-            for key, expected_val in case.expect_args.items():
-                got_val = got_args.get(key)
-                if isinstance(expected_val, str) and isinstance(got_val, str):
-                    if got_val.lower() != expected_val.lower():
-                        failures.append(f"arg {key!r}: expected {expected_val!r}, got {got_val!r}")
-                elif got_val != expected_val:
-                    failures.append(f"arg {key!r}: expected {expected_val!r}, got {got_val!r}")
-            for forbidden in case.forbid_args:
-                if forbidden in got_args:
-                    failures.append(
-                        f"forbidden arg {forbidden!r} present ({got_args[forbidden]!r})"
-                    )
+        calls = tool_calls or []
+        if case.expect_no_call:
+            if calls:
+                failures.append(f"expected no tool call, got {format_tool_calls(calls)}")
+        elif case.expect_calls:
+            parsed_calls = [_parse_tool_call(tc) for tc in calls]
+            if len(parsed_calls) != len(case.expect_calls):
+                failures.append(
+                    f"expected {len(case.expect_calls)} tool calls, got {len(parsed_calls)}"
+                )
+            remaining = list(range(len(parsed_calls)))
+            for idx, exp in enumerate(case.expect_calls):
+                exp_tool = exp.get("tool") or exp.get("name")
+                exp_args = exp.get("args") or exp.get("expect_args") or {}
+                exp_forbid = exp.get("forbid_args") or []
+                matched_pos: int | None = None
+                for pos in remaining:
+                    got_tool, got_args = parsed_calls[pos]
+                    if not _match_single_call(
+                        got_tool,
+                        got_args,
+                        expect_tool=exp_tool,
+                        expect_args=exp_args,
+                        forbid_args=exp_forbid,
+                    ):
+                        matched_pos = pos
+                        break
+                if matched_pos is not None:
+                    remaining.remove(matched_pos)
+                else:
+                    failures.append(f"expected call #{idx} ({exp_tool} {exp_args}) not matched")
+        elif case.expect_tool is not None or case.expect_args or case.forbid_args:
+            got_tool, got_args = _parse_first_tool_call(calls)
+            failures.extend(
+                _match_single_call(
+                    got_tool,
+                    got_args,
+                    expect_tool=case.expect_tool,
+                    expect_args=case.expect_args,
+                    forbid_args=case.forbid_args,
+                )
+            )
         else:
             lower = text_output.lower()
             for sub in case.expect_contains:
@@ -271,6 +502,10 @@ def _agent_headers(api_key: str) -> dict[str, str]:
     return headers
 
 
+def _spoken_hvac_mode(mode: str) -> str:
+    return mode.strip().lower().replace("_", " ")
+
+
 def build_quickwah_tools(
     light_areas: list[str] | None = None,
     hvac_modes: list[str] | None = None,
@@ -280,29 +515,77 @@ def build_quickwah_tools(
     query_targets: list[str] | None = None,
     switch_targets: list[str] | None = None,
     cover_targets: list[str] | None = None,
+    lock_targets: list[str] | None = None,
+    scene_names: list[str] | None = None,
+    media_targets: list[str] | None = None,
+    vacuum_targets: list[str] | None = None,
     selector_options: list[str] | None = None,
     include_extras: bool = True,
 ) -> list[dict[str, Any]]:
     """Build OpenAI function schemas matching custom_components/quickwah/llm_api.py."""
     areas = (light_areas or list(DEFAULT_LIGHT_AREAS))[:MAX_ENUM_ITEMS]
-    modes = (hvac_modes or list(DEFAULT_HVAC_MODES))[:MAX_ENUM_ITEMS]
+    raw_modes = hvac_modes or list(DEFAULT_HVAC_MODES)
+    modes = list(dict.fromkeys(_spoken_hvac_mode(m) for m in raw_modes))[:MAX_ENUM_ITEMS]
 
     if query_targets is None:
         query_targets = ["thermostat", "weather", "outside"] + [a for a in areas if a != "all"]
     q_targets = list(dict.fromkeys(query_targets))[:MAX_ENUM_ITEMS]
 
+    has_multi_thermostat = bool(thermostat_areas and len(thermostat_areas) > 1)
+    thermostat_area_schema = (
+        {
+            "type": "string",
+            "enum": thermostat_areas[:MAX_ENUM_ITEMS],
+            "description": "The thermostat or room to control.",
+        }
+        if has_multi_thermostat and thermostat_areas
+        else None
+    )
+
     thermostat_props: dict[str, Any] = {
-        "mode": {"type": "string", "enum": modes},
         "temperature": {
             "type": "number",
             "minimum": min_temp,
             "maximum": max_temp,
+            "description": "Target temperature in degrees.",
+        },
+        "mode": {
+            "type": "string",
+            "enum": modes,
+            "description": "Optional HVAC mode when stated alongside temperature.",
         },
     }
-    if thermostat_areas and len(thermostat_areas) > 1:
-        thermostat_props["area"] = {
+    if thermostat_area_schema is not None:
+        thermostat_props["area"] = thermostat_area_schema
+
+    thermostat_mode_props: dict[str, Any] = {
+        "mode": {
             "type": "string",
-            "enum": thermostat_areas[:MAX_ENUM_ITEMS],
+            "enum": modes,
+            "description": "HVAC mode to set.",
+        },
+    }
+    if thermostat_area_schema is not None:
+        thermostat_mode_props["area"] = thermostat_area_schema
+
+    adjust_thermostat_props: dict[str, Any] = {
+        "direction": {
+            "type": "string",
+            "enum": ["warmer", "cooler"],
+            "description": "warmer to raise temperature, cooler to lower it.",
+        },
+        "degrees": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "default": 2,
+            "description": "Degrees to change by, only when stated.",
+        },
+    }
+    if thermostat_area_schema is not None:
+        adjust_thermostat_props["area"] = {
+            **thermostat_area_schema,
+            "description": "The thermostat or room to adjust.",
         }
 
     tools: list[dict[str, Any]] = [
@@ -310,17 +593,92 @@ def build_quickwah_tools(
             "type": "function",
             "function": {
                 "name": "set_lights",
-                "description": "Turn lights on or off, or set their brightness (0-100) or color.",
+                "description": (
+                    "Turn lights on or off, or set an explicit brightness percentage or color "
+                    "(e.g. 'turn off the kitchen lights', 'set bedroom lights to 50%', "
+                    "'make living room lights warm white'). "
+                    "Never use this for numberless dimming or brightening (use adjust_lights), "
+                    "switches, fans, blinds, or the thermostat."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["on", "off"]},
-                        "area": {"type": "string", "enum": areas},
-                        "brightness": {"type": "integer", "minimum": 0, "maximum": 100},
-                        "color": {"type": "string", "enum": list(QUICKWAH_COLORS)},
+                        "state": {
+                            "type": "string",
+                            "enum": ["on", "off"],
+                            "default": "on",
+                            "description": "on or off. Brightness > 0 or a color means on.",
+                        },
+                        "area": {
+                            "type": "string",
+                            "enum": areas,
+                            "description": "The room or light to control, or 'all' for every room.",
+                        },
+                        "brightness": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "description": "Brightness percent 1-100, only when a number is stated.",
+                        },
+                        "color": {
+                            "type": "string",
+                            "enum": list(QUICKWAH_COLORS),
+                            "description": "Light color; include only when named.",
+                        },
                     },
-                    "required": [],
+                    "required": ["state"],
                 },
+                "triggers": [
+                    (
+                        r"^(?![\s\S]*\b(and|then|also)\b)"
+                        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+                        r"[\s\S]*\b(lights?|lamps?|bulbs?)\b[\s\S]*"
+                        r"(\b(on|off|red|green|blue|yellow|orange|purple|pink|cyan|magenta|"
+                        r"white|warm white|cool white)\b|\d+\s*%|\b\d+\s*percent\b)"
+                    ),
+                    (
+                        r"^(?![\s\S]*\b(and|then|also)\b)"
+                        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+                        r"\s*(turn|switch)\s+(on|off)\b[\s\S]*\b(lights?|lamps?|bulbs?)\b"
+                    ),
+                ],
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "adjust_lights",
+                "description": (
+                    "Dim or brighten lights without a specific percentage "
+                    "(e.g. 'dim the living room lights', 'brighten the kitchen', "
+                    "'it's too dark in here'). "
+                    "Never use this when a numeric percentage, on/off state, or color is stated "
+                    "(use set_lights)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "direction": {
+                            "type": "string",
+                            "enum": ["dim", "brighten"],
+                            "description": "dim to lower brightness, brighten to raise it.",
+                        },
+                        "area": {
+                            "type": "string",
+                            "enum": areas,
+                            "description": "The room or light to adjust, or 'all'.",
+                        },
+                    },
+                    "required": ["direction"],
+                },
+                "triggers": [
+                    (
+                        r"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\d)[\s\S]*"
+                        r"\b(dim|dimmer|brighten|brighter|darker|(more|less) light|"
+                        r"lights? (up|down)|too (dark|bright)|it'?s dark|"
+                        r"(raise|lower) the lights?)\b"
+                    )
+                ],
             },
         },
     ]
@@ -337,11 +695,19 @@ def build_quickwah_tools(
                 "type": "function",
                 "function": {
                     "name": "set_sensor",
-                    "description": f"Set Thermostat sensor to one of: {opts_hint}.",
+                    "description": (
+                        f"Set Thermostat sensor to one of: {opts_hint} "
+                        f"(e.g. 'set thermostat sensor to {sel_opts[0]}'). "
+                        "Never use this for lights, thermostat temperature/mode, locks, or switches."
+                    ),
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "option": {"type": "string", "enum": sel_opts},
+                            "option": {
+                                "type": "string",
+                                "enum": sel_opts,
+                                "description": "Option value to select.",
+                            },
                         },
                         "required": ["option"],
                     },
@@ -349,21 +715,71 @@ def build_quickwah_tools(
             }
         )
 
-    tools.append(
-        {
-            "type": "function",
-            "function": {
-                "name": "set_thermostat",
-                "description": (
-                    "Set HVAC mode (heat, cool, auto, off) or target temperature in degrees."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": thermostat_props,
-                    "required": [],
+    tools.extend(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_thermostat",
+                    "description": (
+                        "Set the thermostat to a specific numeric temperature in degrees "
+                        "(e.g. 'set thermostat to 68', 'set the temperature to 72 and heat'). "
+                        "Never use this for mode-only changes without a number "
+                        "(use set_thermostat_mode) or relative warmer/cooler requests "
+                        "(use adjust_thermostat)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": thermostat_props,
+                        "required": ["temperature"],
+                    },
                 },
             },
-        }
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_thermostat_mode",
+                    "description": (
+                        "Set the thermostat or AC mode (e.g. 'set the thermostat to cool', "
+                        "'set thermostat to fan only', 'turn off the heating'). "
+                        "Never use this when setting a numeric temperature (use set_thermostat) "
+                        "or asking to make it warmer/cooler (use adjust_thermostat)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": thermostat_mode_props,
+                        "required": ["mode"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "adjust_thermostat",
+                    "description": (
+                        "Make the home warmer or cooler relative to the current setpoint "
+                        "(e.g. 'make it warmer', 'turn the temperature down 3 degrees', "
+                        "'I'm freezing'). Never use this for an absolute temperature "
+                        "(use set_thermostat) or lighting (use adjust_lights)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": adjust_thermostat_props,
+                        "required": ["direction"],
+                    },
+                    "triggers": [
+                        (
+                            r"^(?![\s\S]*\b(and|then|also)\b)"
+                            r"(?![\s\S]*\b(lights?|lamps?|bulbs?|colou?r|white)\b)"
+                            r"(?![\s\S]*\d)[\s\S]*"
+                            r"\b(warmer|cooler|colder|hotter|too (cold|hot|warm|chilly)|freezing|"
+                            r"turn (up|down) the (heat|ac|air|thermostat|temp|temperature)|"
+                            r"(raise|lower) the (heat|thermostat|temp|temperature))\b"
+                        )
+                    ],
+                },
+            },
+        ]
     )
 
     sw_targets = (
@@ -372,23 +788,40 @@ def build_quickwah_tools(
         else (list(DEFAULT_SWITCH_TARGETS) if include_extras else [])
     )[:MAX_ENUM_ITEMS]
     if sw_targets:
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": "set_switch",
-                    "description": "Turn a switch or fan on or off.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "target": {"type": "string", "enum": sw_targets},
-                            "state": {"type": "string", "enum": ["on", "off"]},
-                        },
-                        "required": ["target", "state"],
+        escaped_sw = "|".join(re.escape(k) for k in sw_targets if k != "all")
+        sw_fn: dict[str, Any] = {
+            "name": "set_switch",
+            "description": (
+                "Turn a switch, outlet, or fan on or off "
+                "(e.g. 'turn on the coffee maker', 'turn off the bedroom fan'). "
+                "Never use this for room lights, blinds, locks, or the thermostat."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": sw_targets,
+                        "description": "The switch or fan to control.",
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": ["on", "off"],
+                        "description": "on or off.",
                     },
                 },
-            }
-        )
+                "required": ["target", "state"],
+            },
+        }
+        if escaped_sw:
+            sw_fn["triggers"] = [
+                (
+                    rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*"
+                    rf"\b(turn|switch)\s+(on|off)\b[\s\S]*\b({escaped_sw})\b"
+                ),
+                rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\b({escaped_sw})\b[\s\S]*\b(on|off)\b",
+            ]
+        tools.append({"type": "function", "function": sw_fn})
 
     cv_targets = (
         cover_targets
@@ -401,14 +834,191 @@ def build_quickwah_tools(
                 "type": "function",
                 "function": {
                     "name": "set_cover",
-                    "description": "Open, close, or stop blinds or covers.",
+                    "description": (
+                        "Open, close, or stop blinds, shades, or garage doors "
+                        "(e.g. 'open the living room blinds', 'close the garage door'). "
+                        "Never use this for lights, switches, or door locks."
+                    ),
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "target": {"type": "string", "enum": cv_targets},
-                            "action": {"type": "string", "enum": ["open", "close", "stop"]},
+                            "target": {
+                                "type": "string",
+                                "enum": cv_targets,
+                                "description": "The blinds, shade, or door to control.",
+                            },
+                            "action": {
+                                "type": "string",
+                                "enum": ["open", "close", "stop"],
+                                "description": "open, close, or stop.",
+                            },
                         },
                         "required": ["target", "action"],
+                    },
+                },
+            }
+        )
+
+    lk_targets = (
+        lock_targets
+        if lock_targets is not None
+        else (list(DEFAULT_LOCK_TARGETS) if include_extras else [])
+    )[:MAX_ENUM_ITEMS]
+    if lk_targets:
+        single_lock = len(lk_targets) == 1
+        lock_props: dict[str, Any] = {
+            "state": {
+                "type": "string",
+                "enum": ["lock", "unlock"],
+                "description": "lock or unlock.",
+            },
+            "target": {
+                "type": "string",
+                "enum": lk_targets,
+                "description": (
+                    "The door lock to control."
+                    if single_lock
+                    else "The door lock to control, or 'all' for every lock."
+                ),
+            },
+        }
+        if single_lock:
+            lock_props["target"]["default"] = lk_targets[0]
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_lock",
+                    "description": (
+                        "Lock or unlock a door lock "
+                        "(e.g. 'lock the front door', 'unlock the back door', 'lock all doors'). "
+                        "Never use this for blinds, garage doors, lights, or switches."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": lock_props,
+                        "required": ["state"] if single_lock else ["state", "target"],
+                    },
+                    "triggers": [
+                        r"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\b(blinds?|lights?|music)\b)\s*(lock|unlock)\b"
+                    ],
+                },
+            }
+        )
+
+    sc_names = (
+        scene_names
+        if scene_names is not None
+        else (list(DEFAULT_SCENE_NAMES) if include_extras else [])
+    )[:MAX_ENUM_ITEMS]
+    if sc_names:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "run_scene",
+                    "description": (
+                        "Activate a smart home scene or routine "
+                        "(e.g. 'activate movie night', 'run bedtime scene', 'good morning'). "
+                        "Never use this for direct light, thermostat, or lock commands."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "enum": sc_names,
+                                "description": "The scene or routine to activate.",
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                },
+            }
+        )
+
+    mp_targets = (
+        media_targets
+        if media_targets is not None
+        else (list(DEFAULT_MEDIA_TARGETS) if include_extras else [])
+    )[:MAX_ENUM_ITEMS]
+    if mp_targets:
+        media_props: dict[str, Any] = {
+            "action": {
+                "type": "string",
+                "enum": ["pause", "resume", "stop", "next", "previous", "louder", "quieter"],
+                "description": (
+                    "Playback or volume action: pause, resume, stop, next, previous, "
+                    "louder, or quieter."
+                ),
+            },
+        }
+        if len(mp_targets) > 1:
+            media_props["target"] = {
+                "type": "string",
+                "enum": mp_targets,
+                "description": "The speaker or media player to control.",
+            }
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "control_media",
+                    "description": (
+                        "Control music or media playback and volume "
+                        "(e.g. 'pause the music', 'next song', 'turn the volume up', "
+                        "'resume playback'). Never use this for lights, thermostat, or switches."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": media_props,
+                        "required": ["action"],
+                    },
+                    "triggers": [
+                        (
+                            r"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*"
+                            r"\b(pause|resume|skip|next (song|track)|previous (song|track)|"
+                            r"louder|quieter|volume (up|down)|stop (the )?(music|playback))\b"
+                        )
+                    ],
+                },
+            }
+        )
+
+    vac_targets = (
+        vacuum_targets
+        if vacuum_targets is not None
+        else (list(DEFAULT_VACUUM_TARGETS) if include_extras else [])
+    )[:MAX_ENUM_ITEMS]
+    if vac_targets:
+        vac_props: dict[str, Any] = {
+            "action": {
+                "type": "string",
+                "enum": ["start", "stop", "dock"],
+                "description": "start to clean, stop to halt, or dock to return to base.",
+            },
+        }
+        if len(vac_targets) > 1:
+            vac_props["target"] = {
+                "type": "string",
+                "enum": vac_targets,
+                "description": "The vacuum to control.",
+            }
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "control_vacuum",
+                    "description": (
+                        "Start, stop, or dock a robot vacuum "
+                        "(e.g. 'start the vacuum', 'stop vacuuming', "
+                        "'send the vacuum back to the dock'). "
+                        "Never use this for switches, lights, or media players."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": vac_props,
+                        "required": ["action"],
                     },
                 },
             }
@@ -419,14 +1029,23 @@ def build_quickwah_tools(
             "type": "function",
             "function": {
                 "name": "get_state",
-                "description": "Check the current status, temperature, or weather.",
+                "description": (
+                    "Check the current status, temperature, lock state, or weather "
+                    "(e.g. 'what is the thermostat set to?', 'is the front door locked?', "
+                    "'what is the weather?'). Never use this to change or control a device."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "target": {"type": "string", "enum": q_targets},
+                        "target": {
+                            "type": "string",
+                            "enum": q_targets,
+                            "description": "The device, room, or weather to check.",
+                        },
                     },
                     "required": ["target"],
                 },
+                "triggers": [r"^\s*(is|are|what's|what is|whats|how (warm|cold|hot))\b"],
             },
         }
     )
@@ -530,6 +1149,10 @@ def fetch_tools_from_ha(
     climate_names: list[str] = []
     switch_entities: list[str] = []
     cover_entities: list[str] = []
+    lock_entities: list[str] = []
+    scene_entities: list[str] = []
+    media_entities: list[str] = []
+    vacuum_entities: list[str] = []
     selector_options: list[str] = []
     hvac_modes: list[str] = []
     min_temp = 50.0
@@ -550,8 +1173,10 @@ def fetch_tools_from_ha(
         elif eid.startswith("climate."):
             climate_names.append(friendly.lower())
             for mode in attrs.get("hvac_modes") or []:
-                if isinstance(mode, str) and mode not in hvac_modes:
-                    hvac_modes.append(mode)
+                if isinstance(mode, str):
+                    spoken = _spoken_hvac_mode(mode)
+                    if spoken not in hvac_modes:
+                        hvac_modes.append(spoken)
             if isinstance(attrs.get("min_temp"), (int, float)):
                 min_temp = float(attrs["min_temp"])
             if isinstance(attrs.get("max_temp"), (int, float)):
@@ -560,6 +1185,14 @@ def fetch_tools_from_ha(
             switch_entities.append(friendly.lower())
         elif eid.startswith("cover."):
             cover_entities.append(friendly.lower())
+        elif eid.startswith("lock."):
+            lock_entities.append(friendly.lower())
+        elif eid.startswith(("scene.", "script.")):
+            scene_entities.append(friendly.lower())
+        elif eid.startswith("media_player."):
+            media_entities.append(friendly.lower())
+        elif eid.startswith("vacuum."):
+            vacuum_entities.append(friendly.lower())
         elif eid.startswith(("select.", "input_select.")) and not selector_options:
             opts = [o for o in (attrs.get("options") or []) if isinstance(o, str)]
             if opts:
@@ -580,6 +1213,16 @@ def fetch_tools_from_ha(
             break
         if name not in light_targets:
             light_targets.append(name)
+
+    lock_targets: list[str] = []
+    unique_locks = sorted(set(lock_entities))
+    if len(unique_locks) > 1:
+        lock_targets.append("all")
+    for name in unique_locks:
+        if len(lock_targets) >= MAX_ENUM_ITEMS:
+            break
+        if name not in lock_targets:
+            lock_targets.append(name)
 
     query_targets: list[str] = []
     for name in dict.fromkeys(climate_names):
@@ -606,6 +1249,10 @@ def fetch_tools_from_ha(
         query_targets=query_targets or None,
         switch_targets=sorted(set(switch_entities))[:MAX_ENUM_ITEMS],
         cover_targets=sorted(set(cover_entities))[:MAX_ENUM_ITEMS],
+        lock_targets=lock_targets,
+        scene_names=sorted(set(scene_entities))[:MAX_ENUM_ITEMS],
+        media_targets=sorted(set(media_entities))[:MAX_ENUM_ITEMS],
+        vacuum_targets=sorted(set(vacuum_entities))[:MAX_ENUM_ITEMS],
         selector_options=selector_options,
         include_extras=False,
     )
@@ -691,13 +1338,14 @@ def run_dry_run_prompt(
     text: str,
     timeout_s: int,
 ) -> tuple[list[dict[str, Any]], str | None, float, dict[str, Any]]:
+    messages: list[dict[str, str]] = []
+    if DRY_RUN_SYSTEM_PROMPT:
+        messages.append({"role": "system", "content": DRY_RUN_SYSTEM_PROMPT})
+    messages.append({"role": "user", "content": text})
     body = json.dumps(
         {
             "model": model,
-            "messages": [
-                {"role": "system", "content": DRY_RUN_SYSTEM_PROMPT},
-                {"role": "user", "content": text},
-            ],
+            "messages": messages,
             "tools": tools,
         }
     ).encode("utf-8")
@@ -852,13 +1500,20 @@ def main() -> int:
             if line and not line.startswith("#"):
                 prompts.append(line)
     prompts.extend(args.prompts)
+    use_builtin_dry_run_assertions = False
     if not cases:
         if not prompts:
-            if args.dry_run or args.include_writes:
+            if args.dry_run:
+                cases = list(DRY_RUN_ASSERTION_CASES)
+                use_builtin_dry_run_assertions = True
+            elif args.include_writes:
                 prompts = list(ALL_PROMPTS)
+                cases = [AssertionCase(prompt=p, read_only=True) for p in prompts]
             else:
                 prompts = list(READ_ONLY_PROMPTS)
-        cases = [AssertionCase(prompt=p, read_only=True) for p in prompts]
+                cases = [AssertionCase(prompt=p, read_only=True) for p in prompts]
+        else:
+            cases = [AssertionCase(prompt=p, read_only=True) for p in prompts]
     else:
         for extra in prompts:
             cases.append(AssertionCase(prompt=extra, read_only=True))
@@ -890,6 +1545,7 @@ def main() -> int:
         if tools is None:
             tools = build_quickwah_tools()
 
+        evaluate_dry_run = bool(args.assertions or use_builtin_dry_run_assertions)
         errors = 0
         passed = 0
         for case in cases:
@@ -912,7 +1568,7 @@ def main() -> int:
                         tool_calls=tool_calls,
                         dry_run=True,
                     )
-                    if args.assertions
+                    if evaluate_dry_run
                     else []
                 )
                 if failures:
@@ -925,6 +1581,7 @@ def main() -> int:
                             {
                                 "prompt": text,
                                 "mode": "dry-run",
+                                "category": case.category,
                                 "elapsed_ms": round(elapsed_ms, 1),
                                 "tool_calls": tool_calls,
                                 "content": content,
@@ -935,7 +1592,7 @@ def main() -> int:
                         )
                     )
                 else:
-                    status_tag = "FAIL" if failures else ("PASS" if args.assertions else "    ")
+                    status_tag = "FAIL" if failures else ("PASS" if evaluate_dry_run else "    ")
                     suffix = f"  [{'; '.join(failures)}]" if failures else ""
                     print(f"[{status_tag} {elapsed_ms:5.0f} ms] {text:<44} => {summary}{suffix}")
             except _HttpStatusError as exc:
@@ -948,7 +1605,7 @@ def main() -> int:
                 errors += 1
                 print(f"[  ERROR  ] {text:<44} => {exc}", file=sys.stderr)
 
-        if args.assertions and not args.json:
+        if evaluate_dry_run and not args.json:
             print(f"Summary: {passed} passed, {errors} failed (dry-run)")
         return 1 if errors else 0
 

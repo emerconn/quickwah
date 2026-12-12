@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import re
+from typing import Any, ClassVar
 
 import probatio as vol
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
@@ -39,11 +40,50 @@ COLOR_SERVICE_DATA: dict[str, dict[str, Any]] = {
     "cyan": {"rgb_color": [0, 255, 255]},
     "magenta": {"rgb_color": [255, 0, 255]},
     "white": {"color_temp_kelvin": 4000},
-    "warm_white": {"color_temp_kelvin": 2700},
-    "cool_white": {"color_temp_kelvin": 5000},
+    "warm white": {"color_temp_kelvin": 2700},
+    "cool white": {"color_temp_kelvin": 5000},
 }
 
-DEFAULT_HVAC_MODES = ["heat", "cool", "heat_cool", "auto", "off"]
+DEFAULT_HVAC_MODES: list[str] = ["heat", "cool", "heat cool", "auto", "off"]
+
+_HVAC_MODE_TO_SPOKEN: dict[str, str] = {
+    "heat_cool": "heat cool",
+    "fan_only": "fan only",
+}
+_SPOKEN_TO_HVAC_MODE: dict[str, str] = {
+    "heat cool": "heat_cool",
+    "fan only": "fan_only",
+}
+
+
+def _hvac_mode_to_spoken(mode: str) -> str:
+    cleaned = mode.strip().lower()
+    return _HVAC_MODE_TO_SPOKEN.get(cleaned, cleaned.replace("_", " "))
+
+
+def _spoken_to_hvac_mode(mode: str) -> str:
+    cleaned = mode.strip().lower()
+    return _SPOKEN_TO_HVAC_MODE.get(cleaned, cleaned)
+
+
+def _normalize_hvac_modes(modes: list[str]) -> list[str]:
+    spoken: list[str] = []
+    for raw in modes:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        label = _hvac_mode_to_spoken(raw)
+        if label not in spoken:
+            spoken.append(label)
+        if len(spoken) >= MAX_ENUM_ITEMS:
+            break
+    return spoken or list(DEFAULT_HVAC_MODES)
+
+
+def _normalize_color_key(color: Any) -> str | None:
+    if not isinstance(color, str):
+        return None
+    normalized = color.strip().lower().replace("_", " ")
+    return normalized if normalized in COLOR_SERVICE_DATA else None
 
 
 def _speech(text: str) -> llm.ToolResult:
@@ -166,6 +206,27 @@ def _format_target_phrase(key: str, label: str, noun_plural: str) -> str:
     return f"the {label} {noun_plural}"
 
 
+def _resolve_area_target(
+    raw_target: Any,
+    targets: dict[str, list[str]],
+    default_target: str | None,
+) -> str | None:
+    if isinstance(raw_target, str) and raw_target.strip():
+        candidate = raw_target.strip().lower()
+        if candidate == "everywhere":
+            candidate = "all"
+        return candidate
+    if default_target and default_target in targets:
+        return default_target
+    if "all" in targets:
+        return "all"
+    return next(iter(targets), None)
+
+
+def _format_temp(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+
 def _select_tool_name(
     obj_id: str,
     colliding_prefixes: tuple[str, ...],
@@ -186,19 +247,29 @@ def _select_tool_name(
 
 
 class SetLightsTool(llm.Tool):
-    """Turn lights on or off, or set their brightness or color.
-
-    Uses `action`, `area`, `brightness`, `color` (alphabetical order) with optional
-    properties so Needle 3's GBNF decoder offers `action` and `brightness` before
-    the 12-item `color` enum—preventing color hallucinations on on/off and dimming
-    commands.
-    """
+    """Turn lights on or off, or set an explicit brightness percentage or color."""
 
     name = "set_lights"
     title = "Set Lights"
-    description = "Turn lights on or off, or set their brightness (0-100) or color."
+    description = (
+        "Turn lights on or off, or set an explicit brightness percentage or color "
+        "(e.g. 'turn off the kitchen lights', 'set bedroom lights to 50%', "
+        "'make living room lights warm white'). "
+        "Never use this for numberless dimming or brightening (use adjust_lights), "
+        "switches, fans, blinds, or the thermostat."
+    )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
+    triggers: tuple[str, ...] = (
+        r"^(?![\s\S]*\b(and|then|also)\b)"
+        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+        r"[\s\S]*\b(lights?|lamps?|bulbs?)\b[\s\S]*"
+        r"(\b(on|off|red|green|blue|yellow|orange|purple|pink|cyan|magenta|"
+        r"white|warm white|cool white)\b|\d+\s*%|\b\d+\s*percent\b)",
+        r"^(?![\s\S]*\b(and|then|also)\b)"
+        r"(?![\s\S]*\b(dim|dimmer|brighten|brighter|darker)\b)"
+        r"\s*(turn|switch)\s+(on|off)\b[\s\S]*\b(lights?|lamps?|bulbs?)\b",
+    )
 
     def __init__(
         self,
@@ -212,12 +283,42 @@ class SetLightsTool(llm.Tool):
         keys = list(targets.keys())
         self.parameters = vol.Schema(
             {
-                vol.Optional("action"): vol.In(["on", "off"]),
-                vol.Optional("area"): vol.In(keys),
-                vol.Optional("brightness"): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
-                vol.Optional("color"): vol.In(list(COLOR_SERVICE_DATA.keys())),
+                vol.Required(
+                    "state",
+                    default="on",
+                    description="on or off. Brightness > 0 or a color means on.",
+                ): vol.In(["on", "off"]),
+                vol.Optional(
+                    "area",
+                    description="The room or light to control, or 'all' for every room.",
+                ): vol.In(keys),
+                vol.Optional(
+                    "brightness",
+                    description="Brightness percent 1-100, only when a number is stated.",
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
+                vol.Optional(
+                    "color",
+                    description="Light color; include only when named.",
+                ): vol.In(list(COLOR_SERVICE_DATA.keys())),
             }
         )
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "state": {
+                "description": "on or off. Brightness > 0 or a color means on.",
+                "default": "on",
+            },
+            "area": {
+                "description": "The room or light to control, or 'all' for every room.",
+            },
+            "brightness": {
+                "description": "Brightness percent 1-100, only when a number is stated.",
+                "minimum": 1,
+                "maximum": 100,
+            },
+            "color": {
+                "description": "Light color; include only when named.",
+            },
+        }
 
     async def async_call(
         self,
@@ -226,22 +327,22 @@ class SetLightsTool(llm.Tool):
         llm_context: llm.LLMContext,
     ) -> llm.ToolResult:
         args = tool_input.tool_args
-        target = args.get("area") or self._default_target or "all"
-        entity_ids = self._targets.get(target)
-        if not entity_ids:
+        target = _resolve_area_target(args.get("area"), self._targets, self._default_target)
+        entity_ids = self._targets.get(target) if target else None
+        if not target or not entity_ids:
             return _error(f"Unknown light target '{target}'")
 
         label = self._labels.get(target, target)
         phrase = _format_target_phrase(target, label, "lights")
-        action = args.get("action") or args.get("state")
+        state = args.get("state") or args.get("action")
         brightness = (
             args.get("brightness") if args.get("brightness") is not None else args.get("level")
         )
-        color = args.get("color")
+        color_key = _normalize_color_key(args.get("color"))
 
-        has_color = isinstance(color, str) and color in COLOR_SERVICE_DATA
+        has_color = color_key is not None
         positive_brightness = brightness is not None and int(brightness) > 0
-        if (action == "off" and not has_color and not positive_brightness) or (
+        if (state == "off" and not has_color and not positive_brightness) or (
             brightness is not None and int(brightness) <= 0
         ):
             await hass.services.async_call(
@@ -256,8 +357,8 @@ class SetLightsTool(llm.Tool):
         service_data: dict[str, Any] = {"entity_id": entity_ids}
         if brightness is not None:
             service_data["brightness_pct"] = int(brightness)
-        if color is not None and color in COLOR_SERVICE_DATA:
-            service_data.update(COLOR_SERVICE_DATA[color])
+        if color_key is not None:
+            service_data.update(COLOR_SERVICE_DATA[color_key])
 
         await hass.services.async_call(
             "light",
@@ -267,22 +368,117 @@ class SetLightsTool(llm.Tool):
             context=llm_context.context,
         )
 
-        color_spoken = color.replace("_", " ") if isinstance(color, str) else None
-        if color_spoken and brightness is not None:
-            return _speech(f"Set {phrase} to {color_spoken} at {brightness}%.")
-        if color_spoken:
-            return _speech(f"Set {phrase} to {color_spoken}.")
+        if color_key and brightness is not None:
+            return _speech(f"Set {phrase} to {color_key} at {brightness}%.")
+        if color_key:
+            return _speech(f"Set {phrase} to {color_key}.")
         if brightness is not None:
             return _speech(f"Set {phrase} to {brightness}%.")
         return _speech(f"Turned {phrase} on.")
 
 
+class AdjustLightsTool(llm.Tool):
+    """Dim or brighten lights without a specific percentage."""
+
+    name = "adjust_lights"
+    title = "Adjust Lights"
+    description = (
+        "Dim or brighten lights without a specific percentage "
+        "(e.g. 'dim the living room lights', 'brighten the kitchen', 'it's too dark in here'). "
+        "Never use this when a numeric percentage, on/off state, or color is stated "
+        "(use set_lights)."
+    )
+    annotations = _WRITE_ANNOTATIONS
+    integration = _INTEGRATION
+    triggers: tuple[str, ...] = (
+        r"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\d)[\s\S]*"
+        r"\b(dim|dimmer|brighten|brighter|darker|(more|less) light|"
+        r"lights? (up|down)|too (dark|bright)|it'?s dark|(raise|lower) the lights?)\b",
+    )
+
+    def __init__(
+        self,
+        targets: dict[str, list[str]],
+        labels: dict[str, str],
+        default_target: str | None,
+    ) -> None:
+        self._targets = targets
+        self._labels = labels
+        self._default_target = default_target
+        keys = list(targets.keys())
+        self.parameters = vol.Schema(
+            {
+                vol.Required(
+                    "direction",
+                    description="dim to lower brightness, brighten to raise it.",
+                ): vol.In(["dim", "brighten"]),
+                vol.Optional(
+                    "area",
+                    description="The room or light to adjust, or 'all'.",
+                ): vol.In(keys),
+            }
+        )
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "direction": {
+                "description": "dim to lower brightness, brighten to raise it.",
+            },
+            "area": {
+                "description": "The room or light to adjust, or 'all'.",
+            },
+        }
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        args = tool_input.tool_args
+        direction = str(args.get("direction") or "").strip().lower()
+        if direction not in ("dim", "brighten"):
+            return _error(f"Unknown light direction '{direction}'")
+
+        target = _resolve_area_target(args.get("area"), self._targets, self._default_target)
+        entity_ids = self._targets.get(target) if target else None
+        if not target or not entity_ids:
+            return _error(f"Unknown light target '{target}'")
+
+        current_pcts: list[int] = []
+        for eid in entity_ids:
+            st = hass.states.get(eid)
+            if st is None or st.state != "on":
+                continue
+            raw_b = st.attributes.get("brightness")
+            if isinstance(raw_b, (int, float)):
+                current_pcts.append(max(1, min(100, round(float(raw_b) * 100.0 / 255.0))))
+
+        current_pct = round(sum(current_pcts) / len(current_pcts)) if current_pcts else 70
+        new_pct = max(10, current_pct - 35) if direction == "dim" else min(100, current_pct + 35)
+
+        await hass.services.async_call(
+            "light",
+            "turn_on",
+            {"entity_id": entity_ids, "brightness_pct": new_pct},
+            blocking=True,
+            context=llm_context.context,
+        )
+        label = self._labels.get(target, target)
+        phrase = _format_target_phrase(target, label, "lights")
+        verb = "Dimmed" if direction == "dim" else "Brightened"
+        return _speech(f"{verb} {phrase} to {new_pct}%.")
+
+
 class SetThermostatTool(llm.Tool):
-    """Set thermostat target temperature and/or HVAC mode."""
+    """Set thermostat target temperature (and optional HVAC mode)."""
 
     name = "set_thermostat"
     title = "Set Thermostat"
-    description = "Set HVAC mode (heat, cool, auto, off) or target temperature in degrees."
+    description = (
+        "Set the thermostat to a specific numeric temperature in degrees "
+        "(e.g. 'set thermostat to 68', 'set the temperature to 72 and heat'). "
+        "Never use this for mode-only changes without a number (use set_thermostat_mode) "
+        "or relative warmer/cooler requests (use adjust_thermostat)."
+    )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
 
@@ -300,14 +496,37 @@ class SetThermostatTool(llm.Tool):
         self._default_target = default_target
         self._min_temp = min_temp
         self._max_temp = max_temp
+        spoken_modes = _normalize_hvac_modes(modes)
         schema: dict[Any, Any] = {
-            vol.Optional("mode"): vol.In(modes[:MAX_ENUM_ITEMS]),
-            vol.Optional("temperature"): vol.All(
-                vol.Coerce(float), vol.Range(min=min_temp, max=max_temp)
-            ),
+            vol.Required(
+                "temperature",
+                description="Target temperature in degrees.",
+            ): vol.All(vol.Coerce(float), vol.Range(min=min_temp, max=max_temp)),
+            vol.Optional(
+                "mode",
+                description="Optional HVAC mode when stated alongside temperature.",
+            ): vol.In(spoken_modes),
+        }
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "temperature": {
+                "description": "Target temperature in degrees.",
+                "minimum": min_temp,
+                "maximum": max_temp,
+            },
+            "mode": {
+                "description": "Optional HVAC mode when stated alongside temperature.",
+            },
         }
         if default_target is None:
-            schema[vol.Optional("area")] = vol.In(list(targets.keys()))
+            schema[
+                vol.Optional(
+                    "area",
+                    description="The thermostat or room to control.",
+                )
+            ] = vol.In(list(targets.keys()))
+            self.parameter_info["area"] = {
+                "description": "The thermostat or room to control.",
+            }
         self.parameters = vol.Schema(schema)
 
     async def async_call(
@@ -328,10 +547,11 @@ class SetThermostatTool(llm.Tool):
         temperature = args.get("temperature")
 
         if mode is not None:
+            raw_mode = _spoken_to_hvac_mode(str(mode))
             await hass.services.async_call(
                 "climate",
                 "set_hvac_mode",
-                {"entity_id": entity_ids, "hvac_mode": mode},
+                {"entity_id": entity_ids, "hvac_mode": raw_mode},
                 blocking=True,
                 context=llm_context.context,
             )
@@ -349,12 +569,8 @@ class SetThermostatTool(llm.Tool):
             else:
                 temperature = None
 
-        mode_spoken = mode.replace("_", " ") if isinstance(mode, str) else None
-        temp_str = (
-            str(int(temperature))
-            if isinstance(temperature, (int, float)) and float(temperature).is_integer()
-            else str(temperature)
-        )
+        mode_spoken = _hvac_mode_to_spoken(mode) if isinstance(mode, str) else None
+        temp_str = _format_temp(float(temperature)) if isinstance(temperature, (int, float)) else ""
         if mode_spoken is not None and temperature is not None:
             return _speech(f"Set {phrase} to {mode_spoken} at {temp_str} degrees.")
         if mode_spoken is not None:
@@ -364,12 +580,202 @@ class SetThermostatTool(llm.Tool):
         return _speech(f"Updated {phrase}.")
 
 
+class SetThermostatModeTool(llm.Tool):
+    """Set thermostat or AC HVAC mode without changing numeric temperature."""
+
+    name = "set_thermostat_mode"
+    title = "Set Thermostat Mode"
+    description = (
+        "Set the thermostat or AC mode (e.g. 'set the thermostat to cool', "
+        "'set thermostat to fan only', 'turn off the heating'). "
+        "Never use this when setting a numeric temperature (use set_thermostat) "
+        "or asking to make it warmer/cooler (use adjust_thermostat)."
+    )
+    annotations = _WRITE_ANNOTATIONS
+    integration = _INTEGRATION
+
+    def __init__(
+        self,
+        targets: dict[str, list[str]],
+        labels: dict[str, str],
+        modes: list[str],
+        default_target: str | None,
+    ) -> None:
+        self._targets = targets
+        self._labels = labels
+        self._default_target = default_target
+        spoken_modes = _normalize_hvac_modes(modes)
+        schema: dict[Any, Any] = {
+            vol.Required("mode", description="HVAC mode to set."): vol.In(spoken_modes),
+        }
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "mode": {"description": "HVAC mode to set."},
+        }
+        if default_target is None:
+            schema[
+                vol.Optional(
+                    "area",
+                    description="The thermostat or room to control.",
+                )
+            ] = vol.In(list(targets.keys()))
+            self.parameter_info["area"] = {
+                "description": "The thermostat or room to control.",
+            }
+        self.parameters = vol.Schema(schema)
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        args = tool_input.tool_args
+        target = args.get("area") or self._default_target
+        entity_ids = self._targets.get(target) if target else None
+        if not target or not entity_ids:
+            return _error(f"Unknown thermostat target '{target}'")
+
+        raw_mode = _spoken_to_hvac_mode(str(args["mode"]))
+        await hass.services.async_call(
+            "climate",
+            "set_hvac_mode",
+            {"entity_id": entity_ids, "hvac_mode": raw_mode},
+            blocking=True,
+            context=llm_context.context,
+        )
+        label = self._labels.get(target, "thermostat")
+        phrase = f"the {label}" if not label.lower().startswith("the ") else label
+        return _speech(f"Set {phrase} to {_hvac_mode_to_spoken(raw_mode)}.")
+
+
+class AdjustThermostatTool(llm.Tool):
+    """Make the home warmer or cooler relative to the current setpoint."""
+
+    name = "adjust_thermostat"
+    title = "Adjust Thermostat"
+    description = (
+        "Make the home warmer or cooler relative to the current setpoint "
+        "(e.g. 'make it warmer', 'turn the temperature down 3 degrees', 'I'm freezing'). "
+        "Never use this for an absolute temperature (use set_thermostat) "
+        "or lighting (use adjust_lights)."
+    )
+    annotations = _WRITE_ANNOTATIONS
+    integration = _INTEGRATION
+    triggers: tuple[str, ...] = (
+        r"^(?![\s\S]*\b(and|then|also)\b)"
+        r"(?![\s\S]*\b(lights?|lamps?|bulbs?|colou?r|white)\b)"
+        r"(?![\s\S]*\d)[\s\S]*"
+        r"\b(warmer|cooler|colder|hotter|too (cold|hot|warm|chilly)|freezing|"
+        r"turn (up|down) the (heat|ac|air|thermostat|temp|temperature)|"
+        r"(raise|lower) the (heat|thermostat|temp|temperature))\b",
+    )
+
+    def __init__(
+        self,
+        targets: dict[str, list[str]],
+        labels: dict[str, str],
+        default_target: str | None,
+        min_temp: float,
+        max_temp: float,
+    ) -> None:
+        self._targets = targets
+        self._labels = labels
+        self._default_target = default_target
+        self._min_temp = min_temp
+        self._max_temp = max_temp
+        schema: dict[Any, Any] = {
+            vol.Required(
+                "direction",
+                description="warmer to raise temperature, cooler to lower it.",
+            ): vol.In(["warmer", "cooler"]),
+            vol.Optional(
+                "degrees",
+                default=2,
+                description="Degrees to change by, only when stated.",
+            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=10)),
+        }
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "direction": {
+                "description": "warmer to raise temperature, cooler to lower it.",
+            },
+            "degrees": {
+                "description": "Degrees to change by, only when stated.",
+                "default": 2,
+                "minimum": 1,
+                "maximum": 10,
+            },
+        }
+        if default_target is None:
+            schema[
+                vol.Optional(
+                    "area",
+                    description="The thermostat or room to adjust.",
+                )
+            ] = vol.In(list(targets.keys()))
+            self.parameter_info["area"] = {
+                "description": "The thermostat or room to adjust.",
+            }
+        self.parameters = vol.Schema(schema)
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        args = tool_input.tool_args
+        direction = str(args.get("direction") or "").strip().lower()
+        if direction not in ("warmer", "cooler"):
+            return _error(f"Unknown thermostat direction '{direction}'")
+
+        target = args.get("area") or self._default_target
+        entity_ids = self._targets.get(target) if target else None
+        if not target or not entity_ids:
+            return _error(f"Unknown thermostat target '{target}'")
+
+        raw_degrees = args.get("degrees", 2)
+        delta = max(1, min(10, abs(int(raw_degrees))))
+        signed_delta = delta if direction == "warmer" else -delta
+
+        current: float | None = None
+        for eid in entity_ids:
+            st = hass.states.get(eid)
+            if st is None:
+                continue
+            sp = st.attributes.get("temperature")
+            if isinstance(sp, (int, float)):
+                current = float(sp)
+                break
+            cur = st.attributes.get("current_temperature")
+            if isinstance(cur, (int, float)):
+                current = float(cur)
+                break
+        if current is None:
+            current = (self._min_temp + self._max_temp) / 2.0
+
+        new_temp = max(self._min_temp, min(self._max_temp, current + signed_delta))
+        await hass.services.async_call(
+            "climate",
+            "set_temperature",
+            {"entity_id": entity_ids, "temperature": new_temp},
+            blocking=True,
+            context=llm_context.context,
+        )
+        label = self._labels.get(target, "thermostat")
+        phrase = f"the {label}" if not label.lower().startswith("the ") else label
+        return _speech(f"Set {phrase} to {_format_temp(new_temp)} degrees.")
+
+
 class SetSwitchTool(llm.Tool):
     """Turn switches or fans on or off."""
 
     name = "set_switch"
     title = "Set Switch"
-    description = "Turn a switch or fan on or off."
+    description = (
+        "Turn a switch, outlet, or fan on or off "
+        "(e.g. 'turn on the coffee maker', 'turn off the bedroom fan'). "
+        "Never use this for room lights, blinds, locks, or the thermostat."
+    )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
 
@@ -378,9 +784,25 @@ class SetSwitchTool(llm.Tool):
         self._labels = labels
         self.parameters = vol.Schema(
             {
-                vol.Required("target"): vol.In(list(targets.keys())),
-                vol.Required("state"): vol.In(["on", "off"]),
+                vol.Required("target", description="The switch or fan to control."): vol.In(
+                    list(targets.keys())
+                ),
+                vol.Required("state", description="on or off."): vol.In(["on", "off"]),
             }
+        )
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "target": {"description": "The switch or fan to control."},
+            "state": {"description": "on or off."},
+        }
+        escaped = "|".join(re.escape(k) for k in targets if k != "all")
+        self.triggers: tuple[str, ...] = (
+            (
+                rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*"
+                rf"\b(turn|switch)\s+(on|off)\b[\s\S]*\b({escaped})\b",
+                rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\b({escaped})\b[\s\S]*\b(on|off)\b",
+            )
+            if escaped
+            else ()
         )
 
     async def async_call(
@@ -414,7 +836,11 @@ class SetCoverTool(llm.Tool):
 
     name = "set_cover"
     title = "Set Cover"
-    description = "Open, close, or stop blinds or covers."
+    description = (
+        "Open, close, or stop blinds, shades, or garage doors "
+        "(e.g. 'open the living room blinds', 'close the garage door'). "
+        "Never use this for lights, switches, or door locks."
+    )
     annotations = _WRITE_ANNOTATIONS
     integration = _INTEGRATION
 
@@ -423,10 +849,18 @@ class SetCoverTool(llm.Tool):
         self._labels = labels
         self.parameters = vol.Schema(
             {
-                vol.Required("target"): vol.In(list(targets.keys())),
-                vol.Required("action"): vol.In(["open", "close", "stop"]),
+                vol.Required(
+                    "target", description="The blinds, shade, or door to control."
+                ): vol.In(list(targets.keys())),
+                vol.Required("action", description="open, close, or stop."): vol.In(
+                    ["open", "close", "stop"]
+                ),
             }
         )
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "target": {"description": "The blinds, shade, or door to control."},
+            "action": {"description": "open, close, or stop."},
+        }
 
     async def async_call(
         self,
@@ -456,6 +890,332 @@ class SetCoverTool(llm.Tool):
         return _speech(f"{past} {phrase}.")
 
 
+class SetLockTool(llm.Tool):
+    """Lock or unlock exposed door locks."""
+
+    name = "set_lock"
+    title = "Set Lock"
+    description = (
+        "Lock or unlock a door lock "
+        "(e.g. 'lock the front door', 'unlock the back door', 'lock all doors'). "
+        "Never use this for blinds, garage doors, lights, or switches."
+    )
+    annotations = _WRITE_ANNOTATIONS
+    integration = _INTEGRATION
+    triggers: tuple[str, ...] = (
+        r"^(?![\s\S]*\b(and|then|also)\b)"
+        r"(?![\s\S]*\b(blinds?|lights?|music)\b)"
+        r"\s*(lock|unlock)\b",
+    )
+
+    def __init__(
+        self,
+        targets: dict[str, list[str]],
+        labels: dict[str, str],
+        default_target: str | None,
+    ) -> None:
+        self._targets = targets
+        self._labels = labels
+        self._default_target = default_target
+        schema: dict[Any, Any] = {
+            vol.Required("state", description="lock or unlock."): vol.In(["lock", "unlock"]),
+        }
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "state": {"description": "lock or unlock."},
+        }
+        if default_target is None:
+            schema[
+                vol.Required(
+                    "target",
+                    description="The door lock to control, or 'all' for every lock.",
+                )
+            ] = vol.In(list(targets.keys()))
+            self.parameter_info["target"] = {
+                "description": "The door lock to control, or 'all' for every lock.",
+            }
+        else:
+            schema[
+                vol.Optional(
+                    "target",
+                    default=default_target,
+                    description="The door lock to control.",
+                )
+            ] = vol.In(list(targets.keys()))
+            self.parameter_info["target"] = {
+                "description": "The door lock to control.",
+                "default": default_target,
+            }
+        self.parameters = vol.Schema(schema)
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        args = tool_input.tool_args
+        state = str(args.get("state") or "").strip().lower()
+        if state not in ("lock", "unlock"):
+            return _error(f"Unknown lock state '{state}'")
+
+        target = args.get("target") or self._default_target
+        entity_ids = self._targets.get(target) if target else None
+        if not target or not entity_ids:
+            return _error(f"Unknown lock target '{target}'")
+
+        await hass.services.async_call(
+            "lock",
+            state,
+            {"entity_id": entity_ids},
+            blocking=True,
+            context=llm_context.context,
+        )
+        label = self._labels.get(target, target)
+        phrase = "all locks" if target == "all" else f"the {label}"
+        verb = "Locked" if state == "lock" else "Unlocked"
+        return _speech(f"{verb} {phrase}.")
+
+
+class RunSceneTool(llm.Tool):
+    """Activate an exposed Home Assistant scene or script."""
+
+    name = "run_scene"
+    title = "Run Scene"
+    description = (
+        "Activate a smart home scene or routine "
+        "(e.g. 'activate movie night', 'run bedtime scene', 'good morning'). "
+        "Never use this for direct light, thermostat, or lock commands."
+    )
+    annotations = _WRITE_ANNOTATIONS
+    integration = _INTEGRATION
+
+    def __init__(self, targets: dict[str, list[str]], labels: dict[str, str]) -> None:
+        self._targets = targets
+        self._labels = labels
+        self.parameters = vol.Schema(
+            {
+                vol.Required("name", description="The scene or routine to activate."): vol.In(
+                    list(targets.keys())
+                ),
+            }
+        )
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "name": {"description": "The scene or routine to activate."},
+        }
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        name = str(tool_input.tool_args.get("name") or "").strip().lower()
+        entity_ids = self._targets.get(name)
+        if not entity_ids:
+            return _error(f"Unknown scene '{name}'")
+
+        for eid in entity_ids:
+            domain = eid.split(".", 1)[0]
+            service_domain = "script" if domain == "script" else "scene"
+            await hass.services.async_call(
+                service_domain,
+                "turn_on",
+                {"entity_id": eid},
+                blocking=True,
+                context=llm_context.context,
+            )
+        label = self._labels.get(name, name)
+        return _speech(f"Activated {label}.")
+
+
+class ControlMediaTool(llm.Tool):
+    """Control playback and volume on exposed media players."""
+
+    name = "control_media"
+    title = "Control Media"
+    description = (
+        "Control music or media playback and volume "
+        "(e.g. 'pause the music', 'next song', 'turn the volume up', 'resume playback'). "
+        "Never use this for lights, thermostat, or switches."
+    )
+    annotations = _WRITE_ANNOTATIONS
+    integration = _INTEGRATION
+    triggers: tuple[str, ...] = (
+        r"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*"
+        r"\b(pause|resume|skip|next (song|track)|previous (song|track)|"
+        r"louder|quieter|volume (up|down)|stop (the )?(music|playback))\b",
+    )
+
+    _ACTION_TO_SERVICE: ClassVar[dict[str, str]] = {
+        "pause": "media_pause",
+        "resume": "media_play",
+        "stop": "media_stop",
+        "next": "media_next_track",
+        "previous": "media_previous_track",
+        "louder": "volume_up",
+        "quieter": "volume_down",
+    }
+
+    def __init__(
+        self,
+        targets: dict[str, list[str]],
+        labels: dict[str, str],
+        default_target: str | None,
+    ) -> None:
+        self._targets = targets
+        self._labels = labels
+        self._default_target = default_target
+        schema: dict[Any, Any] = {
+            vol.Required(
+                "action",
+                description=(
+                    "Playback or volume action: pause, resume, stop, next, previous, "
+                    "louder, or quieter."
+                ),
+            ): vol.In(list(self._ACTION_TO_SERVICE.keys())),
+        }
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "action": {
+                "description": (
+                    "Playback or volume action: pause, resume, stop, next, previous, "
+                    "louder, or quieter."
+                ),
+            },
+        }
+        if default_target is None:
+            schema[
+                vol.Optional(
+                    "target",
+                    description="The speaker or media player to control.",
+                )
+            ] = vol.In(list(targets.keys()))
+            self.parameter_info["target"] = {
+                "description": "The speaker or media player to control.",
+            }
+        self.parameters = vol.Schema(schema)
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        args = tool_input.tool_args
+        action = str(args.get("action") or "").strip().lower()
+        service = self._ACTION_TO_SERVICE.get(action)
+        if not service:
+            return _error(f"Unknown media action '{action}'")
+
+        target = _resolve_area_target(args.get("target"), self._targets, self._default_target)
+        entity_ids = self._targets.get(target) if target else None
+        if not target or not entity_ids:
+            return _error(f"Unknown media target '{target}'")
+
+        await hass.services.async_call(
+            "media_player",
+            service,
+            {"entity_id": entity_ids},
+            blocking=True,
+            context=llm_context.context,
+        )
+        label = self._labels.get(target, target)
+        phrase = f"the {label}"
+        speech_map = {
+            "pause": f"Paused {phrase}.",
+            "resume": f"Resumed {phrase}.",
+            "stop": f"Stopped {phrase}.",
+            "next": f"Skipped to the next track on {phrase}.",
+            "previous": f"Went back to the previous track on {phrase}.",
+            "louder": f"Turned up the volume on {phrase}.",
+            "quieter": f"Turned down the volume on {phrase}.",
+        }
+        return _speech(speech_map[action])
+
+
+class ControlVacuumTool(llm.Tool):
+    """Start, stop, or dock an exposed robot vacuum."""
+
+    name = "control_vacuum"
+    title = "Control Vacuum"
+    description = (
+        "Start, stop, or dock a robot vacuum "
+        "(e.g. 'start the vacuum', 'stop vacuuming', 'send the vacuum back to the dock'). "
+        "Never use this for switches, lights, or media players."
+    )
+    annotations = _WRITE_ANNOTATIONS
+    integration = _INTEGRATION
+
+    _ACTION_TO_SERVICE: ClassVar[dict[str, str]] = {
+        "start": "start",
+        "stop": "stop",
+        "dock": "return_to_base",
+    }
+
+    def __init__(
+        self,
+        targets: dict[str, list[str]],
+        labels: dict[str, str],
+        default_target: str | None,
+    ) -> None:
+        self._targets = targets
+        self._labels = labels
+        self._default_target = default_target
+        schema: dict[Any, Any] = {
+            vol.Required(
+                "action",
+                description="start to clean, stop to halt, or dock to return to base.",
+            ): vol.In(["start", "stop", "dock"]),
+        }
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "action": {
+                "description": "start to clean, stop to halt, or dock to return to base.",
+            },
+        }
+        if default_target is None:
+            schema[
+                vol.Optional(
+                    "target",
+                    description="The vacuum to control.",
+                )
+            ] = vol.In(list(targets.keys()))
+            self.parameter_info["target"] = {
+                "description": "The vacuum to control.",
+            }
+        self.parameters = vol.Schema(schema)
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> llm.ToolResult:
+        args = tool_input.tool_args
+        action = str(args.get("action") or "").strip().lower()
+        service = self._ACTION_TO_SERVICE.get(action)
+        if not service:
+            return _error(f"Unknown vacuum action '{action}'")
+
+        target = _resolve_area_target(args.get("target"), self._targets, self._default_target)
+        entity_ids = self._targets.get(target) if target else None
+        if not target or not entity_ids:
+            return _error(f"Unknown vacuum target '{target}'")
+
+        await hass.services.async_call(
+            "vacuum",
+            service,
+            {"entity_id": entity_ids},
+            blocking=True,
+            context=llm_context.context,
+        )
+        label = self._labels.get(target, target)
+        phrase = f"the {label}"
+        if action == "start":
+            return _speech(f"Started {phrase}.")
+        if action == "stop":
+            return _speech(f"Stopped {phrase}.")
+        return _speech(f"Sent {phrase} to its dock.")
+
+
 class SelectOptionTool(llm.Tool):
     """Select an option on an exposed select or input_select entity."""
 
@@ -477,12 +1237,24 @@ class SelectOptionTool(llm.Tool):
         self._default_target = default_target
         names_hint = ", ".join(list(labels.values())[:4])
         opts_hint = ", ".join(options[:6])
-        self.description = f"Set {names_hint} to one of: {opts_hint}."
+        self.description = (
+            f"Set {names_hint} to one of: {opts_hint} "
+            f"(e.g. 'set {names_hint.lower()} to {options[0]}'). "
+            "Never use this for lights, thermostat temperature/mode, locks, or switches."
+        )
         schema: dict[Any, Any] = {
-            vol.Required("option"): vol.In(options[:MAX_ENUM_ITEMS]),
+            vol.Required("option", description="Option value to select."): vol.In(
+                options[:MAX_ENUM_ITEMS]
+            ),
+        }
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "option": {"description": "Option value to select."},
         }
         if default_target is None:
-            schema[vol.Required("target")] = vol.In(list(targets.keys()))
+            schema[vol.Required("target", description="The selector entity to update.")] = vol.In(
+                list(targets.keys())
+            )
+            self.parameter_info["target"] = {"description": "The selector entity to update."}
         self.parameters = vol.Schema(schema)
 
     async def async_call(
@@ -518,16 +1290,30 @@ class GetStateTool(llm.Tool):
 
     name = "get_state"
     title = "Get State"
-    description = "Check the current status, temperature, or weather."
+    description = (
+        "Check the current status, temperature, lock state, or weather "
+        "(e.g. 'what is the thermostat set to?', 'is the front door locked?', "
+        "'what is the weather?'). Never use this to change or control a device."
+    )
     annotations = _READ_ANNOTATIONS
     integration = _INTEGRATION
+    triggers: tuple[str, ...] = (r"^\s*(is|are|what's|what is|whats|how (warm|cold|hot))\b",)
 
     def __init__(self, targets: dict[str, list[str]], labels: dict[str, str]) -> None:
         self._targets = targets
         self._labels = labels
         keys = list(targets.keys())
         target_validator: Any = vol.In(keys) if keys and len(keys) <= MAX_ENUM_ITEMS else str
-        self.parameters = vol.Schema({vol.Required("target"): target_validator})
+        self.parameters = vol.Schema(
+            {
+                vol.Required(
+                    "target", description="The device, room, or weather to check."
+                ): target_validator
+            }
+        )
+        self.parameter_info: dict[str, dict[str, Any]] = {
+            "target": {"description": "The device, room, or weather to check."},
+        }
 
     async def async_call(
         self,
@@ -564,13 +1350,34 @@ class GetStateTool(llm.Tool):
             elif eid.startswith("climate."):
                 cur = st.attributes.get("current_temperature")
                 sp = st.attributes.get("temperature")
-                mode_spoken = st.state.replace("_", " ")
+                mode_spoken = _hvac_mode_to_spoken(st.state)
                 desc = f"{name} is set to {mode_spoken}"
                 if sp is not None:
                     desc += f" at {sp} degrees"
                 if cur is not None:
                     desc += f", currently {cur} degrees"
                 parts.append(desc + ".")
+            elif eid.startswith("lock."):
+                parts.append(f"{name} is {st.state.replace('_', ' ')}.")
+            elif eid.startswith("cover."):
+                pos = st.attributes.get("current_position")
+                if isinstance(pos, (int, float)) and 0 < pos < 100:
+                    parts.append(f"{name} is {st.state.replace('_', ' ')} at {int(pos)}%.")
+                else:
+                    parts.append(f"{name} is {st.state.replace('_', ' ')}.")
+            elif eid.startswith("media_player."):
+                media_title = st.attributes.get("media_title")
+                if st.state == "playing" and isinstance(media_title, str) and media_title.strip():
+                    parts.append(f"{name} is playing {media_title.strip()}.")
+                else:
+                    parts.append(f"{name} is {st.state.replace('_', ' ')}.")
+            elif eid.startswith("vacuum."):
+                battery = st.attributes.get("battery_level")
+                state_spoken = st.state.replace("_", " ")
+                if isinstance(battery, (int, float)):
+                    parts.append(f"{name} is {state_spoken} ({int(battery)}% battery).")
+                else:
+                    parts.append(f"{name} is {state_spoken}.")
             elif unit:
                 parts.append(f"{name} is {st.state} {unit}.")
             else:
@@ -620,8 +1427,9 @@ class QuickwahAssistAPI(llm.API):
                 else None
             )
             tools.append(SetLightsTool(light_targets, light_labels, default_light))
+            tools.append(AdjustLightsTool(light_targets, light_labels, default_light))
 
-        # Precompute climate targets so select helpers strip colliding `thermostat_` prefixes.
+        # Precompute domain targets so select helpers strip colliding domain prefixes.
         climate_targets, climate_labels = _build_domain_targets(
             self.hass, assistant, ("climate",), include_all=False, entities_first=True
         )
@@ -630,6 +1438,18 @@ class QuickwahAssistAPI(llm.API):
         )
         cover_targets, cover_labels = _build_domain_targets(
             self.hass, assistant, ("cover",), include_all=False, entities_first=True
+        )
+        lock_targets, lock_labels = _build_domain_targets(
+            self.hass, assistant, ("lock",), include_all=True, entities_first=True
+        )
+        scene_targets, scene_labels = _build_domain_targets(
+            self.hass, assistant, ("scene", "script"), include_all=False, entities_first=True
+        )
+        media_targets, media_labels = _build_domain_targets(
+            self.hass, assistant, ("media_player",), include_all=False, entities_first=True
+        )
+        vacuum_targets, vacuum_labels = _build_domain_targets(
+            self.hass, assistant, ("vacuum",), include_all=False, entities_first=True
         )
 
         # 1b. Select / Input Select helpers (registered before climate with colliding domain
@@ -659,16 +1479,28 @@ class QuickwahAssistAPI(llm.API):
             used_names: set[str] = {"get_state"}
             if light_targets:
                 colliding_prefixes_list.extend(("lights_", "light_"))
-                used_names.add("set_lights")
+                used_names.update({"set_lights", "adjust_lights"})
             if climate_targets:
                 colliding_prefixes_list.append("thermostat_")
-                used_names.add("set_thermostat")
+                used_names.update({"set_thermostat", "set_thermostat_mode", "adjust_thermostat"})
             if switch_targets:
                 colliding_prefixes_list.extend(("switch_", "fan_"))
                 used_names.add("set_switch")
             if cover_targets:
                 colliding_prefixes_list.append("cover_")
                 used_names.add("set_cover")
+            if lock_targets:
+                colliding_prefixes_list.append("lock_")
+                used_names.add("set_lock")
+            if scene_targets:
+                colliding_prefixes_list.extend(("scene_", "script_"))
+                used_names.add("run_scene")
+            if media_targets:
+                colliding_prefixes_list.append("media_")
+                used_names.add("control_media")
+            if vacuum_targets:
+                colliding_prefixes_list.append("vacuum_")
+                used_names.add("control_vacuum")
             colliding_prefixes = tuple(colliding_prefixes_list)
             for eid, disp, opts in exposed_selects:
                 obj_id = eid.split(".", 1)[-1]
@@ -717,14 +1549,30 @@ class QuickwahAssistAPI(llm.API):
                             min_temp = float(st.attributes["min_temp"])
                         if isinstance(st.attributes.get("max_temp"), (int, float)):
                             max_temp = float(st.attributes["max_temp"])
-            if not modes:
-                modes = list(DEFAULT_HVAC_MODES)
+            spoken_modes = _normalize_hvac_modes(modes)
             default_climate = next(iter(climate_targets)) if len(unique_eids) == 1 else None
             tools.append(
                 SetThermostatTool(
                     climate_targets,
                     climate_labels,
-                    modes,
+                    spoken_modes,
+                    default_climate,
+                    min_temp,
+                    max_temp,
+                )
+            )
+            tools.append(
+                SetThermostatModeTool(
+                    climate_targets,
+                    climate_labels,
+                    spoken_modes,
+                    default_climate,
+                )
+            )
+            tools.append(
+                AdjustThermostatTool(
+                    climate_targets,
+                    climate_labels,
                     default_climate,
                     min_temp,
                     max_temp,
@@ -739,7 +1587,37 @@ class QuickwahAssistAPI(llm.API):
         if cover_targets:
             tools.append(SetCoverTool(cover_targets, cover_labels))
 
-        # 5. State queries: expose climate and weather entities first, then areas.
+        # 5. Locks
+        if lock_targets:
+            unique_lock_eids = {eid for eids in lock_targets.values() for eid in eids}
+            default_lock = next(iter(lock_targets)) if len(unique_lock_eids) == 1 else None
+            tools.append(SetLockTool(lock_targets, lock_labels, default_lock))
+
+        # 6. Scenes & Scripts
+        if scene_targets:
+            tools.append(RunSceneTool(scene_targets, scene_labels))
+
+        # 7. Media Players
+        if media_targets:
+            unique_media_eids = {eid for eids in media_targets.values() for eid in eids}
+            default_media = (
+                next(iter(media_targets))
+                if len(unique_media_eids) == 1
+                else (
+                    satellite_area.lower()
+                    if satellite_area and satellite_area.lower() in media_targets
+                    else None
+                )
+            )
+            tools.append(ControlMediaTool(media_targets, media_labels, default_media))
+
+        # 8. Vacuums
+        if vacuum_targets:
+            unique_vac_eids = {eid for eids in vacuum_targets.values() for eid in eids}
+            default_vacuum = next(iter(vacuum_targets)) if len(unique_vac_eids) == 1 else None
+            tools.append(ControlVacuumTool(vacuum_targets, vacuum_labels, default_vacuum))
+
+        # 9. State queries: expose climate and weather entities first, then areas.
         query_targets: dict[str, list[str]] = {}
         query_labels: dict[str, str] = {}
         clim_t, clim_l = _build_domain_targets(
@@ -765,7 +1643,10 @@ class QuickwahAssistAPI(llm.API):
         dev_reg = dr.async_get(self.hass)
         area_reg = ar.async_get(self.hass)
         area_entities: dict[str, tuple[str, list[str]]] = {}
-        for dom_pass in (("climate", "sensor"), ("light", "switch", "fan", "cover", "lock")):
+        for dom_pass in (
+            ("climate", "sensor"),
+            ("light", "switch", "fan", "cover", "lock", "media_player", "vacuum"),
+        ):
             for state in self.hass.states.async_all():
                 eid = state.entity_id
                 if eid.split(".", 1)[0] not in dom_pass:
@@ -794,9 +1675,7 @@ class QuickwahAssistAPI(llm.API):
         if query_targets:
             tools.append(GetStateTool(query_targets, query_labels))
 
-        prompt = "Control the smart home using the provided tools."
-        if satellite_area:
-            prompt += f" Current room: {satellite_area}."
+        prompt = f"location: {satellite_area}" if satellite_area else ""
 
         return llm.APIInstance(
             api=self,

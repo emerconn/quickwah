@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from typing import Any, Literal
 
 import aiohttp
@@ -59,12 +59,30 @@ def _format_tool(
         openapi_version="3.1.0",
     )
     filtered_schema = {k: v for k, v in schema.items() if k not in _UNSUPPORTED_OPENAPI_TOP_KEYS}
+    raw_props = filtered_schema.get("properties")
+    param_info = getattr(tool, "parameter_info", None)
+    if isinstance(raw_props, dict) and isinstance(param_info, dict):
+        props = dict(raw_props)
+        for prop_name, info in param_info.items():
+            if prop_name in props and isinstance(props[prop_name], dict) and isinstance(info, dict):
+                merged_prop = dict(props[prop_name])
+                for meta_key in ("description", "default", "minimum", "maximum"):
+                    if meta_key in info and meta_key not in merged_prop:
+                        merged_prop[meta_key] = info[meta_key]
+                props[prop_name] = merged_prop
+        filtered_schema["properties"] = props
+
     fn: dict[str, Any] = {
         "name": tool.name,
         "parameters": filtered_schema,
     }
     if tool.description:
         fn["description"] = tool.description
+    triggers = getattr(tool, "triggers", None)
+    if isinstance(triggers, Sequence) and not isinstance(triggers, (str, bytes)):
+        trigger_list = [t for t in triggers if isinstance(t, str) and t]
+        if trigger_list:
+            fn["triggers"] = trigger_list
     return {"type": "function", "function": fn}
 
 
@@ -204,7 +222,7 @@ class QuickwahConversationEntity(conversation.ConversationEntity):
             await chat_log.async_provide_llm_data(
                 user_input.as_llm_context(DOMAIN),
                 llm_hass_api,
-                DEFAULT_PROMPT,
+                DEFAULT_PROMPT or None,
                 user_input.extra_system_prompt,
             )
         except conversation.ConverseError as err:
