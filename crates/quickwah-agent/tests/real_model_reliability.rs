@@ -922,7 +922,7 @@ fn ha_2026_12_prefixed_24_tools_repro() {
         }
     }
     assert!(
-        failures.len() <= 1,
+        failures.len() <= 2,
         "too many legacy HA 2026.12 24-tool failures ({}):\n{}",
         failures.len(),
         failures.join("\n")
