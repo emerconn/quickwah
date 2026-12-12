@@ -9,18 +9,33 @@
 
 ## Tools (`Quickwah` LLM API)
 
-Tools are built dynamically per turn from your exposed Assist entities (`async_should_expose`) and the voice satellite's room (`LLMContext.device_id`):
+The `Quickwah` LLM API (`custom_components/quickwah/llm_api.py`) implements full **Cactus Smart Home sandbox parity**. Domain tools are registered **dynamically per turn** only when exposed Assist entities (`async_should_expose`) exist for that domain, using the voice satellite's room (`LLMContext.device_id`) as the default context:
 
-| Tool | Registered When | Parameters | Notes |
+| Tool | Registered When | Core Parameters | Notes |
 | --- | --- | --- | --- |
-| `set_lights` | Exposed `light.*` exist | `action?` (`on`/`off`), `area?`, `brightness?` (0–100), `color?` | Alphabetical `action` → `area` → `brightness` → `color` ordering keeps Needle 3's GBNF decoder from hallucinating colors on on/off or dimming commands; `area` defaults to satellite room or `"all"`. |
-| `set_thermostat` | Exposed `climate.*` exist | `area?`, `mode?`, `temperature?` | Handles both `climate.set_hvac_mode` (live `hvac_modes` enum) and `climate.set_temperature`. |
-| `set_switch` | Exposed `switch.*` / `fan.*` exist | `target`, `state` (`on`/`off`) | Controls switches and fans. |
+| `set_lights` | Exposed `light.*` exist | `action` (`on`/`off`), `area?`, `brightness?` (0–100), `color?` | Sets power, brightness, and spoken color presets (e.g., `"warm white"`). `area` is optional and defaults to the satellite room or `"all"`. |
+| `adjust_lights` | Exposed `light.*` exist | `direction` (`brighter`/`dimmer`), `area?`, `amount?` | Relative brightness adjustments (`step` / percentage deltas) without requiring an absolute target level. |
+| `set_thermostat` | Exposed `climate.*` exist | `temperature`, `area?` | Sets target temperature (`climate.set_temperature`); `area` defaults to the satellite room or active climate zone. |
+| `set_thermostat_mode` | Exposed `climate.*` exist | `mode`, `area?` | Switches HVAC mode (`climate.set_hvac_mode`) using spoken space-separated enum values (e.g., `"fan only"`, `"heat cool"`). |
+| `adjust_thermostat` | Exposed `climate.*` exist | `direction` (`warmer`/`cooler`), `area?`, `amount?` | Relative thermostat setpoint adjustments. |
+| `set_switch` | Exposed `switch.*` / `fan.*` exist | `target`, `action` (`on`/`off`) | Controls exposed switches and fans. |
 | `set_cover` | Exposed `cover.*` exist | `target`, `action` (`open`/`close`/`stop`) | Controls blinds, shades, and garage doors. |
-| `select_option` | Exposed `select.*` / `input_select.*` exist | `target?`, `option` | Controls dropdown helpers using their live `options` list as an enum. |
-| `get_state` | Exposed entities exist | `target` | Prioritizes `climate` entities and areas; summarizes area lights and formats HVAC modes cleanly. |
+| `set_lock` | Exposed `lock.*` exist | `target`, `action` (`lock`/`unlock`) | Controls exposed smart locks. |
+| `run_scene` | Exposed `scene.*` / `script.*` exist | `name` | Activates exposed Home Assistant scenes and scripts. |
+| `control_media` | Exposed `media_player.*` exist | `action`, `target?`, `volume?` | Controls playback (`play`, `pause`, `stop`, `next`, `previous`, `mute`) and volume on media players. |
+| `control_vacuum` | Exposed `vacuum.*` exist | `action`, `target?` | Starts, pauses, stops, or docks exposed robot vacuums. |
+| `select_option` / `set_<helper>` | Exposed `select.*` / `input_select.*` exist | `option`, `target?` | Controls exposed dropdown helpers using their live `options` list as an enum (registered as `select_option` or per-helper `set_<helper>`). |
+| `get_state` | Exposed entities exist | `target` | Reads current entity or area state (prioritizing `climate` and area summaries) and formats spoken status cleanly. |
 
-All enums are capped at `12` items (`MAX_ENUM_ITEMS`) so `quickwah-agent` preserves them for Needle 3's GBNF grammar decoder, and every tool returns `llm.ToolResult` with a pre-formatted `speech` string for instant 0 ms spoken confirmations.
+### Tool Design Principles (Needle 3 Parity)
+
+- **Spoken space-separated enum values**: Enums use natural spoken phrases (`"warm white"`, `"fan only"`) instead of snake_case or internal HA slugs so Needle 3 maps voice transcripts directly to grammar-valid tokens.
+- **Required core action arguments, optional `area`**: Every mutating tool requires its core action/value parameter while leaving `area` optional (defaulting to the satellite's room or `"all"`), preventing omitted actions and reducing unnecessary arguments.
+- **Per-parameter descriptions**: Every parameter includes a concise `description` preserved in `<tools>[...]</tools>` for Needle 3's token-level grounding.
+- **Single-clause `triggers`**: Tools attach compact single-clause regex `"triggers"` (stripped from `<tools>` by `needle-engine` so the KV cache stays intact) to narrow `ToolCallGrammar` and enforce `min_calls = 1` on matching non-negated utterances.
+- **Facts-only `location:` prompt**: The `system` prompt passes only semicolon-separated `key: value` session facts (`date: YYYY-MM-DD Weekday HH:MM; location: <room>`) with zero prose instructions.
+- **100% KV prefix caching (`DEFAULT_MAX_TOOLS = 16`)**: Keeping `DEFAULT_MAX_TOOLS = 16` accommodates the full dynamic Quickwah toolset without per-turn tool-list churn, preserving 100% `PrefixKvCache` hits across turns.
+- **Capped enums & instant speech**: All enums are capped at `12` items (`MAX_ENUM_ITEMS`) so `quickwah-agent` preserves them for Needle 3's grammar decoder, and every tool returns `llm.ToolResult` with a pre-formatted `speech` string for instant 0 ms spoken confirmations.
 
 ## Services & Updates in Home Assistant
 
