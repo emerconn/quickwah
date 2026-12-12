@@ -662,7 +662,25 @@ fn non_triggered_ungrounded_required_target_and_unknown_room_withheld() {
     assert_eq!(pool_turn.suppressed_calls.len(), 1);
     assert_eq!(pool_turn.ungrounded, vec!["set_lights.area"]);
 
-    // Non-triggered wildcard `area="all"` is still dropped cleanly rather than withheld.
+    // Non-triggered unknown room ("swimming pool") where model hallucinates `area="all"` ->
+    // withheld because query has no universal quantifier ("all"/"every"/"everywhere"/"whole")!
+    let pool_all_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "set_lights".to_owned(),
+            arguments: json!({"area": "all", "state": "on"}),
+        }],
+        &tools,
+        "Turn on the swimming pool lights.",
+        None,
+        Some(0.8),
+        Some(0.7),
+        ValidationOptions::default(),
+    );
+    assert_eq!(pool_all_turn.function_calls, Vec::<ToolCall>::new());
+    assert_eq!(pool_all_turn.suppressed_calls.len(), 1);
+    assert_eq!(pool_all_turn.ungrounded, vec!["set_lights.area"]);
+
+    // Non-triggered wildcard `area="all"` IS evidenced by universal quantifier "everywhere" -> kept!
     let all_turn = validate_and_ground_calls(
         vec![ToolCall {
             name: "set_lights".to_owned(),
@@ -678,7 +696,7 @@ fn non_triggered_ungrounded_required_target_and_unknown_room_withheld() {
     assert_eq!(all_turn.function_calls.len(), 1);
     assert_eq!(
         all_turn.function_calls[0].arguments,
-        json!({"state": "off"})
+        json!({"area": "all", "state": "off"})
     );
 }
 
