@@ -418,13 +418,21 @@ impl ConversationAgent {
         utterance: &str,
     ) -> Result<Vec<Value>, AgentError> {
         let cap = self.config.effective_max_tools();
-        let oversized_payload =
-            raw_tools.len() > 6 && estimated_raw_tools_json_bytes(raw_tools) > 4800;
-        if raw_tools.len() <= cap && !oversized_payload {
+        let has_triggers = raw_tools_have_triggers(raw_tools);
+        let raw_bytes = if has_triggers {
+            0
+        } else {
+            estimated_raw_tools_json_bytes(raw_tools)
+        };
+        let oversized_legacy = !has_triggers && raw_tools.len() > 6 && raw_bytes > 9600;
+        if raw_tools.len() <= cap && !oversized_legacy {
             return Ok(raw_tools.to_vec());
         }
-        let target_cap = if oversized_payload
-            && (raw_tools.len() <= cap || self.config.max_tools == crate::config::DEFAULT_MAX_TOOLS)
+        let target_cap = if oversized_legacy {
+            cap.min(8)
+        } else if !has_triggers
+            && raw_bytes > 4800
+            && self.config.max_tools == crate::config::DEFAULT_MAX_TOOLS
         {
             cap.min(6)
         } else {
@@ -509,10 +517,10 @@ fn extract_system_prompt(messages: &[ChatMessage]) -> Option<String> {
 }
 
 /// Maximum characters kept for a tool's top-level `description` after compaction.
-const MAX_TOOL_DESCRIPTION_CHARS: usize = 220;
+const MAX_TOOL_DESCRIPTION_CHARS: usize = 140;
 
 /// Maximum characters kept for a parameter's `description` after compaction.
-const MAX_PARAM_DESCRIPTION_CHARS: usize = 120;
+const MAX_PARAM_DESCRIPTION_CHARS: usize = 96;
 
 /// Maximum `enum` entries retained on a parameter schema before dropping the list to a plain type.
 const MAX_ENUM_ITEMS: usize = 12;
@@ -523,6 +531,21 @@ const MAX_ENUM_ITEMS: usize = 12;
 /// `exclusiveMaximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `pattern`, `format`, and
 /// `uniqueItems` for bounded grammar compilation and argument grounding, so those are preserved.
 const COMPACT_STRIP_SCHEMA_KEYS: &[&str] = &["examples", "readOnly", "writeOnly"];
+
+fn raw_tools_have_triggers(raw_tools: &[Value]) -> bool {
+    raw_tools.iter().any(|tool| {
+        let inner = if tool.get("type").and_then(Value::as_str) == Some("function") {
+            tool.get("function").unwrap_or(tool)
+        } else {
+            tool
+        };
+        inner
+            .get("triggers")
+            .or_else(|| tool.get("triggers"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    })
+}
 
 fn estimated_raw_tools_json_bytes(raw_tools: &[Value]) -> usize {
     raw_tools
@@ -599,7 +622,7 @@ fn compact_normalized_tools(tools: &mut [Value]) {
             truncate_description(desc, MAX_TOOL_DESCRIPTION_CHARS);
         }
         if let Some(params) = obj.get_mut("parameters") {
-            compact_schema_value(params, true);
+            compact_schema_value(params, true, None);
         }
     }
 }
@@ -624,35 +647,37 @@ fn truncate_description(desc: &mut String, max_chars: usize) {
     *desc = slice[..cut].trim_end().to_owned();
 }
 
-fn compact_schema_value(schema: &mut Value, is_root: bool) {
+fn compact_schema_value(schema: &mut Value, is_root: bool, prop_name: Option<&str>) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };
     for &key in COMPACT_STRIP_SCHEMA_KEYS {
         obj.remove(key);
     }
-    if !is_root {
-        if let Some(Value::String(desc)) = obj.get_mut("description") {
-            truncate_description(desc, MAX_PARAM_DESCRIPTION_CHARS);
-        }
-    }
     if let Some(Value::Array(items)) = obj.get("enum") {
         if items.len() > MAX_ENUM_ITEMS {
             obj.remove("enum");
         }
     }
+    if !is_root {
+        if obj.contains_key("enum") && !matches!(prop_name, Some("direction" | "state")) {
+            obj.remove("description");
+        } else if let Some(Value::String(desc)) = obj.get_mut("description") {
+            truncate_description(desc, MAX_PARAM_DESCRIPTION_CHARS);
+        }
+    }
     if let Some(Value::Object(props)) = obj.get_mut("properties") {
-        for prop_schema in props.values_mut() {
-            compact_schema_value(prop_schema, false);
+        for (name, prop_schema) in props.iter_mut() {
+            compact_schema_value(prop_schema, false, Some(name.as_str()));
         }
     }
     if let Some(items) = obj.get_mut("items") {
-        compact_schema_value(items, false);
+        compact_schema_value(items, false, None);
     }
     for combiner in ["anyOf", "oneOf", "allOf"] {
         if let Some(Value::Array(variants)) = obj.get_mut(combiner) {
             for variant in variants {
-                compact_schema_value(variant, false);
+                compact_schema_value(variant, false, prop_name);
             }
         }
     }
@@ -2205,8 +2230,29 @@ unit: fahrenheit";
             .unwrap();
         assert_eq!(kept.len(), 13);
 
-        // 10 bloated tools (> 6 and > 4800 bytes) -> shortlisted down to cap.min(6) == 6.
-        let long_desc = "Very verbose Home Assistant Assist description ".repeat(15);
+        // 13 Cactus/Quickwah tools with triggers (> 9600 bytes raw JSON) -> NEVER shortlisted (100% KV cache hit).
+        let long_trigger_desc = "Compact smart home tool with detailed triggers ".repeat(18);
+        let triggered_tools: Vec<Value> = (0..13)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("cactus_tool_{i}"),
+                        "description": long_trigger_desc,
+                        "triggers": ["^turn on\\b"],
+                        "parameters": {"type": "object", "properties": {"area": {"type": "string"}}}
+                    }
+                })
+            })
+            .collect();
+        assert!(estimated_raw_tools_json_bytes(&triggered_tools) > 9600);
+        let kept_triggered = agent
+            .shortlist_request_tools(&triggered_tools, "turn on lights")
+            .unwrap();
+        assert_eq!(kept_triggered.len(), 13);
+
+        // 10 bloated legacy tools without triggers (> 6 and > 9600 bytes) -> shortlisted down to cap.min(8) == 8.
+        let long_desc = "Very verbose Home Assistant Assist description ".repeat(25);
         let bloated_tools: Vec<Value> = (0..10)
             .map(|i| {
                 serde_json::json!({
@@ -2219,10 +2265,10 @@ unit: fahrenheit";
                 })
             })
             .collect();
-        assert!(estimated_raw_tools_json_bytes(&bloated_tools) > 4800);
+        assert!(estimated_raw_tools_json_bytes(&bloated_tools) > 9600);
         let trimmed = agent
             .shortlist_request_tools(&bloated_tools, "turn on lights")
             .unwrap();
-        assert_eq!(trimmed.len(), 6);
+        assert_eq!(trimmed.len(), 8);
     }
 }
