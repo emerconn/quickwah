@@ -255,7 +255,7 @@ For **`confidence_head`** (`code = 2`), `libcactus` / `needle-engine` computes a
 
 **Built-in `0.10` engine floor & `suppressed_calls`:**
 - Any decoded call whose combined `confidence < 0.10` is withheld from `tool_calls` (returning `[]` to the caller) and recorded in `suppressed_calls` for observability and downstream confirmation/refusal logic.
-- **Interaction with `triggers` vs. contradiction gates:** When a tool's `"triggers"` regex matches a non-negated utterance, the grammar narrows to matched tools and enforces `min_calls = 1` so the decoder emits a candidate call instead of refusing prematurely. Dual-signal confidence scoring and the `0.10` floor still evaluate that candidate (suppressing low-confidence calls into `suppressed_calls`), and post-decode contradiction/grounding gates (§6.3) always take precedence over `triggers`—withholding calls on negated utterances or ungrounded numeric/enum arguments rather than allowing a trigger match to force an invalid execution.
+- **Interaction with `triggers` vs. contradiction gates:** When a tool's `"triggers"` regex matches a non-negated utterance, the grammar narrows to matched tools, enforces `min_calls = 1`, and **bypasses** the `0.10` confidence floor (`!opts.triggered`). Post-decode contradiction and grounding gates (§6.3: negation withholding, numeric span grounding, enum grounding, and `default` restoration) still run and always take precedence over `triggers`—withholding calls on negated utterances or ungrounded numeric/enum arguments rather than allowing a trigger match to force an invalid execution.
 
 ### 5.2 Retrieval Without a Contrastive Embedding Head
 
@@ -324,7 +324,7 @@ date: 2026-09-18 Fri 09:41; location: living room<|im_end|>
   - **Negation withholding**: Utterances expressing negation/cancellation withhold contradicted calls rather than executing them.
   - **Standalone numeric span grounding**: Decoded numeric arguments must correspond to a standalone numeric span in the user utterance—substrings of larger numbers never ground an argument (e.g., `72` never grounds `2`, and `150` never grounds `15`).
   - **Word-boundary enum grounding**: Enum values are checked on word boundaries so incidental substrings never ground an enum (e.g., `"off"` never matches `"office"`).
-  - **Single-option enum snapping**: Parameters whose schema enum contains exactly one allowed value snap cleanly to that value.
+  - **Single-option enum snapping**: When an enum parameter has `>= 2` options and the user utterance mentions **exactly one** of those options (matching whole words, with `_` equivalent to `' '`), snap the parameter to that mentioned option.
   - **Schema `default` restoration**: When a valid call omits a parameter that declares a schema `default` (or after an ungrounded optional argument is dropped), the engine restores the declared `default`.
 
 ---

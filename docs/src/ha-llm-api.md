@@ -13,17 +13,17 @@ The `Quickwah` LLM API (`custom_components/quickwah/llm_api.py`) implements full
 
 | Tool | Registered When | Core Parameters | Notes |
 | --- | --- | --- | --- |
-| `set_lights` | Exposed `light.*` exist | `action` (`on`/`off`), `area?`, `brightness?` (0–100), `color?` | Sets power, brightness, and spoken color presets (e.g., `"warm white"`). `area` is optional and defaults to the satellite room or `"all"`. |
-| `adjust_lights` | Exposed `light.*` exist | `direction` (`brighter`/`dimmer`), `area?`, `amount?` | Relative brightness adjustments (`step` / percentage deltas) without requiring an absolute target level. |
-| `set_thermostat` | Exposed `climate.*` exist | `temperature`, `area?` | Sets target temperature (`climate.set_temperature`); `area` defaults to the satellite room or active climate zone. |
+| `set_lights` | Exposed `light.*` exist | `state` (`on`/`off`, required, default `"on"`), `area?`, `brightness?` (1–100), `color?` | Sets power, brightness, and spoken color presets (e.g., `"warm white"`). `area` is optional and defaults to the satellite room or `"all"`. |
+| `adjust_lights` | Exposed `light.*` exist | `direction` (`dim`/`brighten`), `area?` | Relative brightness adjustments (steps ±35%) without requiring an absolute target level. |
+| `set_thermostat` | Exposed `climate.*` exist | `temperature`, `mode?`, `area?` | Sets target temperature (`climate.set_temperature`) and optional HVAC mode; `area` defaults to the satellite room or active climate zone. |
 | `set_thermostat_mode` | Exposed `climate.*` exist | `mode`, `area?` | Switches HVAC mode (`climate.set_hvac_mode`) using spoken space-separated enum values (e.g., `"fan only"`, `"heat cool"`). |
-| `adjust_thermostat` | Exposed `climate.*` exist | `direction` (`warmer`/`cooler`), `area?`, `amount?` | Relative thermostat setpoint adjustments. |
-| `set_switch` | Exposed `switch.*` / `fan.*` exist | `target`, `action` (`on`/`off`) | Controls exposed switches and fans. |
+| `adjust_thermostat` | Exposed `climate.*` exist | `direction` (`warmer`/`cooler`), `degrees?` (1–10, default `2`), `area?` | Relative thermostat setpoint adjustments. |
+| `set_switch` | Exposed `switch.*` / `fan.*` exist | `target`, `state` (`on`/`off`) | Controls exposed switches and fans. |
 | `set_cover` | Exposed `cover.*` exist | `target`, `action` (`open`/`close`/`stop`) | Controls blinds, shades, and garage doors. |
-| `set_lock` | Exposed `lock.*` exist | `target`, `action` (`lock`/`unlock`) | Controls exposed smart locks. |
+| `set_lock` | Exposed `lock.*` exist | `state` (`lock`/`unlock`), `target` (required if >1 lock, optional with default if 1 lock) | Controls exposed smart locks. |
 | `run_scene` | Exposed `scene.*` / `script.*` exist | `name` | Activates exposed Home Assistant scenes and scripts. |
-| `control_media` | Exposed `media_player.*` exist | `action`, `target?`, `volume?` | Controls playback (`play`, `pause`, `stop`, `next`, `previous`, `mute`) and volume on media players. |
-| `control_vacuum` | Exposed `vacuum.*` exist | `action`, `target?` | Starts, pauses, stops, or docks exposed robot vacuums. |
+| `control_media` | Exposed `media_player.*` exist | `action` (`pause`, `resume`, `stop`, `next`, `previous`, `louder`, `quieter`), `target?` | Controls playback and relative volume steps on exposed media players. |
+| `control_vacuum` | Exposed `vacuum.*` exist | `action` (`start`, `stop`, `dock`), `target?` | Starts, stops, or docks exposed robot vacuums. |
 | `select_option` / `set_<helper>` | Exposed `select.*` / `input_select.*` exist | `option`, `target?` | Controls exposed dropdown helpers using their live `options` list as an enum (registered as `select_option` or per-helper `set_<helper>`). |
 | `get_state` | Exposed entities exist | `target` | Reads current entity or area state (prioritizing `climate` and area summaries) and formats spoken status cleanly. |
 
