@@ -836,13 +836,15 @@ fn reference_sequential_generate_constrained(
     let mut in_think = false;
     let mut think_tokens = 0usize;
     let mut post_think_step: u8 = 0; // 0 = none, 1 = emit newline, 2 = emit <tool_call>
+    let mut min_call_token_prob: Option<f32> = None;
 
     let select = |logits: &[f32],
                   st: Option<&needle_engine::GrammarState>,
                   in_think_now: bool,
                   think_count: usize,
                   post_step: u8,
-                  buf: &mut Vec<f32>|
+                  buf: &mut Vec<f32>,
+                  min_prob: &mut Option<f32>|
      -> u32 {
         if post_step == 1 {
             return post_think_newline_id.expect("post_step==1 requires newline id");
@@ -857,7 +859,32 @@ fn reference_sequential_generate_constrained(
             buf.clear();
             buf.extend_from_slice(logits);
             mask.mask_logits(state, buf);
-            argmax(buf)
+            let chosen = argmax(buf);
+            if !state.is_root_complete() {
+                let mut allowed_count = 0usize;
+                let mut max_val = f32::NEG_INFINITY;
+                for &v in buf.iter() {
+                    if v.is_finite() {
+                        allowed_count += 1;
+                        if v > max_val {
+                            max_val = v;
+                        }
+                    }
+                }
+                if allowed_count > 1 && max_val.is_finite() {
+                    let sum: f64 = buf
+                        .iter()
+                        .filter(|v| v.is_finite())
+                        .map(|&v| f64::from(v - max_val).exp())
+                        .sum();
+                    if sum > 0.0 && sum.is_finite() {
+                        let p = (f64::from(buf[chosen as usize] - max_val).exp() / sum) as f32;
+                        let p = p.clamp(0.0, 1.0);
+                        *min_prob = Some(min_prob.map_or(p, |cur| cur.min(p)));
+                    }
+                }
+            }
+            chosen
         } else {
             argmax(logits)
         }
@@ -907,6 +934,7 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: Some(first),
+                min_call_token_prob,
             };
         }
         generated.push(first);
@@ -921,6 +949,7 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: None,
+                min_call_token_prob,
             };
         }
         let logits = decode_step(model, &active_layers, cache, first, true, ws)
@@ -933,6 +962,7 @@ fn reference_sequential_generate_constrained(
             think_tokens,
             post_think_step,
             &mut masked_logits,
+            &mut min_call_token_prob,
         )
     } else {
         let logits = prefill_inner(model, &active_layers, cache, prompt_tokens, true, ws)
@@ -945,6 +975,7 @@ fn reference_sequential_generate_constrained(
             think_tokens,
             post_think_step,
             &mut masked_logits,
+            &mut min_call_token_prob,
         )
     };
 
@@ -953,6 +984,7 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: Some(next_token),
+                min_call_token_prob,
             };
         }
         generated.push(next_token);
@@ -970,12 +1002,14 @@ fn reference_sequential_generate_constrained(
             return GenerateOutput {
                 tokens: generated,
                 stop_token: Some(TOOL_CALL_CLOSE_ID),
+                min_call_token_prob,
             };
         }
         if generated.len() >= opts.max_new_tokens {
             return GenerateOutput {
                 tokens: generated,
                 stop_token: None,
+                min_call_token_prob,
             };
         }
         let logits = decode_step(model, &active_layers, cache, next_token, true, ws)
@@ -988,7 +1022,24 @@ fn reference_sequential_generate_constrained(
             think_tokens,
             post_think_step,
             &mut masked_logits,
+            &mut min_call_token_prob,
         );
+    }
+}
+
+fn assert_generate_output_eq(actual: &GenerateOutput, expected: &GenerateOutput, ctx: &str) {
+    assert_eq!(actual.tokens, expected.tokens, "{ctx}: tokens mismatch");
+    assert_eq!(
+        actual.stop_token, expected.stop_token,
+        "{ctx}: stop_token mismatch"
+    );
+    match (actual.min_call_token_prob, expected.min_call_token_prob) {
+        (Some(a), Some(e)) => assert!(
+            (a - e).abs() < 1e-5,
+            "{ctx}: min_call_token_prob mismatch ({a} vs {e})"
+        ),
+        (None, None) => {}
+        (a, e) => panic!("{ctx}: min_call_token_prob presence mismatch ({a:?} vs {e:?})"),
     }
 }
 
@@ -1124,9 +1175,10 @@ fn fast_forward_matches_sequential_bit_exact_on_ha_assist_multi_if_present() {
         )
         .expect("fast-forward generate");
 
-        assert_eq!(
-            out_ff, out_seq,
-            "depth {depth}: default mode token/stop parity mismatch"
+        assert_generate_output_eq(
+            &out_ff,
+            &out_seq,
+            &format!("depth {depth}: default mode token/stop parity"),
         );
         assert_eq!(
             cache_ff.seq_len(),
@@ -1175,7 +1227,7 @@ fn fast_forward_matches_sequential_bit_exact_on_ha_assist_multi_if_present() {
     )
     .expect("fast-forward forced generate");
 
-    assert_eq!(out_ff, out_seq, "forced mode token/stop parity mismatch");
+    assert_generate_output_eq(&out_ff, &out_seq, "forced mode token/stop parity");
     assert_eq!(out_ff.stop_token, Some(TOOL_CALL_CLOSE_ID));
     assert_eq!(out_ff.tokens.last().copied(), Some(TOOL_CALL_CLOSE_ID));
     // Skipping the redundant forward pass on root `]` means cache_ff processed 1 fewer token.
@@ -1213,7 +1265,7 @@ fn fast_forward_matches_sequential_bit_exact_on_ha_assist_multi_if_present() {
         &mut ws,
     )
     .expect("truncated fast-forward");
-    assert_eq!(out_ff_t, out_seq_t);
+    assert_generate_output_eq(&out_ff_t, &out_seq_t, "truncated mode");
     assert_eq!(out_ff_t.tokens.len(), 6);
     assert_eq!(out_ff_t.stop_token, None);
 
@@ -1245,7 +1297,7 @@ fn fast_forward_matches_sequential_bit_exact_on_ha_assist_multi_if_present() {
         &mut ws,
     )
     .expect("stop_tokens close fast-forward");
-    assert_eq!(out_ff_s, out_seq_s);
+    assert_generate_output_eq(&out_ff_s, &out_seq_s, "stop_tokens close mode");
     assert_eq!(out_ff_s.stop_token, Some(TOOL_CALL_CLOSE_ID));
     assert_ne!(out_ff_s.tokens.last().copied(), Some(TOOL_CALL_CLOSE_ID));
     assert_eq!(cache_ff_s.seq_len() + 1, cache_seq_s.seq_len());

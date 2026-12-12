@@ -34,9 +34,16 @@ use crate::{NeedleError, Result};
 /// Maximum number of active NFA branches retained for `anyOf`/`oneOf` unions.
 const MAX_ACTIVE_BRANCHES: usize = 64;
 
-/// Maximum number of tool call objects permitted in a single `<tool_call>[...]` array.
-/// Prevents greedy decode repetition loops from emitting unbounded duplicate calls.
-const MAX_TOOL_CALLS_PER_TURN: u8 = 2;
+/// Maximum number of tool call objects permitted in a single `<tool_call>[...]` array by default.
+/// Prevents greedy decode repetition loops from emitting unbounded duplicate calls while still
+/// allowing multi-action commands (e.g. 3-4 independent actions in one turn).
+const MAX_TOOL_CALLS_PER_TURN: u8 = 4;
+
+/// Maximum number of characters allowed in a single JSON number literal.
+const MAX_NUMBER_CHARS: u8 = 20;
+
+/// Default upper bound on array elements when `maxItems` is omitted from a JSON Schema.
+const DEFAULT_ARRAY_MAX_ITEMS: usize = 64;
 
 /// Index into [`CompiledSchema::nodes`].
 type SchemaId = usize;
@@ -128,9 +135,20 @@ struct ToolEntry {
 #[derive(Debug, Clone)]
 enum SchemaNode {
     Any,
-    String,
-    Integer,
-    Number,
+    String {
+        min_len: usize,
+        max_len: Option<usize>,
+    },
+    Integer {
+        min: Option<i64>,
+        max: Option<i64>,
+    },
+    Number {
+        min: Option<f64>,
+        max: Option<f64>,
+        exclusive_min: Option<f64>,
+        exclusive_max: Option<f64>,
+    },
     Boolean,
     Null,
     /// Sorted, deduplicated list of exact JSON-encoded literal byte sequences.
@@ -150,7 +168,21 @@ enum SchemaNode {
     ToolCallArray {
         /// Tools sorted lexicographically by `name_json`.
         tools: Vec<ToolEntry>,
+        min_calls: u8,
+        max_calls: u8,
     },
+}
+
+/// Options controlling compiled [`ToolCallGrammar`] behavior.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCallGrammarOptions {
+    /// Optional whitelist of normalized tool names to permit in `<tool_call>[...]`.
+    /// When `Some`, only tools matching a name in this set are compiled (returns an error if none match).
+    pub allowed_tools: Option<HashSet<String>>,
+    /// Minimum number of tool call objects required before closing `]` (default `0`, allowing `[]`).
+    pub min_calls: u8,
+    /// Optional maximum number of tool call objects allowed (defaults to `4`).
+    pub max_calls: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,9 +193,19 @@ struct CompiledSchema {
 }
 
 impl CompiledSchema {
-    fn from_tools(tools: &[Value]) -> Result<Self> {
+    fn from_tools_with_options(tools: &[Value], opts: &ToolCallGrammarOptions) -> Result<Self> {
         let mut nodes = vec![SchemaNode::Any];
         let any_id = 0;
+
+        let max_calls = opts.max_calls.unwrap_or(MAX_TOOL_CALLS_PER_TURN);
+        if opts.min_calls > max_calls {
+            return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                format!(
+                    "grammar min_calls ({}) exceeds max_calls ({max_calls})",
+                    opts.min_calls
+                ),
+            )));
+        }
 
         let mut seen_names = HashSet::with_capacity(tools.len());
         let mut entries = Vec::with_capacity(tools.len());
@@ -203,6 +245,13 @@ impl CompiledSchema {
                 )));
             }
 
+            if let Some(allowed) = &opts.allowed_tools {
+                let norm = crate::prompt::to_snake_case(name);
+                if !allowed.contains(name) && !allowed.contains(&norm) {
+                    continue;
+                }
+            }
+
             let name_json =
                 serde_json::to_vec(&Value::String(name.to_owned())).map_err(PromptError::from)?;
 
@@ -227,9 +276,24 @@ impl CompiledSchema {
             });
         }
 
+        if opts.allowed_tools.is_some() && entries.is_empty() {
+            return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                "no tools matched allowed_tools filter".into(),
+            )));
+        }
+        if opts.min_calls >= 1 && entries.is_empty() {
+            return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                "grammar min_calls >= 1 requires at least one declared tool".into(),
+            )));
+        }
+
         entries.sort_by(|a, b| a.name_json.cmp(&b.name_json));
         let root = nodes.len();
-        nodes.push(SchemaNode::ToolCallArray { tools: entries });
+        nodes.push(SchemaNode::ToolCallArray {
+            tools: entries,
+            min_calls: opts.min_calls,
+            max_calls,
+        });
 
         Ok(Self {
             nodes,
@@ -341,6 +405,43 @@ fn compile_schema_node(
     Ok(any_id)
 }
 
+fn parse_int_bound_min(val: &Value, exclusive: bool) -> Option<i64> {
+    if let Some(i) = val.as_i64() {
+        return Some(if exclusive { i.saturating_add(1) } else { i });
+    }
+    let f = val.as_f64()?;
+    if !f.is_finite() {
+        return None;
+    }
+    let v = if exclusive { f.floor() + 1.0 } else { f.ceil() };
+    if v >= i64::MAX as f64 {
+        Some(i64::MAX)
+    } else if v <= i64::MIN as f64 {
+        Some(i64::MIN)
+    } else {
+        Some(v as i64)
+    }
+}
+
+fn parse_int_bound_max(val: &Value, exclusive: bool) -> Option<i64> {
+    if let Some(i) = val.as_i64() {
+        return Some(if exclusive { i.saturating_sub(1) } else { i });
+    }
+    let f = val.as_f64()?;
+    if !f.is_finite() {
+        return None;
+    }
+    let v = if exclusive { f.ceil() - 1.0 } else { f.floor() };
+    if v >= i64::MAX as f64 {
+        Some(i64::MAX)
+    } else if v <= i64::MIN as f64 {
+        Some(i64::MIN)
+    } else {
+        Some(v as i64)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn compile_typed_schema(
     type_str: &str,
     obj: &serde_json::Map<String, Value>,
@@ -349,18 +450,91 @@ fn compile_typed_schema(
 ) -> Result<SchemaId> {
     match type_str {
         "string" => {
+            let min_len = obj
+                .get("minLength")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
+            let max_len = obj
+                .get("maxLength")
+                .and_then(Value::as_u64)
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+            if let Some(max) = max_len {
+                if min_len > max {
+                    return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                        format!("string minLength ({min_len}) exceeds maxLength ({max})"),
+                    )));
+                }
+            }
             let id = nodes.len();
-            nodes.push(SchemaNode::String);
+            nodes.push(SchemaNode::String { min_len, max_len });
             Ok(id)
         }
         "integer" => {
+            let min_inc = obj
+                .get("minimum")
+                .and_then(|v| parse_int_bound_min(v, false));
+            let min_exc = obj
+                .get("exclusiveMinimum")
+                .and_then(|v| parse_int_bound_min(v, true));
+            let min = match (min_inc, min_exc) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+
+            let max_inc = obj
+                .get("maximum")
+                .and_then(|v| parse_int_bound_max(v, false));
+            let max_exc = obj
+                .get("exclusiveMaximum")
+                .and_then(|v| parse_int_bound_max(v, true));
+            let max = match (max_inc, max_exc) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+
+            if let (Some(lo), Some(hi)) = (min, max) {
+                if lo > hi {
+                    return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                        format!("integer minimum ({lo}) exceeds maximum ({hi})"),
+                    )));
+                }
+            }
+
             let id = nodes.len();
-            nodes.push(SchemaNode::Integer);
+            nodes.push(SchemaNode::Integer { min, max });
             Ok(id)
         }
         "number" => {
+            let min = obj
+                .get("minimum")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            let max = obj
+                .get("maximum")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            let exclusive_min = obj
+                .get("exclusiveMinimum")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            let exclusive_max = obj
+                .get("exclusiveMaximum")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite());
+            if let (Some(lo), Some(hi)) = (min, max) {
+                if lo > hi {
+                    return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
+                        format!("number minimum ({lo}) exceeds maximum ({hi})"),
+                    )));
+                }
+            }
             let id = nodes.len();
-            nodes.push(SchemaNode::Number);
+            nodes.push(SchemaNode::Number {
+                min,
+                max,
+                exclusive_min,
+                exclusive_max,
+            });
             Ok(id)
         }
         "boolean" => {
@@ -394,10 +568,10 @@ fn compile_array_schema(
         .get("minItems")
         .and_then(Value::as_u64)
         .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
-    let max_items = obj
-        .get("maxItems")
-        .and_then(Value::as_u64)
-        .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
+    let max_items = match obj.get("maxItems").and_then(Value::as_u64) {
+        Some(v) => Some(usize::try_from(v).unwrap_or(usize::MAX)),
+        None => Some(DEFAULT_ARRAY_MAX_ITEMS.max(min_items)),
+    };
     if let Some(max) = max_items {
         if min_items > max {
             return Err(NeedleError::Prompt(PromptError::InvalidToolDefinition(
@@ -483,7 +657,13 @@ impl ToolCallGrammar {
     /// Compiles a byte-level JSON grammar from normalized (or raw OpenAI-wrapped) tool
     /// definitions. Always allows an empty array `[]` for explicit refusal.
     pub fn from_tools(tools: &[Value]) -> Result<Self> {
-        let schema = CompiledSchema::from_tools(tools)?;
+        Self::from_tools_with_options(tools, &ToolCallGrammarOptions::default())
+    }
+
+    /// Compiles a byte-level JSON grammar with custom [`ToolCallGrammarOptions`] (e.g.
+    /// `allowed_tools` whitelist, `min_calls`, or `max_calls`).
+    pub fn from_tools_with_options(tools: &[Value], opts: &ToolCallGrammarOptions) -> Result<Self> {
+        let schema = CompiledSchema::from_tools_with_options(tools, opts)?;
         Ok(Self {
             schema: Arc::new(schema),
         })
@@ -598,10 +778,19 @@ enum ToolCallArrayStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Frame {
     ExpectValue(SchemaId),
-    String(StringStage),
+    String {
+        stage: StringStage,
+        min_len: usize,
+        max_len: Option<usize>,
+        chars: usize,
+    },
     Number {
+        schema_id: Option<SchemaId>,
         allow_float: bool,
         stage: NumberStage,
+        negative: bool,
+        int_mag: u64,
+        chars: u8,
     },
     Literal {
         bytes: &'static [u8],
@@ -720,10 +909,15 @@ impl GrammarState {
         }
         matches!(
             self.branches[0].stack.last(),
-            Some(Frame::String(StringStage::Body {
-                utf8_remaining: 0,
+            Some(Frame::String {
+                stage: StringStage::Body {
+                    utf8_remaining: 0,
+                    ..
+                },
+                min_len: 0,
+                max_len: None,
                 ..
-            }))
+            })
         )
     }
 }
@@ -757,7 +951,14 @@ fn dedup_branches(branches: &mut Vec<Branch>) {
 fn branch_is_complete(schema: &CompiledSchema, branch: &Branch) -> bool {
     for frame in branch.stack.iter().rev() {
         match frame {
-            Frame::Number { stage, .. } if stage.is_accepting() => {}
+            Frame::Number {
+                schema_id,
+                stage,
+                negative,
+                int_mag,
+                ..
+            } if stage.is_accepting()
+                && number_can_accept(schema, *schema_id, *stage, *negative, *int_mag) => {}
             Frame::Enum {
                 schema_id, lo, pos, ..
             } => {
@@ -838,17 +1039,26 @@ fn step_branch(schema: &CompiledSchema, branch: &Branch, b: u8, out: &mut Vec<Br
                             push_branch(out, next);
                         }
                         b'"' => {
-                            next.stack.push(Frame::String(StringStage::Body {
-                                utf8_remaining: 0,
-                                utf8_min_next: 0x80,
-                                utf8_max_next: 0xBF,
-                            }));
+                            next.stack.push(Frame::String {
+                                stage: StringStage::Body {
+                                    utf8_remaining: 0,
+                                    utf8_min_next: 0x80,
+                                    utf8_max_next: 0xBF,
+                                },
+                                min_len: 0,
+                                max_len: None,
+                                chars: 0,
+                            });
                             push_branch(out, next);
                         }
                         b'-' | b'0'..=b'9' => {
                             next.stack.push(Frame::Number {
+                                schema_id: None,
                                 allow_float: true,
                                 stage: NumberStage::Start,
+                                negative: false,
+                                int_mag: 0,
+                                chars: 0,
                             });
                             step_branch(schema, &next, b, out);
                         }
@@ -876,24 +1086,37 @@ fn step_branch(schema: &CompiledSchema, branch: &Branch, b: u8, out: &mut Vec<Br
                         _ => {}
                     }
                 }
-                SchemaNode::String => {
+                SchemaNode::String { min_len, max_len } => {
                     let mut next = branch.clone();
-                    *next.stack.last_mut().unwrap() = Frame::String(StringStage::OpenQuote);
-                    step_branch(schema, &next, b, out);
-                }
-                SchemaNode::Integer => {
-                    let mut next = branch.clone();
-                    *next.stack.last_mut().unwrap() = Frame::Number {
-                        allow_float: false,
-                        stage: NumberStage::Start,
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::OpenQuote,
+                        min_len: *min_len,
+                        max_len: *max_len,
+                        chars: 0,
                     };
                     step_branch(schema, &next, b, out);
                 }
-                SchemaNode::Number => {
+                SchemaNode::Integer { .. } => {
                     let mut next = branch.clone();
                     *next.stack.last_mut().unwrap() = Frame::Number {
+                        schema_id: Some(sid),
+                        allow_float: false,
+                        stage: NumberStage::Start,
+                        negative: false,
+                        int_mag: 0,
+                        chars: 0,
+                    };
+                    step_branch(schema, &next, b, out);
+                }
+                SchemaNode::Number { .. } => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::Number {
+                        schema_id: Some(sid),
                         allow_float: true,
                         stage: NumberStage::Start,
+                        negative: false,
+                        int_mag: 0,
+                        chars: 0,
                     };
                     step_branch(schema, &next, b, out);
                 }
@@ -989,12 +1212,35 @@ fn step_branch(schema: &CompiledSchema, branch: &Branch, b: u8, out: &mut Vec<Br
             }
         }
 
-        Frame::String(stage) => {
-            step_string(branch, stage, b, out);
+        Frame::String {
+            stage,
+            min_len,
+            max_len,
+            chars,
+        } => {
+            step_string(branch, stage, *min_len, *max_len, *chars, b, out);
         }
 
-        Frame::Number { allow_float, stage } => {
-            step_number(schema, branch, *allow_float, *stage, b, out);
+        Frame::Number {
+            schema_id,
+            allow_float,
+            stage,
+            negative,
+            int_mag,
+            chars,
+        } => {
+            step_number(
+                schema,
+                branch,
+                *schema_id,
+                *allow_float,
+                *stage,
+                *negative,
+                *int_mag,
+                *chars,
+                b,
+                out,
+            );
         }
 
         Frame::Literal { bytes, pos } => {
@@ -1052,100 +1298,173 @@ fn step_branch(schema: &CompiledSchema, branch: &Branch, b: u8, out: &mut Vec<Br
 }
 
 #[allow(clippy::too_many_lines)]
-fn step_string(branch: &Branch, stage: &StringStage, b: u8, out: &mut Vec<Branch>) {
+fn step_string(
+    branch: &Branch,
+    stage: &StringStage,
+    min_len: usize,
+    max_len: Option<usize>,
+    chars: usize,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
     match stage {
         StringStage::OpenQuote => {
             if b == b'"' {
                 let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 0,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                });
+                *next.stack.last_mut().unwrap() = Frame::String {
+                    stage: StringStage::Body {
+                        utf8_remaining: 0,
+                        utf8_min_next: 0x80,
+                        utf8_max_next: 0xBF,
+                    },
+                    min_len,
+                    max_len,
+                    chars: 0,
+                };
                 push_branch(out, next);
             }
         }
         StringStage::Body {
             utf8_remaining: 0, ..
-        } => match b {
-            b'"' => {
-                let mut next = branch.clone();
-                next.stack.pop();
-                push_branch(out, next);
+        } => {
+            if b == b'"' {
+                if chars >= min_len {
+                    let mut next = branch.clone();
+                    next.stack.pop();
+                    push_branch(out, next);
+                }
+                return;
             }
-            b'\\' => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Escape);
-                push_branch(out, next);
+            if max_len.is_some_and(|max| chars >= max) {
+                return;
             }
-            0x20..=0x7F => {
-                push_branch(out, branch.clone());
+            let next_chars = chars.saturating_add(1);
+            match b {
+                b'\\' => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Escape,
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0x20..=0x7F => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 0,
+                            utf8_min_next: 0x80,
+                            utf8_max_next: 0xBF,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0xC2..=0xDF => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 1,
+                            utf8_min_next: 0x80,
+                            utf8_max_next: 0xBF,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0xE0 => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 2,
+                            utf8_min_next: 0xA0,
+                            utf8_max_next: 0xBF,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0xE1..=0xEC | 0xEE..=0xEF => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 2,
+                            utf8_min_next: 0x80,
+                            utf8_max_next: 0xBF,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0xED => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 2,
+                            utf8_min_next: 0x80,
+                            utf8_max_next: 0x9F,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0xF0 => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 3,
+                            utf8_min_next: 0x90,
+                            utf8_max_next: 0xBF,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0xF1..=0xF3 => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 3,
+                            utf8_min_next: 0x80,
+                            utf8_max_next: 0xBF,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                0xF4 => {
+                    let mut next = branch.clone();
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 3,
+                            utf8_min_next: 0x80,
+                            utf8_max_next: 0x8F,
+                        },
+                        min_len,
+                        max_len,
+                        chars: next_chars,
+                    };
+                    push_branch(out, next);
+                }
+                _ => {}
             }
-            0xC2..=0xDF => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 1,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                });
-                push_branch(out, next);
-            }
-            0xE0 => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 2,
-                    utf8_min_next: 0xA0,
-                    utf8_max_next: 0xBF,
-                });
-                push_branch(out, next);
-            }
-            0xE1..=0xEC | 0xEE..=0xEF => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 2,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                });
-                push_branch(out, next);
-            }
-            0xED => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 2,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0x9F,
-                });
-                push_branch(out, next);
-            }
-            0xF0 => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 3,
-                    utf8_min_next: 0x90,
-                    utf8_max_next: 0xBF,
-                });
-                push_branch(out, next);
-            }
-            0xF1..=0xF3 => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 3,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                });
-                push_branch(out, next);
-            }
-            0xF4 => {
-                let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 3,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0x8F,
-                });
-                push_branch(out, next);
-            }
-            _ => {}
-        },
+        }
         StringStage::Body {
             utf8_remaining,
             utf8_min_next,
@@ -1153,28 +1472,42 @@ fn step_string(branch: &Branch, stage: &StringStage, b: u8, out: &mut Vec<Branch
         } => {
             if b >= *utf8_min_next && b <= *utf8_max_next {
                 let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: utf8_remaining - 1,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                });
+                *next.stack.last_mut().unwrap() = Frame::String {
+                    stage: StringStage::Body {
+                        utf8_remaining: utf8_remaining - 1,
+                        utf8_min_next: 0x80,
+                        utf8_max_next: 0xBF,
+                    },
+                    min_len,
+                    max_len,
+                    chars,
+                };
                 push_branch(out, next);
             }
         }
         StringStage::Escape => match b {
             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
                 let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                    utf8_remaining: 0,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                });
+                *next.stack.last_mut().unwrap() = Frame::String {
+                    stage: StringStage::Body {
+                        utf8_remaining: 0,
+                        utf8_min_next: 0x80,
+                        utf8_max_next: 0xBF,
+                    },
+                    min_len,
+                    max_len,
+                    chars,
+                };
                 push_branch(out, next);
             }
             b'u' => {
                 let mut next = branch.clone();
-                *next.stack.last_mut().unwrap() =
-                    Frame::String(StringStage::UnicodeHex { remaining: 4 });
+                *next.stack.last_mut().unwrap() = Frame::String {
+                    stage: StringStage::UnicodeHex { remaining: 4 },
+                    min_len,
+                    max_len,
+                    chars,
+                };
                 push_branch(out, next);
             }
             _ => {}
@@ -1183,15 +1516,25 @@ fn step_string(branch: &Branch, stage: &StringStage, b: u8, out: &mut Vec<Branch
             if b.is_ascii_hexdigit() {
                 let mut next = branch.clone();
                 if *remaining == 1 {
-                    *next.stack.last_mut().unwrap() = Frame::String(StringStage::Body {
-                        utf8_remaining: 0,
-                        utf8_min_next: 0x80,
-                        utf8_max_next: 0xBF,
-                    });
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::Body {
+                            utf8_remaining: 0,
+                            utf8_min_next: 0x80,
+                            utf8_max_next: 0xBF,
+                        },
+                        min_len,
+                        max_len,
+                        chars,
+                    };
                 } else {
-                    *next.stack.last_mut().unwrap() = Frame::String(StringStage::UnicodeHex {
-                        remaining: remaining - 1,
-                    });
+                    *next.stack.last_mut().unwrap() = Frame::String {
+                        stage: StringStage::UnicodeHex {
+                            remaining: remaining - 1,
+                        },
+                        min_len,
+                        max_len,
+                        chars,
+                    };
                 }
                 push_branch(out, next);
             }
@@ -1199,65 +1542,274 @@ fn step_string(branch: &Branch, stage: &StringStage, b: u8, out: &mut Vec<Branch
     }
 }
 
+fn int_prefix_feasible(negative: bool, mag: u64, rem_chars: u8, lo: i128, hi: i128) -> bool {
+    let p = i128::from(mag);
+    let mut pow10 = 1i128;
+    for _ in 0..=rem_chars {
+        if negative {
+            let abs_lo = p.saturating_mul(pow10);
+            let abs_hi = abs_lo.saturating_add(pow10 - 1);
+            let range_lo = -abs_hi;
+            let range_hi = -abs_lo;
+            if range_lo <= hi && range_hi >= lo {
+                return true;
+            }
+            if range_hi < lo {
+                break;
+            }
+        } else {
+            let range_lo = p.saturating_mul(pow10);
+            let range_hi = range_lo.saturating_add(pow10 - 1);
+            if range_lo <= hi && range_hi >= lo {
+                return true;
+            }
+            if range_lo > hi {
+                break;
+            }
+        }
+        let Some(next_pow) = pow10.checked_mul(10) else {
+            break;
+        };
+        pow10 = next_pow;
+    }
+    false
+}
+
+fn float_int_part_bounds(
+    min: Option<f64>,
+    max: Option<f64>,
+    exclusive_min: Option<f64>,
+    exclusive_max: Option<f64>,
+) -> (i128, i128, bool) {
+    let min_non_neg = min.is_some_and(|m| m >= 0.0) || exclusive_min.is_some_and(|m| m >= 0.0);
+    let eff_min = match (min, exclusive_min) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let eff_max = match (max, exclusive_max) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let lo = eff_min.map_or(i128::from(i64::MIN), |v| {
+        if v <= i64::MIN as f64 {
+            i128::from(i64::MIN)
+        } else if v >= i64::MAX as f64 {
+            i128::from(i64::MAX)
+        } else {
+            v.trunc() as i128
+        }
+    });
+    let hi = eff_max.map_or(i128::from(i64::MAX), |v| {
+        if v <= i64::MIN as f64 {
+            i128::from(i64::MIN)
+        } else if v >= i64::MAX as f64 {
+            i128::from(i64::MAX)
+        } else if exclusive_max
+            .is_some_and(|em| (em - v).abs() == 0.0 && v.fract() == 0.0 && v > 0.0)
+        {
+            (v as i128) - 1
+        } else {
+            v.trunc() as i128
+        }
+    });
+    (lo, hi, min_non_neg)
+}
+
+fn number_can_accept(
+    schema: &CompiledSchema,
+    schema_id: Option<SchemaId>,
+    stage: NumberStage,
+    negative: bool,
+    int_mag: u64,
+) -> bool {
+    if !stage.is_accepting() {
+        return false;
+    }
+    let Some(sid) = schema_id else {
+        return true;
+    };
+    match &schema.nodes[sid] {
+        SchemaNode::Integer { min, max } => {
+            let val = if negative {
+                -i128::from(int_mag)
+            } else {
+                i128::from(int_mag)
+            };
+            let lo = i128::from(min.unwrap_or(i64::MIN));
+            let hi = i128::from(max.unwrap_or(i64::MAX));
+            val >= lo && val <= hi
+        }
+        SchemaNode::Number {
+            min,
+            max,
+            exclusive_min,
+            exclusive_max,
+        } => {
+            if matches!(stage, NumberStage::Zero | NumberStage::IntDigits) {
+                let val = if negative {
+                    -(int_mag as f64)
+                } else {
+                    int_mag as f64
+                };
+                min.is_none_or(|m| val >= m)
+                    && max.is_none_or(|m| val <= m)
+                    && exclusive_min.is_none_or(|m| val > m)
+                    && exclusive_max.is_none_or(|m| val < m)
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn step_number(
     schema: &CompiledSchema,
     branch: &Branch,
+    schema_id: Option<SchemaId>,
     allow_float: bool,
     stage: NumberStage,
+    negative: bool,
+    int_mag: u64,
+    chars: u8,
     b: u8,
     out: &mut Vec<Branch>,
 ) {
-    let next_stage = match stage {
-        NumberStage::Start => match b {
-            b'-' => Some(NumberStage::AfterMinus),
-            b'0' => Some(NumberStage::Zero),
-            b'1'..=b'9' => Some(NumberStage::IntDigits),
-            _ => None,
-        },
-        NumberStage::AfterMinus => match b {
-            b'0' => Some(NumberStage::Zero),
-            b'1'..=b'9' => Some(NumberStage::IntDigits),
-            _ => None,
-        },
-        NumberStage::Zero => match b {
-            b'.' if allow_float => Some(NumberStage::AfterDot),
-            b'e' | b'E' if allow_float => Some(NumberStage::AfterExp),
-            _ => None,
-        },
-        NumberStage::IntDigits => match b {
-            b'0'..=b'9' => Some(NumberStage::IntDigits),
-            b'.' if allow_float => Some(NumberStage::AfterDot),
-            b'e' | b'E' if allow_float => Some(NumberStage::AfterExp),
-            _ => None,
-        },
-        NumberStage::AfterDot => match b {
-            b'0'..=b'9' => Some(NumberStage::FracDigits),
-            _ => None,
-        },
-        NumberStage::FracDigits => match b {
-            b'0'..=b'9' => Some(NumberStage::FracDigits),
-            b'e' | b'E' => Some(NumberStage::AfterExp),
-            _ => None,
-        },
-        NumberStage::AfterExp => match b {
-            b'+' | b'-' => Some(NumberStage::AfterExpSign),
-            b'0'..=b'9' => Some(NumberStage::ExpDigits),
-            _ => None,
-        },
-        NumberStage::AfterExpSign | NumberStage::ExpDigits => match b {
-            b'0'..=b'9' => Some(NumberStage::ExpDigits),
-            _ => None,
-        },
+    let next_chars = chars.saturating_add(1);
+    let within_cap = chars < MAX_NUMBER_CHARS;
+    let rem_chars = MAX_NUMBER_CHARS.saturating_sub(next_chars);
+
+    let (int_lo, int_hi, min_non_neg, has_bounds) = match schema_id.map(|sid| &schema.nodes[sid]) {
+        Some(SchemaNode::Integer { min, max }) => {
+            let lo = i128::from(min.unwrap_or(i64::MIN));
+            let hi = i128::from(max.unwrap_or(i64::MAX));
+            (lo, hi, lo >= 0, min.is_some() || max.is_some())
+        }
+        Some(SchemaNode::Number {
+            min,
+            max,
+            exclusive_min,
+            exclusive_max,
+        }) => {
+            let has = min.is_some()
+                || max.is_some()
+                || exclusive_min.is_some()
+                || exclusive_max.is_some();
+            let (lo, hi, non_neg) =
+                float_int_part_bounds(*min, *max, *exclusive_min, *exclusive_max);
+            (lo, hi, non_neg, has)
+        }
+        _ => (i128::from(i64::MIN), i128::from(i64::MAX), false, false),
     };
 
-    if let Some(ns) = next_stage {
+    let next_transition = if within_cap {
+        match stage {
+            NumberStage::Start => match b {
+                b'-' => {
+                    if min_non_neg {
+                        None
+                    } else {
+                        Some((NumberStage::AfterMinus, true, 0u64))
+                    }
+                }
+                b'0' => {
+                    if has_bounds && !(int_lo <= 0 && 0 <= int_hi) {
+                        None
+                    } else {
+                        Some((NumberStage::Zero, false, 0u64))
+                    }
+                }
+                b'1'..=b'9' => {
+                    let d = u64::from(b - b'0');
+                    if has_bounds && !int_prefix_feasible(false, d, rem_chars, int_lo, int_hi) {
+                        None
+                    } else {
+                        Some((NumberStage::IntDigits, false, d))
+                    }
+                }
+                _ => None,
+            },
+            NumberStage::AfterMinus => match b {
+                b'0' => {
+                    if has_bounds && !(int_lo <= 0 && 0 <= int_hi) {
+                        None
+                    } else {
+                        Some((NumberStage::Zero, true, 0u64))
+                    }
+                }
+                b'1'..=b'9' => {
+                    let d = u64::from(b - b'0');
+                    if has_bounds && !int_prefix_feasible(true, d, rem_chars, int_lo, int_hi) {
+                        None
+                    } else {
+                        Some((NumberStage::IntDigits, true, d))
+                    }
+                }
+                _ => None,
+            },
+            NumberStage::Zero => match b {
+                b'.' if allow_float => Some((NumberStage::AfterDot, negative, int_mag)),
+                b'e' | b'E' if allow_float => Some((NumberStage::AfterExp, negative, int_mag)),
+                _ => None,
+            },
+            NumberStage::IntDigits => match b {
+                b'0'..=b'9' => {
+                    let d = u64::from(b - b'0');
+                    int_mag
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(d))
+                        .and_then(|new_mag| {
+                            if has_bounds
+                                && !int_prefix_feasible(
+                                    negative, new_mag, rem_chars, int_lo, int_hi,
+                                )
+                            {
+                                None
+                            } else {
+                                Some((NumberStage::IntDigits, negative, new_mag))
+                            }
+                        })
+                }
+                b'.' if allow_float => Some((NumberStage::AfterDot, negative, int_mag)),
+                b'e' | b'E' if allow_float => Some((NumberStage::AfterExp, negative, int_mag)),
+                _ => None,
+            },
+            NumberStage::AfterDot => match b {
+                b'0'..=b'9' => Some((NumberStage::FracDigits, negative, int_mag)),
+                _ => None,
+            },
+            NumberStage::FracDigits => match b {
+                b'0'..=b'9' => Some((NumberStage::FracDigits, negative, int_mag)),
+                b'e' | b'E' => Some((NumberStage::AfterExp, negative, int_mag)),
+                _ => None,
+            },
+            NumberStage::AfterExp => match b {
+                b'+' | b'-' => Some((NumberStage::AfterExpSign, negative, int_mag)),
+                b'0'..=b'9' => Some((NumberStage::ExpDigits, negative, int_mag)),
+                _ => None,
+            },
+            NumberStage::AfterExpSign | NumberStage::ExpDigits => match b {
+                b'0'..=b'9' => Some((NumberStage::ExpDigits, negative, int_mag)),
+                _ => None,
+            },
+        }
+    } else {
+        None
+    };
+
+    if let Some((ns, next_neg, next_mag)) = next_transition {
         let mut next = branch.clone();
         *next.stack.last_mut().unwrap() = Frame::Number {
+            schema_id,
             allow_float,
             stage: ns,
+            negative: next_neg,
+            int_mag: next_mag,
+            chars: next_chars,
         };
         push_branch(out, next);
-    } else if stage.is_accepting() {
+    } else if number_can_accept(schema, schema_id, stage, negative, int_mag) {
         let mut popped = branch.clone();
         popped.stack.pop();
         step_branch(schema, &popped, b, out);
@@ -1579,11 +2131,16 @@ fn step_free_object(
                 *next.stack.last_mut().unwrap() = Frame::FreeObject {
                     stage: FreeObjectStage::ExpectColon,
                 };
-                next.stack.push(Frame::String(StringStage::Body {
-                    utf8_remaining: 0,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                }));
+                next.stack.push(Frame::String {
+                    stage: StringStage::Body {
+                        utf8_remaining: 0,
+                        utf8_min_next: 0x80,
+                        utf8_max_next: 0xBF,
+                    },
+                    min_len: 0,
+                    max_len: None,
+                    chars: 0,
+                });
                 push_branch(out, next);
             }
         }
@@ -1628,11 +2185,16 @@ fn step_free_object(
                 *next.stack.last_mut().unwrap() = Frame::FreeObject {
                     stage: FreeObjectStage::ExpectColon,
                 };
-                next.stack.push(Frame::String(StringStage::Body {
-                    utf8_remaining: 0,
-                    utf8_min_next: 0x80,
-                    utf8_max_next: 0xBF,
-                }));
+                next.stack.push(Frame::String {
+                    stage: StringStage::Body {
+                        utf8_remaining: 0,
+                        utf8_min_next: 0x80,
+                        utf8_max_next: 0xBF,
+                    },
+                    min_len: 0,
+                    max_len: None,
+                    chars: 0,
+                });
                 push_branch(out, next);
             }
         }
@@ -1651,7 +2213,12 @@ fn step_tool_call_array(
     const NAME_KEY: &[u8] = b"\"name\"";
     const ARGS_KEY: &[u8] = b"\"arguments\"";
 
-    let SchemaNode::ToolCallArray { tools } = &schema.nodes[schema_id] else {
+    let SchemaNode::ToolCallArray {
+        tools,
+        min_calls,
+        max_calls,
+    } = &schema.nodes[schema_id]
+    else {
         return;
     };
 
@@ -1671,11 +2238,11 @@ fn step_tool_call_array(
                 push_branch(out, branch.clone());
                 return;
             }
-            if b == b']' {
+            if b == b']' && branch.tool_calls_emitted >= *min_calls {
                 let mut next = branch.clone();
                 next.stack.pop();
                 push_branch(out, next);
-            } else if b == b'{' && !tools.is_empty() {
+            } else if b == b'{' && !tools.is_empty() && branch.tool_calls_emitted < *max_calls {
                 let mut next = branch.clone();
                 *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
                     schema_id,
@@ -1827,11 +2394,11 @@ fn step_tool_call_array(
                 push_branch(out, branch.clone());
                 return;
             }
-            if b == b']' {
+            if b == b']' && branch.tool_calls_emitted >= *min_calls {
                 let mut next = branch.clone();
                 next.stack.pop();
                 push_branch(out, next);
-            } else if b == b',' && branch.tool_calls_emitted < MAX_TOOL_CALLS_PER_TURN {
+            } else if b == b',' && branch.tool_calls_emitted < *max_calls {
                 let mut next = branch.clone();
                 *next.stack.last_mut().unwrap() = Frame::ToolCallArray {
                     schema_id,
@@ -2258,6 +2825,7 @@ pub fn generate_constrained_with_probe(
         return Ok(GenerateOutput {
             tokens: Vec::new(),
             stop_token: None,
+            min_call_token_prob: None,
         });
     }
 
@@ -2288,6 +2856,7 @@ pub fn generate_constrained_with_probe(
     let mut segment_start = 0usize;
     let mut in_unconstrained_string = false;
     let mut string_start = 0usize;
+    let mut min_call_token_prob: Option<f32> = None;
 
     let select_token = |logits: &[f32],
                         g: Option<&TokenGrammarMask>,
@@ -2426,9 +2995,21 @@ pub fn generate_constrained_with_probe(
         let mut allowed_mask_ready = false;
         loop {
             if opts.stop_tokens.contains(&cur) {
+                if probe_acc.is_some() && !batch.is_empty() {
+                    prefill_inner_with_probe(
+                        model,
+                        &active_layers,
+                        cache,
+                        &batch,
+                        false,
+                        probe_acc.as_deref_mut(),
+                        ws,
+                    )?;
+                }
                 return Ok(GenerateOutput {
                     tokens: generated,
                     stop_token: Some(cur),
+                    min_call_token_prob,
                 });
             }
             generated.push(cur);
@@ -2449,15 +3030,39 @@ pub fn generate_constrained_with_probe(
                 &mut string_start,
             );
             if closed_forced_tool_call {
+                if probe_acc.is_some() && !batch.is_empty() {
+                    prefill_inner_with_probe(
+                        model,
+                        &active_layers,
+                        cache,
+                        &batch,
+                        false,
+                        probe_acc.as_deref_mut(),
+                        ws,
+                    )?;
+                }
                 return Ok(GenerateOutput {
                     tokens: generated,
                     stop_token: Some(TOOL_CALL_CLOSE_ID),
+                    min_call_token_prob,
                 });
             }
             if generated.len() >= opts.max_new_tokens {
+                if probe_acc.is_some() && !batch.is_empty() {
+                    prefill_inner_with_probe(
+                        model,
+                        &active_layers,
+                        cache,
+                        &batch,
+                        false,
+                        probe_acc.as_deref_mut(),
+                        ws,
+                    )?;
+                }
                 return Ok(GenerateOutput {
                     tokens: generated,
                     stop_token: None,
+                    min_call_token_prob,
                 });
             }
             if !in_think
@@ -2466,9 +3071,21 @@ pub fn generate_constrained_with_probe(
                 && opts.guard_repetition_loops
                 && is_unconstrained_loop(&generated[segment_start..])
             {
+                if probe_acc.is_some() && !batch.is_empty() {
+                    prefill_inner_with_probe(
+                        model,
+                        &active_layers,
+                        cache,
+                        &batch,
+                        false,
+                        probe_acc.as_deref_mut(),
+                        ws,
+                    )?;
+                }
                 return Ok(GenerateOutput {
                     tokens: generated,
                     stop_token: opts.stop_tokens.first().copied(),
+                    min_call_token_prob,
                 });
             }
 
@@ -2501,7 +3118,7 @@ pub fn generate_constrained_with_probe(
         )?
         .ok_or(NeedleError::EmptyPrompt)?;
         next_token = if allowed_mask_ready {
-            select_grammar_token(
+            let chosen = select_grammar_token(
                 logits,
                 &allowed_buf,
                 opts,
@@ -2509,7 +3126,13 @@ pub fn generate_constrained_with_probe(
                 grammar_state.as_ref(),
                 &generated[segment_start..],
                 &generated[string_start..],
-            )
+            );
+            if grammar_state.is_some() {
+                if let Some(p) = masked_token_prob(logits, &allowed_buf, chosen as usize) {
+                    min_call_token_prob = Some(min_call_token_prob.map_or(p, |cur| cur.min(p)));
+                }
+            }
+            chosen
         } else {
             select_token(
                 logits,
@@ -2639,6 +3262,41 @@ fn argmax_masked_excluding(logits: &[f32], allowed: &[bool], excluded: u32) -> O
         }
     }
     best.map(|(idx, _)| idx)
+}
+
+/// Computes the masked softmax probability of `chosen` restricted strictly to `allowed[i] == true`.
+///
+/// Returns `None` if fewer than 2 tokens are allowed or `chosen` is not allowed.
+#[inline]
+fn masked_token_prob(logits: &[f32], allowed: &[bool], chosen: usize) -> Option<f32> {
+    let n = logits.len().min(allowed.len());
+    if chosen >= n || !allowed[chosen] {
+        return None;
+    }
+    let mut allowed_count = 0usize;
+    let mut max_val = f32::NEG_INFINITY;
+    for i in 0..n {
+        if allowed[i] {
+            allowed_count += 1;
+            if logits[i] > max_val {
+                max_val = logits[i];
+            }
+        }
+    }
+    if allowed_count <= 1 || !max_val.is_finite() {
+        return None;
+    }
+    let mut sum = 0.0f64;
+    for i in 0..n {
+        if allowed[i] {
+            sum += f64::from(logits[i] - max_val).exp();
+        }
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return None;
+    }
+    let p = (f64::from(logits[chosen] - max_val).exp() / sum) as f32;
+    Some(p.clamp(0.0, 1.0))
 }
 
 /// Returns the token ID with the largest logit among indices where `allowed[i]` is `true`
