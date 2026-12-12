@@ -614,17 +614,36 @@ fn simplify_ha_tool_names(normalized: &mut NormalizedTools) {
 /// and huge `enum` lists (e.g. 40+ `device_class` values) do not overflow Needle 3's
 /// 1,024-token sliding window.
 fn compact_normalized_tools(tools: &mut [Value]) {
+    let dense = tools.len() >= 10;
     for tool in tools {
         let Some(obj) = tool.as_object_mut() else {
             continue;
         };
         if let Some(Value::String(desc)) = obj.get_mut("description") {
+            if dense {
+                compact_dense_tool_description(desc);
+            }
             truncate_description(desc, MAX_TOOL_DESCRIPTION_CHARS);
         }
         if let Some(params) = obj.get_mut("parameters") {
-            compact_schema_value(params, true, None);
+            compact_schema_value(params, true, None, dense);
         }
     }
+}
+
+fn compact_dense_tool_description(desc: &mut String) {
+    let mut s = desc.trim().to_owned();
+    for marker in [" Not for ", " Never use ", " (e.g."] {
+        if let Some(pos) = s.find(marker) {
+            let trimmed = s[..pos].trim_end();
+            s = if trimmed.ends_with('.') {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}.")
+            };
+        }
+    }
+    *desc = s;
 }
 
 fn truncate_description(desc: &mut String, max_chars: usize) {
@@ -647,7 +666,7 @@ fn truncate_description(desc: &mut String, max_chars: usize) {
     *desc = slice[..cut].trim_end().to_owned();
 }
 
-fn compact_schema_value(schema: &mut Value, is_root: bool, prop_name: Option<&str>) {
+fn compact_schema_value(schema: &mut Value, is_root: bool, prop_name: Option<&str>, dense: bool) {
     let Some(obj) = schema.as_object_mut() else {
         return;
     };
@@ -660,7 +679,12 @@ fn compact_schema_value(schema: &mut Value, is_root: bool, prop_name: Option<&st
         }
     }
     if !is_root {
-        if obj.contains_key("enum") && !matches!(prop_name, Some("direction" | "state")) {
+        let drop_desc = if dense {
+            prop_name != Some("direction")
+        } else {
+            obj.contains_key("enum") && !matches!(prop_name, Some("direction" | "state"))
+        };
+        if drop_desc {
             obj.remove("description");
         } else if let Some(Value::String(desc)) = obj.get_mut("description") {
             truncate_description(desc, MAX_PARAM_DESCRIPTION_CHARS);
@@ -668,16 +692,16 @@ fn compact_schema_value(schema: &mut Value, is_root: bool, prop_name: Option<&st
     }
     if let Some(Value::Object(props)) = obj.get_mut("properties") {
         for (name, prop_schema) in props.iter_mut() {
-            compact_schema_value(prop_schema, false, Some(name.as_str()));
+            compact_schema_value(prop_schema, false, Some(name.as_str()), dense);
         }
     }
     if let Some(items) = obj.get_mut("items") {
-        compact_schema_value(items, false, None);
+        compact_schema_value(items, false, None, dense);
     }
     for combiner in ["anyOf", "oneOf", "allOf"] {
         if let Some(Value::Array(variants)) = obj.get_mut(combiner) {
             for variant in variants {
-                compact_schema_value(variant, false, prop_name);
+                compact_schema_value(variant, false, prop_name, dense);
             }
         }
     }
