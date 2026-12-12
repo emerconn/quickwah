@@ -558,8 +558,8 @@ fn enum_word_boundary_off_never_matches_office_and_single_option_snaps() {
         }
     })];
 
-    // "turn off the lights" -> "office" is NOT evidenced by "off", and "red" is not mentioned ->
-    // both optional properties are dropped while "state": "off" is kept.
+    // "turn off the lights" (triggered) -> "office" is NOT evidenced by "off", and "red" is not
+    // mentioned -> both optional properties are dropped while "state": "off" is kept.
     let turn = validate_and_ground_calls(
         vec![ToolCall {
             name: "set_lights".to_owned(),
@@ -570,7 +570,10 @@ fn enum_word_boundary_off_never_matches_office_and_single_option_snaps() {
         None,
         Some(0.9),
         Some(0.9),
-        ValidationOptions::default(),
+        ValidationOptions {
+            triggered: true,
+            ..ValidationOptions::default()
+        },
     );
     assert_eq!(turn.function_calls.len(), 1);
     // Single-option snap fixed `state` from "on" -> "off"!
@@ -595,6 +598,87 @@ fn enum_word_boundary_off_never_matches_office_and_single_option_snaps() {
     assert_eq!(
         office_turn.function_calls[0].arguments,
         json!({"state": "on", "area": "office"})
+    );
+}
+
+#[test]
+fn non_triggered_ungrounded_required_target_and_unknown_room_withheld() {
+    let tools = vec![
+        json!({
+            "name": "get_state",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["living room", "kitchen", "thermostat"]}
+                },
+                "required": ["target"]
+            }
+        }),
+        json!({
+            "name": "set_lights",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "area": {"type": "string", "enum": ["kitchen", "garage", "all"]},
+                    "state": {"type": "string", "enum": ["on", "off"]}
+                },
+                "required": ["state"]
+            }
+        }),
+    ];
+
+    // Non-triggered irrelevant query emitting hallucinated required `target="living room"` -> withheld.
+    let joke_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "get_state".to_owned(),
+            arguments: json!({"target": "living room"}),
+        }],
+        &tools,
+        "Tell me a joke about robots.",
+        None,
+        Some(0.8),
+        Some(0.52),
+        ValidationOptions::default(),
+    );
+    assert_eq!(joke_turn.function_calls, Vec::<ToolCall>::new());
+    assert_eq!(joke_turn.suppressed_calls.len(), 1);
+    assert_eq!(joke_turn.ungrounded, vec!["get_state.target"]);
+
+    // Non-triggered unknown room ("swimming pool") where model hallucinates `area="garage"` ->
+    // withheld instead of dropping `area` and turning on all house lights!
+    let pool_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "set_lights".to_owned(),
+            arguments: json!({"area": "garage", "state": "on"}),
+        }],
+        &tools,
+        "Turn on the swimming pool lights.",
+        None,
+        Some(0.8),
+        Some(0.7),
+        ValidationOptions::default(),
+    );
+    assert_eq!(pool_turn.function_calls, Vec::<ToolCall>::new());
+    assert_eq!(pool_turn.suppressed_calls.len(), 1);
+    assert_eq!(pool_turn.ungrounded, vec!["set_lights.area"]);
+
+    // Non-triggered wildcard `area="all"` is still dropped cleanly rather than withheld.
+    let all_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "set_lights".to_owned(),
+            arguments: json!({"area": "all", "state": "off"}),
+        }],
+        &tools,
+        "lights out everywhere",
+        None,
+        Some(0.8),
+        Some(0.7),
+        ValidationOptions::default(),
+    );
+    assert_eq!(all_turn.function_calls.len(), 1);
+    assert_eq!(
+        all_turn.function_calls[0].arguments,
+        json!({"state": "off"})
     );
 }
 
