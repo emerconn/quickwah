@@ -130,6 +130,19 @@ class AssertionCase:
 DRY_RUN_ASSERTION_CASES: list[AssertionCase] = [
     # 1. Positive (single-tool across domains + "off" vs "office" immunity)
     AssertionCase(
+        prompt="All lights off.",
+        category="positive",
+        expect_tool="set_lights",
+        expect_args={"state": "off", "area": "all"},
+    ),
+    AssertionCase(
+        prompt="Turn off the lights.",
+        category="positive",
+        expect_tool="set_lights",
+        expect_args={"state": "off"},
+        forbid_args=["area"],
+    ),
+    AssertionCase(
         prompt="Turn on the office lights.",
         category="positive",
         expect_tool="set_lights",
@@ -288,6 +301,15 @@ DRY_RUN_ASSERTION_CASES: list[AssertionCase] = [
         expect_calls=[
             {"tool": "set_lights", "args": {"state": "on", "area": "bedroom"}},
             {"tool": "set_thermostat", "args": {"temperature": 68}},
+        ],
+    ),
+    AssertionCase(
+        prompt="Turn off the kitchen lights, lock the front door, and pause the music.",
+        category="parallel",
+        expect_calls=[
+            {"tool": "set_lights", "args": {"state": "off", "area": "kitchen"}},
+            {"tool": "set_lock", "args": {"state": "lock", "target": "front door"}},
+            {"tool": "control_media", "args": {"action": "pause"}},
         ],
     ),
 ]

@@ -2191,3 +2191,147 @@ def test_quickwah_api_dynamic_registration_and_facts_only_prompt(
         )
     )
     assert inst_sat.api_prompt == "location: Kitchen"
+
+
+def test_multi_thermostat_and_multi_media_preserve_schema_and_resolve_omitted_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-entity climate/media tools keep optional area/target in schema and resolve omitted args."""
+    stubs = _install_ha_stubs(monkeypatch)
+    llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
+
+    all_states = [
+        types.SimpleNamespace(
+            entity_id="climate.kitchen",
+            state="heat",
+            attributes={
+                "friendly_name": "Kitchen",
+                "hvac_modes": ["off", "heat", "cool"],
+                "temperature": 68,
+                "min_temp": 50,
+                "max_temp": 90,
+            },
+        ),
+        types.SimpleNamespace(
+            entity_id="climate.bedroom",
+            state="heat",
+            attributes={
+                "friendly_name": "Bedroom",
+                "hvac_modes": ["off", "heat", "cool"],
+                "temperature": 66,
+                "min_temp": 50,
+                "max_temp": 90,
+            },
+        ),
+        types.SimpleNamespace(
+            entity_id="media_player.kitchen",
+            state="playing",
+            attributes={"friendly_name": "Kitchen"},
+        ),
+        types.SimpleNamespace(
+            entity_id="media_player.bedroom",
+            state="playing",
+            attributes={"friendly_name": "Bedroom"},
+        ),
+    ]
+    by_id = {st.entity_id: st for st in all_states}
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def fake_call(
+        domain: str,
+        service: str,
+        service_data: dict[str, Any],
+        *,
+        blocking: bool = False,
+        context: Any = None,
+    ) -> None:
+        del blocking, context
+        calls.append((domain, service, service_data))
+
+    hass = _make_fake_hass()
+    hass._entity_registry = types.SimpleNamespace(entities={}, async_get=lambda eid: None)
+    hass.states = types.SimpleNamespace(
+        async_all=lambda domain=None: all_states,
+        get=lambda eid: by_id.get(eid),
+    )
+    hass.services = types.SimpleNamespace(async_call=fake_call)
+
+    monkeypatch.setattr(
+        llm_mod.dr,
+        "async_get",
+        lambda _hass: types.SimpleNamespace(
+            async_get=lambda dev_id: (
+                types.SimpleNamespace(area_id="area_kitchen") if dev_id == "sat_kitchen" else None
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        llm_mod.ar,
+        "async_get",
+        lambda _hass: types.SimpleNamespace(
+            async_get_area=lambda aid: (
+                types.SimpleNamespace(name="Kitchen") if aid == "area_kitchen" else None
+            )
+        ),
+    )
+
+    api = llm_mod.QuickwahAssistAPI(hass=hass, id="quickwah", name="Quickwah")
+    ctx_exec = types.SimpleNamespace(context=None)
+
+    # 1. With satellite_area == "Kitchen": optional area/target stay in schema for cross-room control,
+    #    while omitted area/target default to Kitchen.
+    inst_sat = asyncio.run(
+        api.async_get_api_instance(
+            types.SimpleNamespace(assistant="conversation", device_id="sat_kitchen")
+        )
+    )
+    by_name = {t.name: t for t in inst_sat.tools}
+    assert "area" in by_name["set_thermostat"].parameters
+    assert "area" in by_name["set_thermostat_mode"].parameters
+    assert "area" in by_name["adjust_thermostat"].parameters
+    assert "target" in by_name["control_media"].parameters
+
+    # Omitted area/target -> defaults to Kitchen
+    res_temp = asyncio.run(
+        by_name["set_thermostat"].async_call(
+            hass, stubs["ToolInput"](tool_args={"temperature": 70}), ctx_exec
+        )
+    )
+    assert not res_temp.error
+    assert calls[-1] == (
+        "climate",
+        "set_temperature",
+        {"entity_id": ["climate.kitchen"], "temperature": 70.0},
+    )
+
+    res_media_default = asyncio.run(
+        by_name["control_media"].async_call(
+            hass, stubs["ToolInput"](tool_args={"action": "pause"}), ctx_exec
+        )
+    )
+    assert not res_media_default.error
+    assert calls[-1] == ("media_player", "media_pause", {"entity_id": ["media_player.kitchen"]})
+
+    # Explicit cross-room target -> controls Bedroom from Kitchen satellite
+    res_media_cross = asyncio.run(
+        by_name["control_media"].async_call(
+            hass, stubs["ToolInput"](tool_args={"action": "pause", "target": "bedroom"}), ctx_exec
+        )
+    )
+    assert not res_media_cross.error
+    assert calls[-1] == ("media_player", "media_pause", {"entity_id": ["media_player.bedroom"]})
+
+    # 2. Without satellite_area: omitted area on multi-thermostat still resolves cleanly (never 'None').
+    inst_no_sat = asyncio.run(
+        api.async_get_api_instance(types.SimpleNamespace(assistant="conversation", device_id=None))
+    )
+    by_name_no_sat = {t.name: t for t in inst_no_sat.tools}
+    for tool_name, args in (
+        ("set_thermostat", {"temperature": 71}),
+        ("set_thermostat_mode", {"mode": "cool"}),
+        ("adjust_thermostat", {"direction": "warmer"}),
+    ):
+        res = asyncio.run(
+            by_name_no_sat[tool_name].async_call(hass, stubs["ToolInput"](tool_args=args), ctx_exec)
+        )
+        assert not res.error

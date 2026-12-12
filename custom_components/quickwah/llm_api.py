@@ -490,6 +490,7 @@ class SetThermostatTool(llm.Tool):
         default_target: str | None,
         min_temp: float,
         max_temp: float,
+        include_area: bool | None = None,
     ) -> None:
         self._targets = targets
         self._labels = labels
@@ -517,7 +518,8 @@ class SetThermostatTool(llm.Tool):
                 "description": "Optional HVAC mode when stated alongside temperature.",
             },
         }
-        if default_target is None:
+        show_area = (default_target is None) if include_area is None else include_area
+        if show_area:
             schema[
                 vol.Optional(
                     "area",
@@ -536,7 +538,7 @@ class SetThermostatTool(llm.Tool):
         llm_context: llm.LLMContext,
     ) -> llm.ToolResult:
         args = tool_input.tool_args
-        target = args.get("area") or self._default_target
+        target = _resolve_area_target(args.get("area"), self._targets, self._default_target)
         entity_ids = self._targets.get(target) if target else None
         if not target or not entity_ids:
             return _error(f"Unknown thermostat target '{target}'")
@@ -600,6 +602,7 @@ class SetThermostatModeTool(llm.Tool):
         labels: dict[str, str],
         modes: list[str],
         default_target: str | None,
+        include_area: bool | None = None,
     ) -> None:
         self._targets = targets
         self._labels = labels
@@ -611,7 +614,8 @@ class SetThermostatModeTool(llm.Tool):
         self.parameter_info: dict[str, dict[str, Any]] = {
             "mode": {"description": "HVAC mode to set."},
         }
-        if default_target is None:
+        show_area = (default_target is None) if include_area is None else include_area
+        if show_area:
             schema[
                 vol.Optional(
                     "area",
@@ -630,7 +634,7 @@ class SetThermostatModeTool(llm.Tool):
         llm_context: llm.LLMContext,
     ) -> llm.ToolResult:
         args = tool_input.tool_args
-        target = args.get("area") or self._default_target
+        target = _resolve_area_target(args.get("area"), self._targets, self._default_target)
         entity_ids = self._targets.get(target) if target else None
         if not target or not entity_ids:
             return _error(f"Unknown thermostat target '{target}'")
@@ -677,6 +681,7 @@ class AdjustThermostatTool(llm.Tool):
         default_target: str | None,
         min_temp: float,
         max_temp: float,
+        include_area: bool | None = None,
     ) -> None:
         self._targets = targets
         self._labels = labels
@@ -705,7 +710,8 @@ class AdjustThermostatTool(llm.Tool):
                 "maximum": 10,
             },
         }
-        if default_target is None:
+        show_area = (default_target is None) if include_area is None else include_area
+        if show_area:
             schema[
                 vol.Optional(
                     "area",
@@ -728,7 +734,7 @@ class AdjustThermostatTool(llm.Tool):
         if direction not in ("warmer", "cooler"):
             return _error(f"Unknown thermostat direction '{direction}'")
 
-        target = args.get("area") or self._default_target
+        target = _resolve_area_target(args.get("area"), self._targets, self._default_target)
         entity_ids = self._targets.get(target) if target else None
         if not target or not entity_ids:
             return _error(f"Unknown thermostat target '{target}'")
@@ -1061,6 +1067,7 @@ class ControlMediaTool(llm.Tool):
         targets: dict[str, list[str]],
         labels: dict[str, str],
         default_target: str | None,
+        include_target: bool | None = None,
     ) -> None:
         self._targets = targets
         self._labels = labels
@@ -1082,7 +1089,8 @@ class ControlMediaTool(llm.Tool):
                 ),
             },
         }
-        if default_target is None:
+        show_target = (default_target is None) if include_target is None else include_target
+        if show_target:
             schema[
                 vol.Optional(
                     "target",
@@ -1156,6 +1164,7 @@ class ControlVacuumTool(llm.Tool):
         targets: dict[str, list[str]],
         labels: dict[str, str],
         default_target: str | None,
+        include_target: bool | None = None,
     ) -> None:
         self._targets = targets
         self._labels = labels
@@ -1171,7 +1180,8 @@ class ControlVacuumTool(llm.Tool):
                 "description": "start to clean, stop to halt, or dock to return to base.",
             },
         }
-        if default_target is None:
+        show_target = (default_target is None) if include_target is None else include_target
+        if show_target:
             schema[
                 vol.Optional(
                     "target",
@@ -1550,7 +1560,12 @@ class QuickwahAssistAPI(llm.API):
                         if isinstance(st.attributes.get("max_temp"), (int, float)):
                             max_temp = float(st.attributes["max_temp"])
             spoken_modes = _normalize_hvac_modes(modes)
-            default_climate = next(iter(climate_targets)) if len(unique_eids) == 1 else None
+            include_climate_area = len(unique_eids) > 1
+            default_climate = (
+                satellite_area.lower()
+                if satellite_area and satellite_area.lower() in climate_targets
+                else (next(iter(climate_targets)) if len(unique_eids) == 1 else None)
+            )
             tools.append(
                 SetThermostatTool(
                     climate_targets,
@@ -1559,6 +1574,7 @@ class QuickwahAssistAPI(llm.API):
                     default_climate,
                     min_temp,
                     max_temp,
+                    include_area=include_climate_area,
                 )
             )
             tools.append(
@@ -1567,6 +1583,7 @@ class QuickwahAssistAPI(llm.API):
                     climate_labels,
                     spoken_modes,
                     default_climate,
+                    include_area=include_climate_area,
                 )
             )
             tools.append(
@@ -1576,6 +1593,7 @@ class QuickwahAssistAPI(llm.API):
                     default_climate,
                     min_temp,
                     max_temp,
+                    include_area=include_climate_area,
                 )
             )
 
@@ -1600,22 +1618,38 @@ class QuickwahAssistAPI(llm.API):
         # 7. Media Players
         if media_targets:
             unique_media_eids = {eid for eids in media_targets.values() for eid in eids}
+            include_media_target = len(unique_media_eids) > 1
             default_media = (
-                next(iter(media_targets))
-                if len(unique_media_eids) == 1
-                else (
-                    satellite_area.lower()
-                    if satellite_area and satellite_area.lower() in media_targets
-                    else None
+                satellite_area.lower()
+                if satellite_area and satellite_area.lower() in media_targets
+                else (next(iter(media_targets)) if len(unique_media_eids) == 1 else None)
+            )
+            tools.append(
+                ControlMediaTool(
+                    media_targets,
+                    media_labels,
+                    default_media,
+                    include_target=include_media_target,
                 )
             )
-            tools.append(ControlMediaTool(media_targets, media_labels, default_media))
 
         # 8. Vacuums
         if vacuum_targets:
             unique_vac_eids = {eid for eids in vacuum_targets.values() for eid in eids}
-            default_vacuum = next(iter(vacuum_targets)) if len(unique_vac_eids) == 1 else None
-            tools.append(ControlVacuumTool(vacuum_targets, vacuum_labels, default_vacuum))
+            include_vac_target = len(unique_vac_eids) > 1
+            default_vacuum = (
+                satellite_area.lower()
+                if satellite_area and satellite_area.lower() in vacuum_targets
+                else (next(iter(vacuum_targets)) if len(unique_vac_eids) == 1 else None)
+            )
+            tools.append(
+                ControlVacuumTool(
+                    vacuum_targets,
+                    vacuum_labels,
+                    default_vacuum,
+                    include_target=include_vac_target,
+                )
+            )
 
         # 9. State queries: expose climate and weather entities first, then areas.
         query_targets: dict[str, list[str]] = {}
