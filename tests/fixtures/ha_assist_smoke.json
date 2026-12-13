@@ -59,7 +59,7 @@
       "read_only": false,
       "expect_contains": ["bedroom", "off"],
       "expect_tool": "set_lights",
-      "expect_args": { "area": "bedroom", "action": "off" }
+      "expect_args": { "area": "bedroom", "state": "off" }
     },
     {
       "prompt": "Set thermostat to 68.",
@@ -72,22 +72,22 @@
       "prompt": "Set the thermostat to heat.",
       "read_only": false,
       "expect_contains": ["heat"],
-      "expect_tool": "set_thermostat",
+      "expect_tool": "set_thermostat_mode",
       "expect_args": { "mode": "heat" }
     },
     {
       "prompt": "Set the thermostat to cool.",
       "read_only": false,
       "expect_contains": ["cool"],
-      "expect_tool": "set_thermostat",
+      "expect_tool": "set_thermostat_mode",
       "expect_args": { "mode": "cool" }
     },
     {
       "prompt": "Set the thermostat to fan only.",
       "read_only": false,
       "expect_contains": ["fan only"],
-      "expect_tool": "set_thermostat",
-      "expect_args": { "mode": "fan_only" }
+      "expect_tool": "set_thermostat_mode",
+      "expect_args": { "mode": "fan only" }
     },
     {
       "prompt": "Switch on the coffee maker.",

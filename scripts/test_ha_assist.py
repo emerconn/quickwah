@@ -851,11 +851,12 @@ def build_quickwah_tools(
             },
         }
         if escaped_sw:
+            sw_turn_trigger = (
+                r"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*"
+                + rf"\b(turn|switch)\s+(on|off)\b[\s\S]*\b({escaped_sw})\b"
+            )
             sw_fn["triggers"] = [
-                (
-                    rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*"
-                    rf"\b(turn|switch)\s+(on|off)\b[\s\S]*\b({escaped_sw})\b"
-                ),
+                sw_turn_trigger,
                 rf"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\b({escaped_sw})\b[\s\S]*\b(on|off)\b",
             ]
         tools.append({"type": "function", "function": sw_fn})
@@ -1378,7 +1379,7 @@ def run_dry_run_prompt(
     timeout_s: int,
 ) -> tuple[list[dict[str, Any]], str | None, float, dict[str, Any]]:
     messages: list[dict[str, str]] = []
-    if DRY_RUN_SYSTEM_PROMPT:
+    if len(DRY_RUN_SYSTEM_PROMPT) > 0:
         messages.append({"role": "system", "content": DRY_RUN_SYSTEM_PROMPT})
     messages.append({"role": "user", "content": text})
     body = json.dumps(
