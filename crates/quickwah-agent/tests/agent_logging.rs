@@ -40,6 +40,7 @@ impl AgentBackend for StaticBackend {
             raw_output: raw,
             parsed,
             confidence: Some(0.95),
+            triggered: false,
             prefix_cache_hit: true,
             prompt_tokens: req.prefix_text.len() / 4 + req.turn_suffix.len() / 4,
             completion_tokens: 16,

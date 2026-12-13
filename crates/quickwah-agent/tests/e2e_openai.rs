@@ -73,6 +73,7 @@ impl AgentBackend for MockBackend {
             raw_output: raw,
             parsed,
             confidence,
+            triggered: false,
             prefix_cache_hit: hit,
             prompt_tokens: req.prefix_text.len() / 4 + req.turn_suffix.len() / 4,
             completion_tokens: 16,
@@ -358,11 +359,7 @@ async fn query_intent_returns_natural_reply_from_state_or_model() {
         Some("Kitchen Temperature is 71 °F.")
     );
 
-    // Turn 2b: unstructured query result -> delegates to model for natural reply formatting.
-    backend.set_response(
-        "<think>Format forecast.</think>\nIt will rain lightly this afternoon.",
-        None,
-    );
+    // Turn 2b: unstructured query result -> deterministic fallback with 0 extra model passes.
     let (status3, _, body3) = post_chat(
         addr,
         &json!({
@@ -393,9 +390,9 @@ async fn query_intent_returns_natural_reply_from_state_or_model() {
     let resp3: ChatCompletionResponse = serde_json::from_str(&body3).unwrap();
     assert_eq!(
         resp3.choices[0].message.content.as_deref(),
-        Some("It will rain lightly this afternoon.")
+        Some("Sorry, I couldn't summarize that information.")
     );
-    assert_eq!(backend.call_count(), 2);
+    assert_eq!(backend.call_count(), 1);
 
     let _ = shutdown.send(true);
 }
@@ -865,7 +862,7 @@ async fn ha_dynamic_clock_and_static_catalog_do_not_bust_prefix_cache() {
     let (s3, _, _) = post_chat(addr, &time_turn, None).await;
     assert_eq!(s3, 200);
     let time_req = backend.last_request();
-    assert!(time_req.prefix_text.contains("Current time is 17:15:30"));
+    assert!(time_req.prefix_text.contains("date: 2026-12-07 Mon 17:15"));
     assert!(!time_req.turn_suffix.contains("Current time is"));
 
     let _ = shutdown.send(true);
@@ -1125,6 +1122,8 @@ fn real_needle_working_kv_reuse_conditional_probe_and_think_budget() {
         InferenceRequest {
             system: Some("You are a Home Assistant voice assistant.".to_owned()),
             normalized_tools: normalized.tools.clone(),
+            triggers: normalized.triggers.clone(),
+            utterance: utterance.to_owned(),
             prefix_key: prefix_key.clone(),
             prefix_text: prefix_text.clone(),
             turn_suffix: needle_engine::format_first_user_turn(utterance),
@@ -1136,12 +1135,18 @@ fn real_needle_working_kv_reuse_conditional_probe_and_think_budget() {
         }
     };
 
-    // 1. Confidence-gating disabled (default 0.0/0.0) + max_think_tokens = Some(0).
+    // 1. Default confidence floor active (probe always enabled when confidence head is present)
+    //    + max_think_tokens = Some(0).
     let r1 = backend
         .infer(&make_req("turn on the kitchen lights", Some(0), false))
         .unwrap();
     assert!(!r1.prefix_cache_hit);
-    assert!(r1.confidence.is_none());
+    assert!(
+        r1.confidence
+            .is_some_and(|c| (0.0..=1.0).contains(&c) && !c.is_nan()),
+        "expected calibrated confidence in [0.0, 1.0], got {:?}",
+        r1.confidence
+    );
     assert!(
         r1.raw_output.starts_with("<think></think>"),
         "max_think_tokens=0 should force immediate </think>, got: {}",
@@ -1153,7 +1158,10 @@ fn real_needle_working_kv_reuse_conditional_probe_and_think_budget() {
         .infer(&make_req("turn off the bedroom lamp", Some(8), false))
         .unwrap();
     assert!(r2.prefix_cache_hit);
-    assert!(r2.confidence.is_none());
+    assert!(
+        r2.confidence
+            .is_some_and(|c| (0.0..=1.0).contains(&c) && !c.is_nan())
+    );
     if let Some(thinking) = &r2.parsed.thinking {
         let think_toks = model.tokenizer().encode(thinking);
         assert!(
@@ -1169,10 +1177,11 @@ fn real_needle_working_kv_reuse_conditional_probe_and_think_budget() {
         .unwrap();
     assert!(r3.prefix_cache_hit);
     assert_eq!(r3.raw_output, r1.raw_output);
+    assert_eq!(r3.confidence, r1.confidence);
     assert_eq!(r3.prompt_tokens, r1.prompt_tokens);
     assert_eq!(r3.completion_tokens, r1.completion_tokens);
 
-    // 4. Confidence-gating enabled upgrades the probe-less cached prefix and computes calibrated confidence.
+    // 4. Confidence-gating enabled upgrades the probe-less cached prefix and computes dual-signal confidence.
     let r4 = backend
         .infer(&make_req("turn on the kitchen lights", Some(0), true))
         .unwrap();
@@ -1184,7 +1193,7 @@ fn real_needle_working_kv_reuse_conditional_probe_and_think_budget() {
     );
     assert_eq!(r4.raw_output, r1.raw_output);
 
-    // 5. Subsequent confidence-enabled turn hits the upgraded prefix cache and still returns confidence.
+    // 5. Subsequent confidence-enabled turn hits the upgraded prefix cache and returns identical confidence.
     let r5 = backend
         .infer(&make_req("turn on the kitchen lights", Some(0), true))
         .unwrap();

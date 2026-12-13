@@ -29,7 +29,7 @@ PIPELINE_ACTION_SKIP = "skip"
 
 DEFAULT_AGENT_URL = "http://127.0.0.1:8080"
 DEFAULT_MODEL = "quickwah-agent"
-DEFAULT_PROMPT = "You are a Home Assistant voice assistant."
+DEFAULT_PROMPT = ""
 DEFAULT_STT_PORT = 10300
 DEFAULT_TTS_PORT = 10200
 DEFAULT_PIPELINE_NAME = "Quickwah"

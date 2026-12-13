@@ -4,18 +4,19 @@
 //! shortlisting, and templating tests run fast in CI without requiring `needle3.cact`,
 //! while [`NeedleBackend`] executes real Needle 3 inference when weights are present.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use needle_engine::prompt::{EOS_TAG, IM_END, TOOL_CALL_OPEN};
 use needle_engine::tokenizer::THINK_OPEN_ID;
 use needle_engine::{
     DecoderWorkspace, GenerateOptions, KvCache, MAX_LAYERS, NeedleModel, ParsedResponse,
-    PrefixKvCache, ProbeAccumulator, TokenGrammarMask, ToolCall, ToolCallGrammar, cactus_embed,
-    generate_constrained_with_probe, parse_response,
+    PrefixKvCache, ProbeAccumulator, TokenGrammarMask, ToolCall, ToolCallGrammar,
+    ToolCallGrammarOptions, ValidationOptions, cactus_embed, generate_constrained_with_probe,
+    is_negated_request_for_tools, match_triggered_tools, parse_response, validate_and_ground_calls,
 };
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::AgentError;
 
@@ -67,6 +68,10 @@ pub struct InferenceRequest {
     pub system: Option<String>,
     /// Normalized `snake_case` tool schemas (used to compile byte-level JSON grammar constraints).
     pub normalized_tools: Vec<Value>,
+    /// Extracted per-tool trigger regexes keyed by normalized `snake_case` tool name.
+    pub triggers: HashMap<String, Vec<String>>,
+    /// Latest raw user utterance for trigger matching, negation gating, and argument grounding.
+    pub utterance: String,
     /// Deterministic key for prefix KV caching.
     pub prefix_key: PrefixKey,
     /// Static wire prompt prefix (`<s>...<tools>[...]</tools>`).
@@ -81,10 +86,13 @@ pub struct InferenceRequest {
     pub max_think_tokens: Option<usize>,
     /// Whether to enforce byte-level JSON grammar masking after `<tool_call>`.
     pub use_grammar: bool,
-    /// Whether to accumulate and finalize `confidence_head` probe scores for this turn.
+    /// Whether user-configured confidence thresholds (`act` / `confirm`) are enabled.
     ///
-    /// When `false` (default when confidence thresholds are `0.0 / 0.0`), `ProbeAccumulator`
-    /// work is completely skipped during prefill, decode, and finalization.
+    /// [`NeedleBackend`] accumulates `confidence_head` whenever `compute_confidence` is `true`
+    /// and the model ships a confidence probe head; when `false` (default `0.0 / 0.0`),
+    /// `validate_and_ground_calls` enforces the default `0.10` floor on `min_call_token_prob`
+    /// alone (avoiding false suppressions from `confidence_head` on multi-tool smart-home
+    /// schemas, truncated `<think>` budgets, or STT mishearings).
     pub compute_confidence: bool,
 }
 
@@ -93,10 +101,12 @@ pub struct InferenceRequest {
 pub struct InferenceResult {
     /// Raw decoded assistant output text.
     pub raw_output: String,
-    /// Parsed `<think>` / `<tool_call>` structure.
+    /// Parsed `<think>` / `<tool_call>` structure (post-validation/grounding).
     pub parsed: ParsedResponse,
-    /// Optional calibrated `confidence_head` sigmoid score in `[0.0, 1.0]`.
+    /// Optional dual-signal confidence score (`min(head_confidence, min_call_token_prob)`).
     pub confidence: Option<f32>,
+    /// `true` when a tool `"triggers"` regex matched this non-negated utterance.
+    pub triggered: bool,
     /// `true` when the static tool-schema prefix was served from the prefix KV cache.
     pub prefix_cache_hit: bool,
     /// Number of prompt tokens (prefix + suffix).
@@ -175,21 +185,22 @@ impl NeedleBackend {
     }
 
     /// Looks up or builds the cached prefix KV state, restoring it in-place into `rt.working_kv`
-    /// (and `rt.working_probe` when `req.compute_confidence` is enabled).
+    /// (and `rt.working_probe` when `use_probe` is enabled).
     fn prepare_prefix_state(
         &self,
         rt: &mut NeedleRuntimeState,
         req: &InferenceRequest,
+        use_probe: bool,
     ) -> Result<(usize, Option<Arc<TokenGrammarMask>>, bool), AgentError> {
         let cache_hit = rt
             .prefix_caches
             .get(&req.prefix_key)
-            .is_some_and(|entry| !req.compute_confidence || entry.prefix.has_probe());
+            .is_some_and(|entry| !use_probe || entry.prefix.has_probe());
 
         if cache_hit {
             let entry = &rt.prefix_caches[&req.prefix_key];
             entry.prefix.restore_into(&mut rt.working_kv);
-            if req.compute_confidence {
+            if use_probe {
                 entry.prefix.restore_probe_into(&mut rt.working_probe);
             }
             let len = entry.prefix.prefix_len();
@@ -205,12 +216,12 @@ impl NeedleBackend {
             &prefix_tokens,
             req.depth,
             self.model.header().max_seq_len,
-            req.compute_confidence,
+            use_probe,
             &mut rt.ws,
         )?;
         let prefix_len = prefix_cache.prefix_len();
         prefix_cache.restore_into(&mut rt.working_kv);
-        if req.compute_confidence {
+        if use_probe {
             prefix_cache.restore_probe_into(&mut rt.working_probe);
         }
         let compiled_mask = if req.normalized_tools.is_empty() {
@@ -246,9 +257,15 @@ impl NeedleBackend {
 }
 
 impl AgentBackend for NeedleBackend {
+    #[allow(clippy::too_many_lines)]
     fn infer(&self, req: &InferenceRequest) -> Result<InferenceResult, AgentError> {
         let tokenizer = self.model.tokenizer();
         let suffix_tokens = tokenizer.encode(&req.turn_suffix);
+        let use_probe = req.compute_confidence
+            && self
+                .model
+                .probe_heads()
+                .is_some_and(|h| h.confidence.is_some());
 
         let mut guard = self
             .state
@@ -256,17 +273,37 @@ impl AgentBackend for NeedleBackend {
             .map_err(|_| AgentError::Internal("needle backend mutex poisoned".to_owned()))?;
         let rt = &mut *guard;
 
-        // 1. Prefix KV cache lookup or cold prefix prefill into persistent `working_kv`
-        //    (0 KvCache heap allocations on cached turns).
-        let (prefix_len, grammar_mask, prefix_cache_hit) = self.prepare_prefix_state(rt, req)?;
+        // 1. Always reuse the full-toolset PrefixKvCache (100% KV cache hit rate even when
+        //    per-turn triggers fire) and restore probe state into persistent `working_probe`.
+        let (prefix_len, cached_mask, prefix_cache_hit) =
+            self.prepare_prefix_state(rt, req, use_probe)?;
 
-        // 2. Generation options: force `<think>` (token 6) first, apply optional think-token
-        //    budget, guard `<think>` and plain-text output against greedy repetition loops at
-        //    reduced ladder depths (`L < MAX_LAYERS`), and force + mask
-        //    `<tool_call>[...]</tool_call>` when tools are active (refusals emit
-        //    `<tool_call>[]</tool_call>`).
+        // 2. Match per-tool trigger regexes (skipped on negated utterances) and build a narrowed
+        //    per-turn grammar mask (`min_calls: 1`) when triggers fire without busting KV cache.
+        let matched = if is_negated_request_for_tools(&req.utterance, &req.normalized_tools) {
+            Vec::new()
+        } else {
+            match_triggered_tools(&req.triggers, &req.utterance)
+        };
+        let triggered = !matched.is_empty();
+
+        let triggered_mask = if triggered && req.use_grammar && !req.normalized_tools.is_empty() {
+            let allowed_tools: HashSet<String> = matched.iter().cloned().collect();
+            let grammar = ToolCallGrammar::from_tools_with_options(
+                &req.normalized_tools,
+                &ToolCallGrammarOptions {
+                    allowed_tools: Some(allowed_tools),
+                    min_calls: 1,
+                    max_calls: None,
+                },
+            )?;
+            Some(TokenGrammarMask::new(tokenizer, grammar))
+        } else {
+            None
+        };
+
         let active_mask = if req.use_grammar {
-            grammar_mask.as_deref()
+            triggered_mask.as_ref().or(cached_mask.as_deref())
         } else {
             None
         };
@@ -280,7 +317,7 @@ impl AgentBackend for NeedleBackend {
             ..GenerateOptions::default()
         };
 
-        let active_probe = if req.compute_confidence {
+        let active_probe = if use_probe {
             rt.working_probe.as_mut()
         } else {
             None
@@ -298,11 +335,11 @@ impl AgentBackend for NeedleBackend {
         let prompt_tokens = prefix_len + suffix_tokens.len();
         let completion_tokens = generated.tokens.len();
         let raw_output = tokenizer.decode(&generated.tokens);
-        let parsed = parse_response_with_recovery(&raw_output, prompt_tokens, completion_tokens);
+        let mut parsed =
+            parse_response_with_recovery(&raw_output, prompt_tokens, completion_tokens);
 
-        // 3. Finalize `confidence_head` (`code = 2`) only when confidence gating is enabled,
-        //    skipping unused `l2_normalize` embedding work.
-        let confidence = if req.compute_confidence {
+        // 3. Finalize `confidence_head` (`code = 2`) whenever the model ships a confidence head.
+        let head_confidence = if use_probe {
             rt.working_probe
                 .as_ref()
                 .map(|acc| acc.finalize_confidence(&self.model))
@@ -312,10 +349,53 @@ impl AgentBackend for NeedleBackend {
             None
         };
 
+        // 4. Run `needle-engine` post-decode validation & grounding BEFORE alias restoration.
+        let validated = validate_and_ground_calls(
+            parsed.tool_calls,
+            &req.normalized_tools,
+            &req.utterance,
+            req.system.as_deref(),
+            head_confidence,
+            generated.min_call_token_prob,
+            ValidationOptions {
+                triggered,
+                ..ValidationOptions::default()
+            },
+        );
+        if !validated.suppressed_calls.is_empty() || validated.negation {
+            info!(
+                utterance = %req.utterance,
+                triggered,
+                negation = validated.negation,
+                suppressed_calls = validated.suppressed_calls.len(),
+                ungrounded = ?validated.ungrounded,
+                rules_applied = ?validated.rules_applied,
+                confidence = ?validated.confidence,
+                "withheld or modified tool calls during post-decode validation"
+            );
+        } else if !validated.ungrounded.is_empty() || !validated.rules_applied.is_empty() {
+            debug!(
+                utterance = %req.utterance,
+                triggered,
+                ungrounded = ?validated.ungrounded,
+                rules_applied = ?validated.rules_applied,
+                head_confidence = ?head_confidence,
+                min_call_token_prob = ?generated.min_call_token_prob,
+                combined_confidence = ?validated.confidence,
+                "applied post-decode grounding rules"
+            );
+        }
+        parsed.tool_calls = validated.function_calls;
+        if parsed.tool_calls.is_empty() && !validated.suppressed_calls.is_empty() {
+            parsed.has_tool_call_block = true;
+            parsed.text = None;
+        }
+
         Ok(InferenceResult {
             raw_output,
             parsed,
-            confidence,
+            confidence: validated.confidence,
+            triggered,
             prefix_cache_hit,
             prompt_tokens,
             completion_tokens,

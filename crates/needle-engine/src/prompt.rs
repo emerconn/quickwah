@@ -176,6 +176,9 @@ pub struct NormalizedTools {
     pub tools: Vec<Value>,
     /// Alias table for restoring original tool and property names on returned calls.
     pub aliases: ToolAliasMap,
+    /// Optional trigger regex patterns extracted from raw tool definitions before stripping,
+    /// keyed by normalized `snake_case` tool name.
+    pub triggers: HashMap<String, Vec<String>>,
 }
 
 /// Converts an identifier (`PascalCase`, `camelCase`, `kebab-case`, space/dot separated)
@@ -232,13 +235,15 @@ pub fn to_snake_case(input: &str) -> String {
 pub fn normalize_openai_tools(raw_tools: &[Value]) -> Result<NormalizedTools> {
     let mut tools = Vec::with_capacity(raw_tools.len());
     let mut aliases = ToolAliasMap::default();
+    let mut triggers: HashMap<String, Vec<String>> = HashMap::new();
 
     for (idx, raw) in raw_tools.iter().enumerate() {
         let obj = raw.as_object().ok_or_else(|| {
             PromptError::InvalidToolDefinition(format!("tool[{idx}] must be a JSON object"))
         })?;
 
-        let inner = if obj.get("type").and_then(Value::as_str) == Some("function") {
+        let is_wrapped = obj.get("type").and_then(Value::as_str) == Some("function");
+        let inner = if is_wrapped {
             obj.get("function")
                 .and_then(Value::as_object)
                 .ok_or_else(|| {
@@ -259,6 +264,30 @@ pub fn normalize_openai_tools(raw_tools: &[Value]) -> Result<NormalizedTools> {
             aliases
                 .tool_names
                 .insert(snake_name.clone(), orig_name.to_owned());
+        }
+
+        let mut tool_triggers = Vec::new();
+        for source in if is_wrapped {
+            [Some(obj), Some(inner)]
+        } else {
+            [Some(inner), None]
+        }
+        .into_iter()
+        .flatten()
+        {
+            if let Some(arr) = source.get("triggers").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(pat) = item.as_str().filter(|s| !s.is_empty()) {
+                        tool_triggers.push(pat.to_owned());
+                    }
+                }
+            }
+        }
+        if !tool_triggers.is_empty() {
+            triggers
+                .entry(snake_name.clone())
+                .or_default()
+                .extend(tool_triggers);
         }
 
         let mut prop_aliases = HashMap::new();
@@ -286,7 +315,11 @@ pub fn normalize_openai_tools(raw_tools: &[Value]) -> Result<NormalizedTools> {
         tools.push(Value::Object(normalized));
     }
 
-    Ok(NormalizedTools { tools, aliases })
+    Ok(NormalizedTools {
+        tools,
+        aliases,
+        triggers,
+    })
 }
 
 fn normalize_schema_value(value: &Value, prop_aliases: &mut HashMap<String, String>) -> Value {
@@ -354,6 +387,28 @@ fn normalize_schema_value(value: &Value, prop_aliases: &mut HashMap<String, Stri
         }
     }
     Value::Object(out)
+}
+
+/// Formats non-empty `(key, value)` system facts as `"key: value; key2: value2"`.
+///
+/// Pairs whose trimmed key or value is empty are skipped. Returns `None` when no valid pairs remain.
+#[must_use]
+pub fn format_system_facts(facts: &[(&str, &str)]) -> Option<String> {
+    let mut out = String::new();
+    for &(k, v) in facts {
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Formats the static Needle 3 prompt prefix (optional system turn + minified `<tools>[...]</tools>`),
@@ -664,6 +719,10 @@ mod tests {
         assert_eq!(t["name"], "hass_turn_on");
         assert!(t.get("strict").is_none());
         assert!(t.get("triggers").is_none());
+        assert_eq!(
+            norm.triggers.get("hass_turn_on"),
+            Some(&vec!["turn on".to_owned()])
+        );
         assert!(t["parameters"].get("$schema").is_none());
         assert!(t["parameters"].get("additionalProperties").is_none());
         assert!(t["parameters"].get("title").is_none());

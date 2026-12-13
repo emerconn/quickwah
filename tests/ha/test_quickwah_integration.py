@@ -1052,16 +1052,19 @@ def test_llm_api_enum_and_speech_invariants(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify SetLightsTool puts action and brightness before color and executes cleanly."""
+    """Verify SetLightsTool uses state/area/brightness/color, spoken colors, and legacy fallback."""
     stubs = _install_ha_stubs(monkeypatch)
     llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
 
     tool = llm_mod.SetLightsTool(
-        targets={"all": ["light.lamp_1", "light.lamp_2"], "living_room": ["light.lamp_1"]},
-        labels={"all": "all", "living_room": "Living Room"},
+        targets={"all": ["light.lamp_1", "light.lamp_2"], "living room": ["light.lamp_1"]},
+        labels={"all": "all", "living room": "Living Room"},
         default_target=None,
     )
-    assert list(tool.parameters.keys()) == ["action", "area", "brightness", "color"]
+    assert list(tool.parameters.keys()) == ["state", "area", "brightness", "color"]
+    assert all("_" not in c for c in llm_mod.COLOR_SERVICE_DATA)
+    assert "warm white" in llm_mod.COLOR_SERVICE_DATA
+    assert "cool white" in llm_mod.COLOR_SERVICE_DATA
 
     calls: list[tuple[str, str, dict[str, Any]]] = []
 
@@ -1080,10 +1083,11 @@ def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) 
     hass.services = types.SimpleNamespace(async_call=fake_call)
     ctx = types.SimpleNamespace(context=None)
 
-    res_on = asyncio.run(tool.async_call(hass, stubs["ToolInput"](tool_args={"action": "on"}), ctx))
+    res_on = asyncio.run(tool.async_call(hass, stubs["ToolInput"](tool_args={"state": "on"}), ctx))
     assert res_on.data["result"] == "Turned all lights on."
     assert calls[-1] == ("light", "turn_on", {"entity_id": ["light.lamp_1", "light.lamp_2"]})
 
+    # Legacy `action` key still accepted as fallback for `state`.
     res_off = asyncio.run(
         tool.async_call(hass, stubs["ToolInput"](tool_args={"action": "off"}), ctx)
     )
@@ -1093,32 +1097,47 @@ def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) 
     res_dim = asyncio.run(
         tool.async_call(
             hass,
-            stubs["ToolInput"](tool_args={"area": "living_room", "brightness": 50}),
+            stubs["ToolInput"](tool_args={"area": "living room", "brightness": 50}),
             ctx,
         )
     )
     assert res_dim.data["result"] == "Set the Living Room lights to 50%."
     assert calls[-1] == ("light", "turn_on", {"entity_id": ["light.lamp_1"], "brightness_pct": 50})
 
+    # Spoken color and legacy underscore color both resolve cleanly.
     res_color = asyncio.run(
         tool.async_call(
             hass,
-            stubs["ToolInput"](tool_args={"action": "on", "color": "red"}),
+            stubs["ToolInput"](tool_args={"state": "on", "color": "warm white"}),
             ctx,
         )
     )
-    assert res_color.data["result"] == "Set all lights to red."
+    assert res_color.data["result"] == "Set all lights to warm white."
     assert calls[-1] == (
         "light",
         "turn_on",
-        {"entity_id": ["light.lamp_1", "light.lamp_2"], "rgb_color": [255, 0, 0]},
+        {"entity_id": ["light.lamp_1", "light.lamp_2"], "color_temp_kelvin": 2700},
     )
 
-    # Contradictory `action: "off"` paired with explicit color or positive brightness turns on.
+    res_legacy_color = asyncio.run(
+        tool.async_call(
+            hass,
+            stubs["ToolInput"](tool_args={"state": "on", "color": "cool_white"}),
+            ctx,
+        )
+    )
+    assert res_legacy_color.data["result"] == "Set all lights to cool white."
+    assert calls[-1] == (
+        "light",
+        "turn_on",
+        {"entity_id": ["light.lamp_1", "light.lamp_2"], "color_temp_kelvin": 5000},
+    )
+
+    # Contradictory `state: "off"` paired with explicit color or positive brightness turns on.
     res_color_contradict = asyncio.run(
         tool.async_call(
             hass,
-            stubs["ToolInput"](tool_args={"action": "off", "color": "blue"}),
+            stubs["ToolInput"](tool_args={"state": "off", "color": "blue"}),
             ctx,
         )
     )
@@ -1132,7 +1151,7 @@ def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) 
     res_bright_contradict = asyncio.run(
         tool.async_call(
             hass,
-            stubs["ToolInput"](tool_args={"action": "off", "brightness": 40}),
+            stubs["ToolInput"](tool_args={"state": "off", "brightness": 40}),
             ctx,
         )
     )
@@ -1146,7 +1165,7 @@ def test_set_lights_schema_order_and_execution(monkeypatch: pytest.MonkeyPatch) 
     res_zero = asyncio.run(
         tool.async_call(
             hass,
-            stubs["ToolInput"](tool_args={"action": "on", "brightness": 0}),
+            stubs["ToolInput"](tool_args={"state": "on", "brightness": 0}),
             ctx,
         )
     )
@@ -1779,3 +1798,583 @@ def test_sync_device_registry_updates_each_service_row(
         ("dev-agent", {"name": "Agent", "sw_version": "v0.12.0"}),
         ("dev-stt", {"name": "STT", "sw_version": "v0.12.0"}),
     ]
+
+
+def test_format_tool_forwards_triggers_and_parameter_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _format_tool attaches triggers and overlays parameter_info without mutating schemas."""
+    _install_ha_stubs(monkeypatch)
+    const_mod = importlib.import_module("custom_components.quickwah.const")
+    conv_mod = importlib.import_module("custom_components.quickwah.conversation")
+
+    assert const_mod.DEFAULT_PROMPT == ""
+
+    raw_params: dict[str, dict[str, Any]] = {
+        "state": {"type": "string", "enum": ["on", "off"]},
+        "brightness": {"type": "integer"},
+    }
+    fake_tool = types.SimpleNamespace(
+        name="set_lights",
+        description="Turn lights on or off.",
+        parameters=raw_params,
+        parameter_info={
+            "state": {"description": "on or off.", "default": "on"},
+            "brightness": {"description": "Percent 1-100.", "minimum": 1, "maximum": 100},
+        },
+        triggers=(r"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\blights?\b",),
+    )
+
+    formatted = conv_mod._format_tool(fake_tool, None)
+    fn = formatted["function"]
+    assert fn["name"] == "set_lights"
+    assert fn["triggers"] == [r"^(?![\s\S]*\b(and|then|also)\b)[\s\S]*\blights?\b"]
+    props = fn["parameters"]["properties"]
+    assert props["state"] == {
+        "type": "string",
+        "enum": ["on", "off"],
+        "description": "on or off.",
+        "default": "on",
+    }
+    assert props["brightness"] == {
+        "type": "integer",
+        "description": "Percent 1-100.",
+        "minimum": 1,
+        "maximum": 100,
+    }
+    # Original tool.parameters dict was not mutated in place.
+    assert "description" not in raw_params["state"]
+    assert "minimum" not in raw_params["brightness"]
+
+
+def test_cactus_parity_tools_execution_and_spoken_enums(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AdjustLights, SetThermostatMode, AdjustThermostat, SetLock, RunScene, ControlMedia, ControlVacuum, and GetState."""
+    import re
+
+    stubs = _install_ha_stubs(monkeypatch)
+    llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
+
+    assert all("_" not in m for m in llm_mod.DEFAULT_HVAC_MODES)
+
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def fake_call(
+        domain: str,
+        service: str,
+        service_data: dict[str, Any],
+        *,
+        blocking: bool = False,
+        context: Any = None,
+    ) -> None:
+        del blocking, context
+        calls.append((domain, service, service_data))
+
+    state_map = {
+        "light.kitchen": types.SimpleNamespace(
+            entity_id="light.kitchen", state="on", attributes={"brightness": 204}
+        ),
+        "climate.thermostat": types.SimpleNamespace(
+            entity_id="climate.thermostat",
+            state="heat",
+            attributes={
+                "friendly_name": "Thermostat",
+                "temperature": 68,
+                "current_temperature": 66,
+            },
+        ),
+        "lock.front_door": types.SimpleNamespace(
+            entity_id="lock.front_door", state="locked", attributes={"friendly_name": "Front Door"}
+        ),
+        "cover.blinds": types.SimpleNamespace(
+            entity_id="cover.blinds",
+            state="open",
+            attributes={"friendly_name": "Living Room Blinds", "current_position": 50},
+        ),
+        "media_player.living_room": types.SimpleNamespace(
+            entity_id="media_player.living_room",
+            state="playing",
+            attributes={"friendly_name": "Living Room Speaker", "media_title": "Kind of Blue"},
+        ),
+        "vacuum.roborock": types.SimpleNamespace(
+            entity_id="vacuum.roborock",
+            state="docked",
+            attributes={"friendly_name": "Vacuum", "battery_level": 92},
+        ),
+    }
+    hass = _make_fake_hass()
+    hass.states = types.SimpleNamespace(get=lambda eid: state_map.get(eid), async_all=lambda: [])
+    hass.services = types.SimpleNamespace(async_call=fake_call)
+    ctx = types.SimpleNamespace(context=None)
+
+    # 1. AdjustLightsTool: 204/255 = 80%, dim -> 45%, brighten -> 100%.
+    adj_lights = llm_mod.AdjustLightsTool(
+        targets={"all": ["light.kitchen"], "kitchen": ["light.kitchen"]},
+        labels={"all": "all", "kitchen": "Kitchen"},
+        default_target=None,
+    )
+    res = asyncio.run(
+        adj_lights.async_call(
+            hass, stubs["ToolInput"](tool_args={"direction": "dim", "area": "kitchen"}), ctx
+        )
+    )
+    assert res.data["result"] == "Dimmed the Kitchen lights to 45%."
+    assert calls[-1] == ("light", "turn_on", {"entity_id": ["light.kitchen"], "brightness_pct": 45})
+
+    res = asyncio.run(
+        adj_lights.async_call(
+            hass, stubs["ToolInput"](tool_args={"direction": "brighten", "area": "kitchen"}), ctx
+        )
+    )
+    assert res.data["result"] == "Brightened the Kitchen lights to 100%."
+    assert calls[-1] == (
+        "light",
+        "turn_on",
+        {"entity_id": ["light.kitchen"], "brightness_pct": 100},
+    )
+
+    # 2. SetThermostatModeTool: spoken "fan only" -> HA "fan_only", legacy "heat_cool" -> "heat_cool".
+    mode_tool = llm_mod.SetThermostatModeTool(
+        targets={"thermostat": ["climate.thermostat"]},
+        labels={"thermostat": "Thermostat"},
+        modes=["off", "heat", "cool", "heat_cool", "fan_only"],
+        default_target="thermostat",
+    )
+    assert all("_" not in m for m in mode_tool.parameters["mode"])
+    res = asyncio.run(
+        mode_tool.async_call(hass, stubs["ToolInput"](tool_args={"mode": "fan only"}), ctx)
+    )
+    assert res.data["result"] == "Set the Thermostat to fan only."
+    assert calls[-1] == (
+        "climate",
+        "set_hvac_mode",
+        {"entity_id": ["climate.thermostat"], "hvac_mode": "fan_only"},
+    )
+
+    res = asyncio.run(
+        mode_tool.async_call(hass, stubs["ToolInput"](tool_args={"mode": "heat_cool"}), ctx)
+    )
+    assert res.data["result"] == "Set the Thermostat to heat cool."
+    assert calls[-1] == (
+        "climate",
+        "set_hvac_mode",
+        {"entity_id": ["climate.thermostat"], "hvac_mode": "heat_cool"},
+    )
+
+    # 3. AdjustThermostatTool: 68 + 2 = 70, cooler by 3 = 65.
+    adj_therm = llm_mod.AdjustThermostatTool(
+        targets={"thermostat": ["climate.thermostat"]},
+        labels={"thermostat": "Thermostat"},
+        default_target="thermostat",
+        min_temp=50.0,
+        max_temp=90.0,
+    )
+    res = asyncio.run(
+        adj_therm.async_call(hass, stubs["ToolInput"](tool_args={"direction": "warmer"}), ctx)
+    )
+    assert res.data["result"] == "Set the Thermostat to 70 degrees."
+    assert calls[-1] == (
+        "climate",
+        "set_temperature",
+        {"entity_id": ["climate.thermostat"], "temperature": 70.0},
+    )
+
+    res = asyncio.run(
+        adj_therm.async_call(
+            hass, stubs["ToolInput"](tool_args={"direction": "cooler", "degrees": 3}), ctx
+        )
+    )
+    assert res.data["result"] == "Set the Thermostat to 65 degrees."
+    assert calls[-1] == (
+        "climate",
+        "set_temperature",
+        {"entity_id": ["climate.thermostat"], "temperature": 65.0},
+    )
+
+    # 4. SetLockTool
+    lock_tool = llm_mod.SetLockTool(
+        targets={"all": ["lock.front_door"], "front door": ["lock.front_door"]},
+        labels={"all": "all", "front door": "Front Door"},
+        default_target=None,
+    )
+    res = asyncio.run(
+        lock_tool.async_call(
+            hass, stubs["ToolInput"](tool_args={"state": "lock", "target": "front door"}), ctx
+        )
+    )
+    assert res.data["result"] == "Locked the Front Door."
+    assert calls[-1] == ("lock", "lock", {"entity_id": ["lock.front_door"]})
+
+    # 5. RunSceneTool (scene + script)
+    scene_tool = llm_mod.RunSceneTool(
+        targets={"movie night": ["scene.movie_night"], "bedtime": ["script.bedtime"]},
+        labels={"movie night": "Movie Night", "bedtime": "Bedtime"},
+    )
+    res = asyncio.run(
+        scene_tool.async_call(hass, stubs["ToolInput"](tool_args={"name": "movie night"}), ctx)
+    )
+    assert res.data["result"] == "Activated Movie Night."
+    assert calls[-1] == ("scene", "turn_on", {"entity_id": "scene.movie_night"})
+
+    res = asyncio.run(
+        scene_tool.async_call(hass, stubs["ToolInput"](tool_args={"name": "bedtime"}), ctx)
+    )
+    assert res.data["result"] == "Activated Bedtime."
+    assert calls[-1] == ("script", "turn_on", {"entity_id": "script.bedtime"})
+
+    # 6. ControlMediaTool
+    media_tool = llm_mod.ControlMediaTool(
+        targets={"living room speaker": ["media_player.living_room"]},
+        labels={"living room speaker": "Living Room Speaker"},
+        default_target="living room speaker",
+    )
+    res = asyncio.run(
+        media_tool.async_call(hass, stubs["ToolInput"](tool_args={"action": "pause"}), ctx)
+    )
+    assert res.data["result"] == "Paused the Living Room Speaker."
+    assert calls[-1] == (
+        "media_player",
+        "media_pause",
+        {"entity_id": ["media_player.living_room"]},
+    )
+
+    res = asyncio.run(
+        media_tool.async_call(hass, stubs["ToolInput"](tool_args={"action": "louder"}), ctx)
+    )
+    assert calls[-1] == (
+        "media_player",
+        "volume_up",
+        {"entity_id": ["media_player.living_room"]},
+    )
+
+    # 7. ControlVacuumTool
+    vac_tool = llm_mod.ControlVacuumTool(
+        targets={"vacuum": ["vacuum.roborock"]},
+        labels={"vacuum": "Vacuum"},
+        default_target="vacuum",
+    )
+    res = asyncio.run(
+        vac_tool.async_call(hass, stubs["ToolInput"](tool_args={"action": "dock"}), ctx)
+    )
+    assert res.data["result"] == "Sent the Vacuum to its dock."
+    assert calls[-1] == ("vacuum", "return_to_base", {"entity_id": ["vacuum.roborock"]})
+
+    # 8. GetStateTool enriched summaries
+    state_tool = llm_mod.GetStateTool(
+        targets={
+            "front door": ["lock.front_door"],
+            "blinds": ["cover.blinds"],
+            "speaker": ["media_player.living_room"],
+            "vacuum": ["vacuum.roborock"],
+        },
+        labels={
+            "front door": "Front Door",
+            "blinds": "Living Room Blinds",
+            "speaker": "Living Room Speaker",
+            "vacuum": "Vacuum",
+        },
+    )
+    assert (
+        asyncio.run(
+            state_tool.async_call(hass, stubs["ToolInput"](tool_args={"target": "front door"}), ctx)
+        ).data["result"]
+        == "Front Door is locked."
+    )
+    assert (
+        asyncio.run(
+            state_tool.async_call(hass, stubs["ToolInput"](tool_args={"target": "blinds"}), ctx)
+        ).data["result"]
+        == "Living Room Blinds is open at 50%."
+    )
+    assert (
+        asyncio.run(
+            state_tool.async_call(hass, stubs["ToolInput"](tool_args={"target": "speaker"}), ctx)
+        ).data["result"]
+        == "Living Room Speaker is playing Kind of Blue."
+    )
+    assert (
+        asyncio.run(
+            state_tool.async_call(hass, stubs["ToolInput"](tool_args={"target": "vacuum"}), ctx)
+        ).data["result"]
+        == "Vacuum is docked (92% battery)."
+    )
+
+    # Verify all triggers compile cleanly, respect single-clause lookaheads, and avoid false matches.
+    lights_tool = llm_mod.SetLightsTool(
+        targets={
+            "all": ["light.kitchen"],
+            "kitchen": ["light.kitchen"],
+            "office": ["light.office"],
+        },
+        labels={"all": "all", "kitchen": "Kitchen", "office": "Office"},
+        default_target=None,
+    )
+    cover_tool = llm_mod.SetCoverTool(
+        targets={"living room blinds": ["cover.blinds"]},
+        labels={"living room blinds": "Living Room Blinds"},
+    )
+    for tool_obj in (
+        lights_tool,
+        adj_lights,
+        mode_tool,
+        adj_therm,
+        cover_tool,
+        lock_tool,
+        scene_tool,
+        media_tool,
+        state_tool,
+    ):
+        assert len(tool_obj.description) <= 140
+        for pat in getattr(tool_obj, "triggers", ()):
+            compiled = re.compile(pat, re.IGNORECASE)
+            assert compiled is not None
+    assert re.search(adj_lights.triggers[0], "dim the lights", re.IGNORECASE)
+    assert not re.search(adj_lights.triggers[0], "dim the lights and lock the door", re.IGNORECASE)
+    assert not re.search(adj_lights.triggers[0], "dim the lights to 20%", re.IGNORECASE)
+    # SetLightsTool matches known rooms / unqualified lights, never unknown rooms.
+    assert any(
+        re.search(p, "Turn on the office lights.", re.IGNORECASE) for p in lights_tool.triggers
+    )
+    assert any(re.search(p, "All lights off.", re.IGNORECASE) for p in lights_tool.triggers)
+    assert not any(
+        re.search(p, "Turn on the swimming pool lights.", re.IGNORECASE)
+        for p in lights_tool.triggers
+    )
+    # GetStateTool matches home queries, never general trivia.
+    assert re.search(state_tool.triggers[0], "What is the weather?", re.IGNORECASE)
+    assert not re.search(state_tool.triggers[0], "What is the capital of France?", re.IGNORECASE)
+    # New triggers for mode, cover, and scene match single-clause requests.
+    assert any(
+        re.search(p, "Set the thermostat to fan only.", re.IGNORECASE) for p in mode_tool.triggers
+    )
+    assert not any(re.search(p, "Set thermostat to 68.", re.IGNORECASE) for p in mode_tool.triggers)
+    assert re.search(cover_tool.triggers[0], "Open the living room blinds.", re.IGNORECASE)
+    assert re.search(scene_tool.triggers[0], "Activate movie night.", re.IGNORECASE)
+
+
+def test_quickwah_api_dynamic_registration_and_facts_only_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify QuickwahAssistAPI registers only domains with exposed entities and emits facts-only api_prompt."""
+    _install_ha_stubs(monkeypatch)
+    llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
+
+    all_states = [
+        types.SimpleNamespace(
+            entity_id="light.kitchen", state="on", attributes={"friendly_name": "Kitchen Light"}
+        ),
+        types.SimpleNamespace(
+            entity_id="lock.front_door", state="locked", attributes={"friendly_name": "Front Door"}
+        ),
+        types.SimpleNamespace(
+            entity_id="scene.movie_night",
+            state="scening",
+            attributes={"friendly_name": "Movie Night"},
+        ),
+        types.SimpleNamespace(
+            entity_id="media_player.speaker",
+            state="paused",
+            attributes={"friendly_name": "Speaker"},
+        ),
+        types.SimpleNamespace(
+            entity_id="vacuum.bot", state="docked", attributes={"friendly_name": "Vacuum"}
+        ),
+    ]
+    by_id = {st.entity_id: st for st in all_states}
+    hass = _make_fake_hass()
+    hass._entity_registry = types.SimpleNamespace(entities={}, async_get=lambda eid: None)
+    hass.states = types.SimpleNamespace(
+        async_all=lambda domain=None: all_states,
+        get=lambda eid: by_id.get(eid),
+    )
+
+    api = llm_mod.QuickwahAssistAPI(hass=hass, id="quickwah", name="Quickwah")
+
+    # Without satellite area -> empty facts-only prompt.
+    inst = asyncio.run(
+        api.async_get_api_instance(types.SimpleNamespace(assistant="conversation", device_id=None))
+    )
+    names = [t.name for t in inst.tools]
+    assert names == [
+        "set_lights",
+        "adjust_lights",
+        "set_lock",
+        "run_scene",
+        "control_media",
+        "control_vacuum",
+    ]
+    assert "set_thermostat" not in names
+    assert "set_switch" not in names
+    assert "set_cover" not in names
+    assert inst.api_prompt == ""
+
+    # With satellite device in Kitchen -> "location: Kitchen".
+    monkeypatch.setattr(
+        llm_mod.dr,
+        "async_get",
+        lambda _hass: types.SimpleNamespace(
+            async_get=lambda dev_id: (
+                types.SimpleNamespace(area_id="area_kitchen") if dev_id == "sat_1" else None
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        llm_mod.ar,
+        "async_get",
+        lambda _hass: types.SimpleNamespace(
+            async_get_area=lambda aid: (
+                types.SimpleNamespace(name="Kitchen") if aid == "area_kitchen" else None
+            )
+        ),
+    )
+    inst_sat = asyncio.run(
+        api.async_get_api_instance(
+            types.SimpleNamespace(assistant="conversation", device_id="sat_1")
+        )
+    )
+    assert inst_sat.api_prompt == "location: Kitchen"
+
+
+def test_multi_thermostat_and_multi_media_preserve_schema_and_resolve_omitted_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-entity climate/media tools keep optional area/target in schema and resolve omitted args."""
+    stubs = _install_ha_stubs(monkeypatch)
+    llm_mod = importlib.import_module("custom_components.quickwah.llm_api")
+
+    all_states = [
+        types.SimpleNamespace(
+            entity_id="climate.kitchen",
+            state="heat",
+            attributes={
+                "friendly_name": "Kitchen",
+                "hvac_modes": ["off", "heat", "cool"],
+                "temperature": 68,
+                "min_temp": 50,
+                "max_temp": 90,
+            },
+        ),
+        types.SimpleNamespace(
+            entity_id="climate.bedroom",
+            state="heat",
+            attributes={
+                "friendly_name": "Bedroom",
+                "hvac_modes": ["off", "heat", "cool"],
+                "temperature": 66,
+                "min_temp": 50,
+                "max_temp": 90,
+            },
+        ),
+        types.SimpleNamespace(
+            entity_id="media_player.kitchen",
+            state="playing",
+            attributes={"friendly_name": "Kitchen"},
+        ),
+        types.SimpleNamespace(
+            entity_id="media_player.bedroom",
+            state="playing",
+            attributes={"friendly_name": "Bedroom"},
+        ),
+    ]
+    by_id = {st.entity_id: st for st in all_states}
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def fake_call(
+        domain: str,
+        service: str,
+        service_data: dict[str, Any],
+        *,
+        blocking: bool = False,
+        context: Any = None,
+    ) -> None:
+        del blocking, context
+        calls.append((domain, service, service_data))
+
+    hass = _make_fake_hass()
+    hass._entity_registry = types.SimpleNamespace(entities={}, async_get=lambda eid: None)
+    hass.states = types.SimpleNamespace(
+        async_all=lambda domain=None: all_states,
+        get=lambda eid: by_id.get(eid),
+    )
+    hass.services = types.SimpleNamespace(async_call=fake_call)
+
+    monkeypatch.setattr(
+        llm_mod.dr,
+        "async_get",
+        lambda _hass: types.SimpleNamespace(
+            async_get=lambda dev_id: (
+                types.SimpleNamespace(area_id="area_kitchen") if dev_id == "sat_kitchen" else None
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        llm_mod.ar,
+        "async_get",
+        lambda _hass: types.SimpleNamespace(
+            async_get_area=lambda aid: (
+                types.SimpleNamespace(name="Kitchen") if aid == "area_kitchen" else None
+            )
+        ),
+    )
+
+    api = llm_mod.QuickwahAssistAPI(hass=hass, id="quickwah", name="Quickwah")
+    ctx_exec = types.SimpleNamespace(context=None)
+
+    # 1. With satellite_area == "Kitchen": optional area/target stay in schema for cross-room control,
+    #    while omitted area/target default to Kitchen.
+    inst_sat = asyncio.run(
+        api.async_get_api_instance(
+            types.SimpleNamespace(assistant="conversation", device_id="sat_kitchen")
+        )
+    )
+    by_name = {t.name: t for t in inst_sat.tools}
+    assert "area" in by_name["set_thermostat"].parameters
+    assert "area" in by_name["set_thermostat_mode"].parameters
+    assert "area" in by_name["adjust_thermostat"].parameters
+    assert "target" in by_name["control_media"].parameters
+
+    # Omitted area/target -> defaults to Kitchen
+    res_temp = asyncio.run(
+        by_name["set_thermostat"].async_call(
+            hass, stubs["ToolInput"](tool_args={"temperature": 70}), ctx_exec
+        )
+    )
+    assert not res_temp.error
+    assert calls[-1] == (
+        "climate",
+        "set_temperature",
+        {"entity_id": ["climate.kitchen"], "temperature": 70.0},
+    )
+
+    res_media_default = asyncio.run(
+        by_name["control_media"].async_call(
+            hass, stubs["ToolInput"](tool_args={"action": "pause"}), ctx_exec
+        )
+    )
+    assert not res_media_default.error
+    assert calls[-1] == ("media_player", "media_pause", {"entity_id": ["media_player.kitchen"]})
+
+    # Explicit cross-room target -> controls Bedroom from Kitchen satellite
+    res_media_cross = asyncio.run(
+        by_name["control_media"].async_call(
+            hass, stubs["ToolInput"](tool_args={"action": "pause", "target": "bedroom"}), ctx_exec
+        )
+    )
+    assert not res_media_cross.error
+    assert calls[-1] == ("media_player", "media_pause", {"entity_id": ["media_player.bedroom"]})
+
+    # 2. Without satellite_area: omitted area on multi-thermostat still resolves cleanly (never 'None').
+    inst_no_sat = asyncio.run(
+        api.async_get_api_instance(types.SimpleNamespace(assistant="conversation", device_id=None))
+    )
+    by_name_no_sat = {t.name: t for t in inst_no_sat.tools}
+    for tool_name, args in (
+        ("set_thermostat", {"temperature": 71}),
+        ("set_thermostat_mode", {"mode": "cool"}),
+        ("adjust_thermostat", {"direction": "warmer"}),
+    ):
+        res = asyncio.run(
+            by_name_no_sat[tool_name].async_call(hass, stubs["ToolInput"](tool_args=args), ctx_exec)
+        )
+        assert not res.error

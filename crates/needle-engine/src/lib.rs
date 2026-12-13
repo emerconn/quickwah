@@ -10,10 +10,12 @@ pub mod prefix_cache;
 pub mod probe;
 pub mod prompt;
 pub mod tokenizer;
+pub mod triggers;
+pub mod validation;
 
 pub use decoder::{DecoderWorkspace, GenerateOptions, GenerateOutput, argmax};
 pub use grammar::{
-    GrammarState, TokenGrammarMask, ToolCallGrammar, generate_constrained,
+    GrammarState, TokenGrammarMask, ToolCallGrammar, ToolCallGrammarOptions, generate_constrained,
     generate_constrained_with_probe,
 };
 pub use kv_cache::{KvCache, LayerKvCache};
@@ -28,10 +30,15 @@ pub use probe::{
 };
 pub use prompt::{
     NormalizedTools, ParsedResponse, PromptError, ToolAliasMap, ToolCall, format_first_user_turn,
-    format_followup_user_turn, format_prefix, format_single_turn_prompt, format_tool_result_turn,
-    normalize_openai_tools, parse_response,
+    format_followup_user_turn, format_prefix, format_single_turn_prompt, format_system_facts,
+    format_tool_result_turn, normalize_openai_tools, parse_response,
 };
 pub use tokenizer::NeedleTokenizer;
+pub use triggers::match_triggered_tools;
+pub use validation::{
+    ENGINE_CONFIDENCE_FLOOR, ValidatedTurn, ValidationOptions, combine_confidence,
+    is_negated_request, is_negated_request_for_tools, validate_and_ground_calls,
+};
 
 /// Convenience result alias for `needle-engine`.
 pub type Result<T> = std::result::Result<T, NeedleError>;

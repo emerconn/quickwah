@@ -3,7 +3,7 @@
 Byte-level specification and implementation plan for a 100% pure-Rust implementation of **Cactus Needle 3** (`Cactus-Compute/needle3`, 35.3 MB `needle3.cact`), sharing `.cact` loading and SIMD kernels with `whistle-engine`.
 
 Cross-checked against:
-- Cactus Compute official documentation: [Needle](https://cactuscompute.com/needle), [Porting Needle 3](https://cactuscompute.com/blog/porting-needle)
+- Cactus Compute official documentation: [Needle](https://cactuscompute.com/needle), [Needle 3 Sandbox](https://cactuscompute.com/needle3/sandbox.html), [Designing Tools for Needle](https://cactuscompute.com/blog/designing-tools-for-needle), [Needle Confidence](https://cactuscompute.com/blog/needle-confidence), [Needle Python Docs](https://cactuscompute.com/blog/needle-python-docs), [Porting Needle 3](https://cactuscompute.com/blog/porting-needle)
 - Official reference implementation (`cactus-compute/cactus`, `cactus/model/architecture.py`)
 - Direct binary inspection of `needle3.cact` header, codebooks, 581-entry tensor directory, `heads.manifest`, and `config.json` at pinned commit `c95d25b4efa1e9601e785d92438e4ade0dbddbf8`
 - Shared `.cact` / CQ math documented in [`WHISTLE_SPEC.md`](whistle-spec.md)
@@ -234,9 +234,9 @@ Pre-sliced archives created via `cactus build --layers N` rewrite `num_layers` a
 
 ## 5. Probe Heads, Confidence Gate & Tool Retrieval
 
-### 5.1 `probe_pool` Formula
+### 5.1 Confidence Head & Dual-Signal Gating (`probe_pool`)
 
-Collect residual representations `cells` of shape `[T, L + 1, D]` (`L + 1 = 21`: input embedding + lane-averaged output after each of the 20 blocks; `D = 768`). With `K = 4` probes per row and `Q = 4` cross-layer queries:
+Collect residual representations `cells` of shape `[T, L + 1, D]` (`L + 1 = 21`: input embedding + lane-averaged output after each of the 20 blocks; `D = 768`) over the full finished `<tool_call>[...]</tool_call>` sequence. With `K = 4` probes per row and `Q = 4` cross-layer queries:
 
 ```text
 1. scores[l, k, t] = dot(cells[t, l], probes[l, k]) / sqrt(D)     // mask padding to -inf
@@ -248,9 +248,14 @@ Collect residual representations `cells` of shape `[T, L + 1, D]` (`L + 1 = 21`:
 6. pooled[q]       = sum_{l,k} w[q, (l, k)] * r[l, k]             // flatten -> [Q * D] = [3072]
 ```
 
-For **`confidence_head`** (`code = 2`):
-- `logit = dot(pooled, proj[0]) + bias[0]` (`proj: CQ4[1, 3072]`, `bias: FP16[1]`)
-- `confidence = sigmoid(logit)` — gates whether to execute automatically, ask for confirmation, or refuse/fallback.
+For **`confidence_head`** (`code = 2`), `libcactus` / `needle-engine` computes a **dual-signal confidence** score:
+- `head_confidence = sigmoid(dot(pooled, proj[0]) + bias[0])` (`proj: CQ4[1, 3072]`, `bias: FP16[1]`)
+- `min_allowed_call_token_prob` = minimum softmax probability (over the grammar-allowed vocabulary) across all emitted tokens inside `<tool_call>[...]</tool_call>`
+- `confidence = min(head_confidence, min_allowed_call_token_prob)`
+
+**Built-in `0.10` engine floor & `suppressed_calls`:**
+- Any decoded call whose combined `confidence < 0.10` is withheld from `tool_calls` (returning `[]` to the caller) and recorded in `suppressed_calls` for observability and downstream confirmation/refusal logic.
+- **Interaction with `triggers` vs. contradiction gates:** When a tool's `"triggers"` regex matches a non-negated utterance, the grammar narrows to matched tools, enforces `min_calls = 1`, and **bypasses** the `0.10` confidence floor (`!opts.triggered`). Post-decode contradiction and grounding gates (§6.3: negation withholding, numeric span grounding, enum grounding, and `default` restoration) still run and always take precedence over `triggers`—withholding calls on negated utterances or ungrounded numeric/enum arguments rather than allowing a trigger match to force an invalid execution.
 
 ### 5.2 Retrieval Without a Contrastive Embedding Head
 
@@ -286,34 +291,41 @@ The shipped `needle3.cact` (`c95d25b4`) **does not contain an `embedding_head` (
 
 The embedded `RAW` tensor `#580` (`109,140` bytes) holds the `SentencePiece` BPE table (same format as `whistle.cact`).
 
-### 6.2 Prompt Layout & Prefix KV Caching
+### 6.2 Prompt Layout, `system` Facts Contract & Prefix KV Caching
 
-Build and prefill the static prefix **once per active tool set** and cache its KV state across user utterances:
+Build and prefill the static prefix **once per active tool set** and cache its KV state (`PrefixKvCache`) across user utterances:
 
 ```text
 <s><|im_start|>system
-date: 2026-09-18 Fri 09:41<|im_end|>
+date: 2026-09-18 Fri 09:41; location: living room<|im_end|>
 <|im_start|>user
 <tools>[{"name":"set_lights","description":"...","parameters":{...}}]</tools>
 ```
 
-- The `system` turn is optional and holds session facts (e.g., formatted timestamp with weekday).
-- Tools are rendered as a **single minified JSON array**.
-- **OpenAI tool normalization**:
+- **`system` facts contract**: The optional `system` turn carries **only** semicolon-separated `key: value` session facts (`date: YYYY-MM-DD Weekday HH:MM; location: <room>`)—never prose instructions or persona text.
+- **Tool serialization & preserved schema metadata**: Tools are rendered as a **single minified JSON array**. Parameter-level `description`, `default`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`, `pattern`, and `format` are preserved in `<tools>[...]</tools>` so the model sees full parameter semantics and `ToolCallGrammar` can enforce schema bounds.
+- **OpenAI tool normalization & `"triggers"` extraction**:
   1. Unwrap `{"type": "function", "function": {...}}` wrappers.
   2. Convert tool names and property names to `snake_case`, recording an alias table so returned calls restore the original names expected by Home Assistant (e.g., `HassTurnOn`).
-  3. Strip untrained schema keys (such as `triggers`).
+  3. Extract optional `"triggers"` regex patterns before serializing `<tools>` and **strip `"triggers"` from the wire JSON** so `PrefixKvCache` stays 100% invariant across utterances.
 - **Turn suffixes**:
   - First user turn (continues open `user` block): `\n<utterance><|im_end|>\n<|im_start|>assistant\n`
   - Follow-up user turn: `\n<|im_start|>user\n<utterance><|im_end|>\n<|im_start|>assistant\n`
   - Tool result turn: `\n<|im_start|>tool\n<tool_result><json></tool_result><|im_end|>\n<|im_start|>assistant\n`
 
-### 6.3 Generation Format & Grammar Constraints
+### 6.3 Generation Format, `ToolCallGrammar`, `triggers` & Post-Decode Grounding
 
 - The model generates: `<think><one-line derivation></think>\n<tool_call>[...]</tool_call>`
 - **Empty list `[]`** signals refusal / no matching tool call.
 - Force token `6` (`<think>`) as the first generated token of every assistant turn.
-- After `<tool_call>` (token `10`), constrain sampling with a **byte-level grammar** compiled from the declared JSON tool schemas so emitted JSON is guaranteed syntactically valid and adheres strictly to tool names, required fields, types, and enums.
+- **Schema-compiled `ToolCallGrammar`**: After `<tool_call>` (token `10`), constrain sampling with a byte-level grammar compiled from the declared JSON tool schemas—guaranteeing syntactically valid JSON that strictly obeys tool names, required fields, types, enums, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`, `pattern`, and `format`, with a **20-char numeric literal cap**, a **64-item default array cap**, and **up to 4 tool calls per turn**.
+- **`"triggers"` grammar narrowing**: Extracted `"triggers"` regexes are matched case-insensitively against the user utterance at decode time. When one or more tools match on a non-negated utterance, `ToolCallGrammar` narrows the allowed tool set to the matched tools and enforces `min_calls = 1`.
+- **Post-decode grounding & contradiction gates**: After decoding `<tool_call>[...]</tool_call>`, generic schema-driven verification checks run before returning calls:
+  - **Negation withholding**: Utterances expressing negation/cancellation withhold contradicted calls rather than executing them.
+  - **Standalone numeric span grounding**: Decoded numeric arguments must correspond to a standalone numeric span in the user utterance—substrings of larger numbers never ground an argument (e.g., `72` never grounds `2`, and `150` never grounds `15`).
+  - **Word-boundary enum grounding**: Enum values are checked on word boundaries so incidental substrings never ground an enum (e.g., `"off"` never matches `"office"`).
+  - **Single-option enum snapping**: When an enum parameter has `>= 2` options and the user utterance mentions **exactly one** of those options (matching whole words, with `_` equivalent to `' '`), snap the parameter to that mentioned option.
+  - **Schema `default` restoration**: When a valid call omits a parameter that declares a schema `default` (or after an ungrounded optional argument is dropped), the engine restores the declared `default`.
 
 ---
 
@@ -356,8 +368,8 @@ Per [Porting Needle 3](https://cactuscompute.com/blog/porting-needle), validate 
    - Implement `probe_pool` for `confidence_head` gating and `cactus_embed` tool shortlisting.
    - Add a pure-Rust byte-level JSON-schema grammar state machine to mask invalid logits after `<tool_call>`.
 4. **Phase 4 — Home Assistant Conversation Agent integration**
-   - Implement an OpenAI-compatible `/v1/chat/completions` HTTP endpoint (supporting tool calls + `snake_case` alias restoration) so Home Assistant plugs directly into Needle with **"Prefer handling commands locally" (`hassil` fast path -> Needle fallback)**.
-   - Add entity/tool shortlisting against the synced HA registry (keeping prompts under ~20 tools/entities for accuracy and low prefill latency).
+   - Implement an OpenAI-compatible `/v1/chat/completions` HTTP endpoint (supporting tool calls + `snake_case` alias restoration) so Home Assistant routes voice commands directly to Needle 3 in **hassil-free AI-only mode** (`prefer_local_intents` off by default).
+   - Add entity/tool shortlisting against the synced HA registry (keeping prompts under ~16–20 tools/entities for accuracy and 100% prefix KV cache hits).
    - Add fast templated confirmation replies after tool execution so simple commands skip a second autoregressive pass (falling back to natural reply formatting only for query/state intents).
 5. **Phase 5 — Packaging & low-end benchmarking**
    - Benchmark latency (prefill, cached-prefix turn, decode tok/s), CPU-s, and RSS on Celeron J4125 and Raspberry Pi across ladder depths (`L=4, 8, 12, 16, 20`).

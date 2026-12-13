@@ -22,7 +22,10 @@ pub use config::{
     DEFAULT_MAX_ENTITIES, DEFAULT_MAX_NEW_TOKENS, DEFAULT_MAX_TOOLS, DEFAULT_PREFIX_CACHE_CAPACITY,
     HARD_MAX_TOOLS, parse_max_think_tokens,
 };
-pub use gating::{ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, evaluate_confidence};
+pub use gating::{
+    ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, ENGINE_CONFIDENCE_FLOOR, evaluate_confidence,
+    evaluate_confidence_with_trigger,
+};
 pub use http::{HttpServerState, run_http_server};
 pub use openai::{
     AssistantMessage, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Choice,
