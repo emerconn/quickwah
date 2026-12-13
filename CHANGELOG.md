@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.18.0](https://github.com/emerconn/quickwah/compare/v0.17.0...v0.18.0) (2026-12-13)
+
+
+### Features
+
+* achieve Cactus Needle 3 parity across engine, agent, HA tools, and docs ([#284](https://github.com/emerconn/quickwah/issues/284)) ([0934dda](https://github.com/emerconn/quickwah/commit/0934ddaff6da71bb5e0ab4874cd53d8b21d9aa45))
+
+
+### Bug Fixes
+
+* **deps:** update cargo dependencies (non-major) ([#287](https://github.com/emerconn/quickwah/issues/287)) ([b534cd2](https://github.com/emerconn/quickwah/commit/b534cd2296515f78964ce5fa9a69a04582f9226e))
+* **ha:** prevent select tool prefix collisions and contradictory light turn-off ([#277](https://github.com/emerconn/quickwah/issues/277)) ([a86fd09](https://github.com/emerconn/quickwah/commit/a86fd095b3b988df038ff7ccea0f6b214df1c714))
+* **scripts:** resolve all open Opengrep code scanning alerts ([#282](https://github.com/emerconn/quickwah/issues/282)) ([c0948ca](https://github.com/emerconn/quickwah/commit/c0948cabbc4ad614c8ea249cebc69e836beeae58))
+* **scripts:** resolve Opengrep code scanning alerts ([c0948ca](https://github.com/emerconn/quickwah/commit/c0948cabbc4ad614c8ea249cebc69e836beeae58))
+
+
+### CI
+
+* consolidate workflows, speed up PR builds, and optimize caching ([#278](https://github.com/emerconn/quickwah/issues/278)) ([11936da](https://github.com/emerconn/quickwah/commit/11936da4c2c2cdef9151092e5af20b37bb8d689a))
+* remove concurrency cancellation from PR title workflow ([#289](https://github.com/emerconn/quickwah/issues/289)) ([76bedc0](https://github.com/emerconn/quickwah/commit/76bedc0d479b0ee109dbc5283e6dee214395a0bf))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#280](https://github.com/emerconn/quickwah/issues/280)) ([4bd2c36](https://github.com/emerconn/quickwah/commit/4bd2c362c75cd44a930f0cd068e87291abbf8a19))
+* **deps:** lock file maintenance ([#288](https://github.com/emerconn/quickwah/issues/288)) ([2feece4](https://github.com/emerconn/quickwah/commit/2feece4f007687ae25029dbf8f9c1e89b8a2ee73))
+* **deps:** update github actions ([#279](https://github.com/emerconn/quickwah/issues/279)) ([71e1a40](https://github.com/emerconn/quickwah/commit/71e1a409bbcdce53501620f712d6d5ae793da51f))
+* **deps:** update github actions ([#285](https://github.com/emerconn/quickwah/issues/285)) ([68c2f32](https://github.com/emerconn/quickwah/commit/68c2f32341ebf7232aab407f49b84c058f22362b))
+* **deps:** update rust:1-alpine docker digest to 2f8c15e ([#286](https://github.com/emerconn/quickwah/issues/286)) ([ed7edc6](https://github.com/emerconn/quickwah/commit/ed7edc65b476585d4a73aa1d02976a30b43a049a))
+
+
+### Tests
+
+* add config-matrix regression suites and tiered benchmarks ([#283](https://github.com/emerconn/quickwah/issues/283)) ([0a5fe21](https://github.com/emerconn/quickwah/commit/0a5fe219f7524c89e20d2f5bb3e977dbc8ab2515))
+
 ## [0.17.0](https://github.com/emerconn/quickwah/compare/v0.16.0...v0.17.0) (2026-12-09)
 
 
