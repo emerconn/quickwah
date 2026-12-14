@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.19.0](https://github.com/emerconn/quickwah/compare/v0.18.0...v0.19.0) (2026-12-14)
+
+
+### Features
+
+* **ha:** add single-clause triggers to SelectOptionTool ([#294](https://github.com/emerconn/quickwah/issues/294)) ([095e8c9](https://github.com/emerconn/quickwah/commit/095e8c9f58687fab375c99136b486e2058e22332))
+* **ui:** add embedded real-time X-Ray Web UI and dry-run sandbox for all-in-one quickwah ([#295](https://github.com/emerconn/quickwah/issues/295)) ([4b6f070](https://github.com/emerconn/quickwah/commit/4b6f070df11709ad4f2a91be4ad6aea4b2a278b0))
+* **ui:** add HA TTS cache hint to TTS X-Ray and document in web-ui.md ([#298](https://github.com/emerconn/quickwah/issues/298)) ([635576f](https://github.com/emerconn/quickwah/commit/635576f25e0fabdb0c38eaacd2665b3b486676d3))
+
+
+### Bug Fixes
+
+* **needle-engine:** drop ungrounded optional enums without defaults ([#296](https://github.com/emerconn/quickwah/issues/296)) ([dd98115](https://github.com/emerconn/quickwah/commit/dd981150680cbf499a37e6ae2e1885d7f80d873f))
+
+
+### Documentation
+
+* **ui:** explain HA TTS disk cache in docs and TTS X-Ray empty state ([635576f](https://github.com/emerconn/quickwah/commit/635576f25e0fabdb0c38eaacd2665b3b486676d3))
+
+
+### CI
+
+* run security checks on pushes to main ([#297](https://github.com/emerconn/quickwah/issues/297)) ([5c65892](https://github.com/emerconn/quickwah/commit/5c65892c23f243e0215a747e13ca85b613fa219b))
+
+
+### Chores
+
+* **deps:** lock file maintenance ([#292](https://github.com/emerconn/quickwah/issues/292)) ([37f47f9](https://github.com/emerconn/quickwah/commit/37f47f9aac13ab5bf00c04abff6bc0a765735a0c))
+* ignore uv.lock ([#290](https://github.com/emerconn/quickwah/issues/290)) ([7dbf21b](https://github.com/emerconn/quickwah/commit/7dbf21b6c7683bade92dc7971ad02d0a45095bb7))
+
 ## [0.18.0](https://github.com/emerconn/quickwah/compare/v0.17.0...v0.18.0) (2026-12-13)
 
 
