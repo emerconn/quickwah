@@ -14,8 +14,10 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cact_core::cact::PieceType;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::decoder::{
@@ -919,6 +921,72 @@ impl GrammarState {
                 ..
             })
         )
+    }
+
+    /// Returns a human-readable label describing the active JSON Schema grammar FSM state
+    /// (used by opt-in X-Ray decode tracing).
+    #[must_use]
+    pub fn state_label(&self) -> String {
+        if self.is_root_complete() {
+            return "tool_call:complete".to_owned();
+        }
+        let Some(top) = self.branches.first().and_then(|br| br.stack.last()) else {
+            return "tool_call:idle".to_owned();
+        };
+        let label = match top {
+            Frame::ToolCallArray { stage, .. } => match stage {
+                ToolCallArrayStage::OpenBracket => "tool_call:open_array",
+                ToolCallArrayStage::AfterOpenBracket => "tool_call:array_start",
+                ToolCallArrayStage::ExpectNameKey { .. } => "tool_call:name_key",
+                ToolCallArrayStage::ExpectNameColon => "tool_call:name_colon",
+                ToolCallArrayStage::MatchToolName { .. } => "tool_call:tool_name",
+                ToolCallArrayStage::ExpectArgsComma { .. } => "tool_call:args_comma",
+                ToolCallArrayStage::ExpectArgsKey { .. } => "tool_call:args_key",
+                ToolCallArrayStage::ExpectArgsColon { .. } => "tool_call:args_colon",
+                ToolCallArrayStage::ExpectCallClose => "tool_call:close_call",
+                ToolCallArrayStage::AfterCallClose => "tool_call:after_call",
+                ToolCallArrayStage::ExpectNextCallOpen => "tool_call:next_call",
+            },
+            Frame::Object { stage, .. } => match stage {
+                ObjectStage::OpenBrace => "object:open",
+                ObjectStage::AfterOpenBrace => "object:first_key",
+                ObjectStage::MatchKey { .. } => "object:property_key",
+                ObjectStage::ExpectColon { .. } => "object:colon",
+                ObjectStage::AfterValue => "object:after_value",
+                ObjectStage::ExpectNextKey => "object:next_key",
+            },
+            Frame::FreeObject { stage } => match stage {
+                FreeObjectStage::OpenBrace => "free_object:open",
+                FreeObjectStage::AfterOpenBrace => "free_object:first_key",
+                FreeObjectStage::ExpectColon => "free_object:colon",
+                FreeObjectStage::AfterValue => "free_object:after_value",
+                FreeObjectStage::ExpectNextKey => "free_object:next_key",
+            },
+            Frame::Enum { .. } => "value:enum",
+            Frame::Number {
+                allow_float: false, ..
+            } => "value:integer",
+            Frame::Number {
+                allow_float: true, ..
+            } => "value:number",
+            Frame::String { .. } => "value:string",
+            Frame::Literal { .. } => "value:literal",
+            Frame::Array { .. } => "value:array",
+            Frame::ExpectValue(id) => match self.schema.nodes.get(*id) {
+                Some(SchemaNode::Enum(_)) => "expect:enum",
+                Some(SchemaNode::Integer { .. }) => "expect:integer",
+                Some(SchemaNode::Number { .. }) => "expect:number",
+                Some(SchemaNode::String { .. }) => "expect:string",
+                Some(SchemaNode::Boolean) => "expect:boolean",
+                Some(SchemaNode::Null) => "expect:null",
+                Some(SchemaNode::Array { .. }) => "expect:array",
+                Some(SchemaNode::Object { .. }) => "expect:object",
+                Some(SchemaNode::Union(_)) => "expect:union",
+                Some(SchemaNode::ToolCallArray { .. }) => "tool_call:open_array",
+                Some(SchemaNode::Any) | None => "expect:any",
+            },
+        };
+        label.to_owned()
     }
 }
 
@@ -2778,6 +2846,213 @@ impl TokenGrammarMask {
     }
 }
 
+/// Single candidate token scored before grammar masking at a decode step.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TokenCandidate {
+    /// Vocabulary token ID (`0..8192`).
+    pub token_id: u32,
+    /// Human-readable rendered token piece.
+    pub piece: String,
+    /// Raw pre-mask softmax probability (`0.0..=1.0`).
+    pub raw_prob: f32,
+    /// Whether the active [`ToolCallGrammar`] mask permitted this token (`true` when unconstrained).
+    pub allowed: bool,
+}
+
+/// Per-token X-Ray decode trace entry captured during opt-in traced generation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TokenDecodeStep {
+    /// Zero-based generated token step index.
+    pub step: usize,
+    /// Selected token ID emitted at this step.
+    pub chosen_id: u32,
+    /// Human-readable rendered piece for `chosen_id`.
+    pub chosen_piece: String,
+    /// Selected token probability (masked probability when grammar-constrained, raw otherwise,
+    /// `1.0` for deterministically forced tokens).
+    pub chosen_prob: f32,
+    /// Active grammar FSM or generation stage label (e.g. `"think"`, `"tool_call:tool_name"`,
+    /// `"value:enum"`, `"forced:tool_call_open"`).
+    pub grammar_state: String,
+    /// Number of vocabulary tokens permitted by the grammar mask at this step (`1` when forced,
+    /// `out_vocab` when unconstrained).
+    pub allowed_vocab_count: usize,
+    /// Top-5 tokens by **raw pre-mask probability** (plus `chosen_id` if outside raw top-5),
+    /// annotated with `allowed` so UIs can visually cross out grammar-forbidden logits.
+    pub top_candidates: Vec<TokenCandidate>,
+}
+
+/// Result of opt-in traced constrained generation, including per-step decode traces and
+/// separate suffix prefill vs autoregressive decode timings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TracedGenerateOutput {
+    /// Standard [`GenerateOutput`] (tokens, stop token, `min_call_token_prob`).
+    pub output: GenerateOutput,
+    /// Per-token decode steps (1:1 with `output.tokens`).
+    pub token_steps: Vec<TokenDecodeStep>,
+    /// Elapsed milliseconds spent in suffix prompt prefill.
+    pub prefill_ms: f64,
+    /// Elapsed milliseconds spent in autoregressive decoding.
+    pub decode_ms: f64,
+}
+
+/// Formats a single vocabulary token ID into a readable display string for X-Ray token chips.
+#[must_use]
+pub fn format_token_piece(tokenizer: &NeedleTokenizer, id: u32) -> String {
+    match tokenizer.piece(id) {
+        Some(p) => match p.piece_type {
+            PieceType::Byte => match p.byte_val {
+                Some(b'\n') => "\\n".to_owned(),
+                Some(b'\r') => "\\r".to_owned(),
+                Some(b'\t') => "\\t".to_owned(),
+                Some(b) if b.is_ascii_graphic() || b == b' ' => (b as char).to_string(),
+                Some(b) => format!("<0x{b:02X}>"),
+                None => p.surface.clone(),
+            },
+            PieceType::Normal | PieceType::UserDefined => p.surface.replace('\u{2581}', " "),
+            PieceType::Control | PieceType::Unknown => p.surface.clone(),
+        },
+        None => format!("<id:{id}>"),
+    }
+}
+
+/// Builds a [`TokenDecodeStep`] from raw pre-mask `logits`, optional grammar `allowed` bitmask,
+/// and the selected `chosen_id`.
+#[must_use]
+pub fn build_token_decode_step(
+    tokenizer: &NeedleTokenizer,
+    step: usize,
+    logits: &[f32],
+    allowed: Option<&[bool]>,
+    chosen_id: u32,
+    grammar_state: String,
+) -> TokenDecodeStep {
+    const TOP_K: usize = 5;
+
+    let n = logits.len();
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum_exp = 0.0f64;
+    if max_val.is_finite() {
+        for &v in logits {
+            if v.is_finite() {
+                sum_exp += f64::from(v - max_val).exp();
+            }
+        }
+    }
+    let raw_prob_of = |idx: usize| -> f32 {
+        if idx >= n || !max_val.is_finite() || sum_exp <= 0.0 || !sum_exp.is_finite() {
+            return 0.0;
+        }
+        let v = logits[idx];
+        if !v.is_finite() {
+            return 0.0;
+        }
+        ((f64::from(v - max_val).exp() / sum_exp) as f32).clamp(0.0, 1.0)
+    };
+
+    // Maintain a tiny sorted top-5 array by descending logit (O(vocab * 5), zero heap sort).
+    let mut top: [(usize, f32); TOP_K] = [(usize::MAX, f32::NEG_INFINITY); TOP_K];
+    let mut top_len = 0usize;
+    for (idx, &v) in logits.iter().enumerate() {
+        if top_len == TOP_K && v <= top[TOP_K - 1].1 {
+            continue;
+        }
+        let insert_at = top[..top_len]
+            .iter()
+            .position(|&(_, tv)| v > tv)
+            .unwrap_or(top_len);
+        if insert_at < TOP_K {
+            let shift_end = top_len.min(TOP_K - 1);
+            for j in (insert_at..shift_end).rev() {
+                top[j + 1] = top[j];
+            }
+            top[insert_at] = (idx, v);
+            if top_len < TOP_K {
+                top_len += 1;
+            }
+        }
+    }
+
+    let is_allowed =
+        |idx: usize| -> bool { allowed.is_none_or(|mask| mask.get(idx).copied().unwrap_or(false)) };
+
+    let allowed_vocab_count = match allowed {
+        Some(mask) => mask.iter().take(n).filter(|&&b| b).count(),
+        None => n,
+    };
+
+    let mut top_candidates = Vec::with_capacity(TOP_K + 1);
+    let mut chosen_in_top = false;
+    for &(idx, _) in &top[..top_len] {
+        let tid = idx as u32;
+        if tid == chosen_id {
+            chosen_in_top = true;
+        }
+        top_candidates.push(TokenCandidate {
+            token_id: tid,
+            piece: format_token_piece(tokenizer, tid),
+            raw_prob: raw_prob_of(idx),
+            allowed: is_allowed(idx),
+        });
+    }
+
+    let chosen_idx = chosen_id as usize;
+    let chosen_piece = format_token_piece(tokenizer, chosen_id);
+    if !chosen_in_top {
+        top_candidates.push(TokenCandidate {
+            token_id: chosen_id,
+            piece: chosen_piece.clone(),
+            raw_prob: raw_prob_of(chosen_idx),
+            allowed: is_allowed(chosen_idx),
+        });
+    }
+
+    let chosen_prob = match allowed {
+        Some(mask) => {
+            if allowed_vocab_count <= 1 {
+                1.0
+            } else {
+                masked_token_prob(logits, mask, chosen_idx)
+                    .unwrap_or_else(|| raw_prob_of(chosen_idx))
+            }
+        }
+        None => raw_prob_of(chosen_idx),
+    };
+
+    TokenDecodeStep {
+        step,
+        chosen_id,
+        chosen_piece,
+        chosen_prob,
+        grammar_state,
+        allowed_vocab_count,
+        top_candidates,
+    }
+}
+
+fn build_forced_decode_step(
+    tokenizer: &NeedleTokenizer,
+    step: usize,
+    chosen_id: u32,
+    grammar_state: String,
+) -> TokenDecodeStep {
+    let piece = format_token_piece(tokenizer, chosen_id);
+    TokenDecodeStep {
+        step,
+        chosen_id,
+        chosen_piece: piece.clone(),
+        chosen_prob: 1.0,
+        grammar_state,
+        allowed_vocab_count: 1,
+        top_candidates: vec![TokenCandidate {
+            token_id: chosen_id,
+            piece,
+            raw_prob: 1.0,
+            allowed: true,
+        }],
+    }
+}
+
 /// Runs batched prompt prefill followed by grammar-constrained greedy decoding.
 ///
 /// - Works on both cold (`cache.seq_len() == 0`) and prefix-cached (`cache.seq_len() > 0`)
@@ -2798,19 +3073,76 @@ pub fn generate_constrained(
 
 /// Runs batched prompt prefill followed by grammar-constrained greedy decoding, optionally
 /// updating a streaming [`ProbeAccumulator`] inline across suffix prefill and every decoded token.
-#[allow(clippy::too_many_lines)]
 pub fn generate_constrained_with_probe(
     model: &NeedleModel,
     prompt_tokens: &[u32],
     opts: &GenerateOptions,
     grammar: Option<&TokenGrammarMask>,
     cache: &mut KvCache,
-    mut probe_acc: Option<&mut ProbeAccumulator>,
+    probe_acc: Option<&mut ProbeAccumulator>,
     ws: &mut DecoderWorkspace,
 ) -> Result<GenerateOutput> {
+    let (output, _, _) = generate_constrained_inner(
+        model,
+        prompt_tokens,
+        opts,
+        grammar,
+        cache,
+        probe_acc,
+        None,
+        ws,
+    )?;
+    Ok(output)
+}
+
+/// Opt-in X-Ray traced variant of [`generate_constrained_with_probe`].
+///
+/// Records a [`TokenDecodeStep`] for every generated token (including raw pre-mask top-5 token
+/// probabilities and grammar mask `allowed` flags) plus separate `prefill_ms` and `decode_ms`
+/// timings. Standard [`generate_constrained_with_probe`] keeps zero trace overhead.
+pub fn generate_constrained_with_trace(
+    model: &NeedleModel,
+    prompt_tokens: &[u32],
+    opts: &GenerateOptions,
+    grammar: Option<&TokenGrammarMask>,
+    cache: &mut KvCache,
+    probe_acc: Option<&mut ProbeAccumulator>,
+    ws: &mut DecoderWorkspace,
+) -> Result<TracedGenerateOutput> {
+    let mut token_steps = Vec::with_capacity(opts.max_new_tokens.min(256));
+    let (output, prefill_ms, decode_ms) = generate_constrained_inner(
+        model,
+        prompt_tokens,
+        opts,
+        grammar,
+        cache,
+        probe_acc,
+        Some(&mut token_steps),
+        ws,
+    )?;
+    Ok(TracedGenerateOutput {
+        output,
+        token_steps,
+        prefill_ms,
+        decode_ms,
+    })
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn generate_constrained_inner(
+    model: &NeedleModel,
+    prompt_tokens: &[u32],
+    opts: &GenerateOptions,
+    grammar: Option<&TokenGrammarMask>,
+    cache: &mut KvCache,
+    mut probe_acc: Option<&mut ProbeAccumulator>,
+    mut trace_steps: Option<&mut Vec<TokenDecodeStep>>,
+    ws: &mut DecoderWorkspace,
+) -> Result<(GenerateOutput, f64, f64)> {
     let active_layers = model.active_layers(opts.depth)?;
 
     if opts.max_new_tokens == 0 {
+        let prefill_start = trace_steps.is_some().then(Instant::now);
         if !prompt_tokens.is_empty() {
             prefill_inner_with_probe(
                 model,
@@ -2822,19 +3154,25 @@ pub fn generate_constrained_with_probe(
                 ws,
             )?;
         }
-        return Ok(GenerateOutput {
-            tokens: Vec::new(),
-            stop_token: None,
-            min_call_token_prob: None,
-        });
+        let prefill_ms = prefill_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        return Ok((
+            GenerateOutput {
+                tokens: Vec::new(),
+                stop_token: None,
+                min_call_token_prob: None,
+            },
+            prefill_ms,
+            0.0,
+        ));
     }
 
     let out_vocab = model.out_vocab();
+    let tokenizer = model.tokenizer();
     // Needle 3's wire format places a single `\n` token between `</think>` and `<tool_call>`
     // (`docs/NEEDLE_SPEC.md` §6). Look it up via the model's tokenizer so synthetic test
     // tokenizers without `\n` fall back directly to `TOOL_CALL_OPEN_ID`.
     let post_think_newline_id = {
-        let encoded = model.tokenizer().encode("</think>\n<tool_call>");
+        let encoded = tokenizer.encode("</think>\n<tool_call>");
         if encoded.len() == 3
             && encoded[0] == THINK_CLOSE_ID
             && encoded[2] == TOOL_CALL_OPEN_ID
@@ -2857,6 +3195,7 @@ pub fn generate_constrained_with_probe(
     let mut in_unconstrained_string = false;
     let mut string_start = 0usize;
     let mut min_call_token_prob: Option<f32> = None;
+    let mut pending_step: Option<TokenDecodeStep> = None;
 
     let select_token = |logits: &[f32],
                         g: Option<&TokenGrammarMask>,
@@ -2951,6 +3290,7 @@ pub fn generate_constrained_with_probe(
         }
     };
 
+    let prefill_start = trace_steps.is_some().then(Instant::now);
     let mut next_token = if let Some(first) = opts.forced_first_token {
         if !prompt_tokens.is_empty() {
             prefill_inner_with_probe(
@@ -2965,6 +3305,19 @@ pub fn generate_constrained_with_probe(
         } else if cache.seq_len() == 0 {
             return Err(NeedleError::EmptyPrompt);
         }
+        if trace_steps.is_some() {
+            let label = if first == THINK_OPEN_ID {
+                "forced:think_open"
+            } else {
+                "forced:first_token"
+            };
+            pending_step = Some(build_forced_decode_step(
+                tokenizer,
+                0,
+                first,
+                label.to_owned(),
+            ));
+        }
         first
     } else {
         let logits = prefill_inner_with_probe(
@@ -2977,7 +3330,7 @@ pub fn generate_constrained_with_probe(
             ws,
         )?
         .ok_or(NeedleError::EmptyPrompt)?;
-        select_token(
+        let chosen = select_token(
             logits,
             grammar,
             grammar_state.as_ref(),
@@ -2986,7 +3339,24 @@ pub fn generate_constrained_with_probe(
             post_think_force,
             &generated,
             &mut masked_logits,
-        )
+        );
+        if trace_steps.is_some() {
+            pending_step = Some(build_token_decode_step(
+                tokenizer,
+                0,
+                logits,
+                None,
+                chosen,
+                "free_text".to_owned(),
+            ));
+        }
+        chosen
+    };
+    let prefill_ms = prefill_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let decode_start = trace_steps.is_some().then(Instant::now);
+    let finish_timings = || -> (f64, f64) {
+        let decode_ms = decode_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        (prefill_ms, decode_ms)
     };
 
     loop {
@@ -3006,14 +3376,27 @@ pub fn generate_constrained_with_probe(
                         ws,
                     )?;
                 }
-                return Ok(GenerateOutput {
-                    tokens: generated,
-                    stop_token: Some(cur),
-                    min_call_token_prob,
-                });
+                let (p_ms, d_ms) = finish_timings();
+                return Ok((
+                    GenerateOutput {
+                        tokens: generated,
+                        stop_token: Some(cur),
+                        min_call_token_prob,
+                    },
+                    p_ms,
+                    d_ms,
+                ));
             }
+            let step_idx = generated.len();
             generated.push(cur);
             batch.push(cur);
+            if let Some(steps) = trace_steps.as_deref_mut() {
+                let mut step = pending_step.take().unwrap_or_else(|| {
+                    build_forced_decode_step(tokenizer, step_idx, cur, "forced".to_owned())
+                });
+                step.step = step_idx;
+                steps.push(step);
+            }
 
             let closed_forced_tool_call =
                 cur == TOOL_CALL_CLOSE_ID && opts.force_tool_call_after_think && grammar.is_some();
@@ -3041,11 +3424,16 @@ pub fn generate_constrained_with_probe(
                         ws,
                     )?;
                 }
-                return Ok(GenerateOutput {
-                    tokens: generated,
-                    stop_token: Some(TOOL_CALL_CLOSE_ID),
-                    min_call_token_prob,
-                });
+                let (p_ms, d_ms) = finish_timings();
+                return Ok((
+                    GenerateOutput {
+                        tokens: generated,
+                        stop_token: Some(TOOL_CALL_CLOSE_ID),
+                        min_call_token_prob,
+                    },
+                    p_ms,
+                    d_ms,
+                ));
             }
             if generated.len() >= opts.max_new_tokens {
                 if probe_acc.is_some() && !batch.is_empty() {
@@ -3059,11 +3447,16 @@ pub fn generate_constrained_with_probe(
                         ws,
                     )?;
                 }
-                return Ok(GenerateOutput {
-                    tokens: generated,
-                    stop_token: None,
-                    min_call_token_prob,
-                });
+                let (p_ms, d_ms) = finish_timings();
+                return Ok((
+                    GenerateOutput {
+                        tokens: generated,
+                        stop_token: None,
+                        min_call_token_prob,
+                    },
+                    p_ms,
+                    d_ms,
+                ));
             }
             if !in_think
                 && grammar_state.is_none()
@@ -3082,11 +3475,16 @@ pub fn generate_constrained_with_probe(
                         ws,
                     )?;
                 }
-                return Ok(GenerateOutput {
-                    tokens: generated,
-                    stop_token: opts.stop_tokens.first().copied(),
-                    min_call_token_prob,
-                });
+                let (p_ms, d_ms) = finish_timings();
+                return Ok((
+                    GenerateOutput {
+                        tokens: generated,
+                        stop_token: opts.stop_tokens.first().copied(),
+                        min_call_token_prob,
+                    },
+                    p_ms,
+                    d_ms,
+                ));
             }
 
             if let Some(forced) = next_forced_token(
@@ -3101,6 +3499,27 @@ pub fn generate_constrained_with_probe(
                 &mut allowed_buf,
                 &mut allowed_mask_ready,
             ) {
+                if trace_steps.is_some() {
+                    let label = match post_think_force {
+                        PostThinkForce::EmitNewline(_) => "forced:post_think_newline".to_owned(),
+                        PostThinkForce::EmitToolCallOpen => "forced:tool_call_open".to_owned(),
+                        PostThinkForce::None => {
+                            if in_think && forced == THINK_CLOSE_ID {
+                                "forced:think_close".to_owned()
+                            } else if let Some(st) = grammar_state.as_ref() {
+                                format!("{} (forced)", st.state_label())
+                            } else {
+                                "forced".to_owned()
+                            }
+                        }
+                    };
+                    pending_step = Some(build_forced_decode_step(
+                        tokenizer,
+                        generated.len(),
+                        forced,
+                        label,
+                    ));
+                }
                 cur = forced;
             } else {
                 break;
@@ -3132,9 +3551,22 @@ pub fn generate_constrained_with_probe(
                     min_call_token_prob = Some(min_call_token_prob.map_or(p, |cur| cur.min(p)));
                 }
             }
+            if trace_steps.is_some() {
+                let label = grammar_state
+                    .as_ref()
+                    .map_or_else(|| "tool_call".to_owned(), GrammarState::state_label);
+                pending_step = Some(build_token_decode_step(
+                    tokenizer,
+                    generated.len(),
+                    logits,
+                    Some(&allowed_buf),
+                    chosen,
+                    label,
+                ));
+            }
             chosen
         } else {
-            select_token(
+            let chosen = select_token(
                 logits,
                 grammar,
                 grammar_state.as_ref(),
@@ -3143,7 +3575,25 @@ pub fn generate_constrained_with_probe(
                 post_think_force,
                 &generated,
                 &mut masked_logits,
-            )
+            );
+            if trace_steps.is_some() {
+                let label = if let Some(st) = grammar_state.as_ref() {
+                    st.state_label()
+                } else if in_think {
+                    "think".to_owned()
+                } else {
+                    "free_text".to_owned()
+                };
+                pending_step = Some(build_token_decode_step(
+                    tokenizer,
+                    generated.len(),
+                    logits,
+                    None,
+                    chosen,
+                    label,
+                ));
+            }
+            chosen
         };
     }
 }
@@ -3568,5 +4018,101 @@ mod loop_guard_tests {
             ),
             close_bracket_id
         );
+    }
+
+    #[test]
+    fn token_decode_step_captures_raw_top5_and_marks_forbidden_candidates() {
+        let tok = build_minimal_tokenizer(&[
+            "set_lights",
+            "state",
+            "on",
+            "off",
+            "blue",
+            "purple",
+            "dim",
+            "bright",
+            "warm",
+        ]);
+        let tools = vec![json!({
+            "name": "set_lights",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "state": { "type": "string", "enum": ["on", "off"] }
+                },
+                "required": ["state"]
+            }
+        })];
+        let grammar = ToolCallGrammar::from_tools(&tools).expect("compile grammar");
+        let mask = TokenGrammarMask::new(&tok, grammar.clone());
+
+        let mut state = grammar.initial_state();
+        assert_eq!(state.state_label(), "tool_call:open_array");
+        assert!(state.advance_bytes(b"[{\"name\":\"set_lights\",\"arguments\":{\"state\":\""));
+        assert_eq!(state.state_label(), "value:enum");
+
+        let vocab_size = tok.vocab_size();
+        let mut allowed = Vec::new();
+        assert!(
+            mask.fill_allowed_mask(&state, vocab_size, &mut allowed)
+                .is_none()
+        );
+
+        let piece_id = |surf: &str| -> u32 {
+            (0..tok.vocab_size() as u32)
+                .find(|&id| tok.piece(id).is_some_and(|p| p.surface == surf))
+                .unwrap_or_else(|| panic!("missing piece {surf:?}"))
+        };
+        let on_id = piece_id("on");
+        let off_id = piece_id("off");
+        let forbidden: Vec<u32> = ["blue", "purple", "dim", "bright", "warm"]
+            .iter()
+            .map(|s| piece_id(s))
+            .collect();
+        assert!(allowed[on_id as usize]);
+        assert!(allowed[off_id as usize]);
+        for &fid in &forbidden {
+            assert!(!allowed[fid as usize], "expected {fid} to be forbidden");
+        }
+
+        // Put 5 forbidden tokens above `on` and `off` so `on` falls outside raw top-5.
+        let mut logits = vec![-10.0f32; vocab_size];
+        for (rank, &fid) in forbidden.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                logits[fid as usize] = 10.0 - rank as f32;
+            }
+        }
+        logits[on_id as usize] = 4.0;
+        logits[off_id as usize] = 2.0;
+
+        let chosen = argmax_masked(&logits, &allowed);
+        assert_eq!(chosen, on_id);
+
+        let step = build_token_decode_step(
+            &tok,
+            7,
+            &logits,
+            Some(&allowed),
+            chosen,
+            state.state_label(),
+        );
+        assert_eq!(step.step, 7);
+        assert_eq!(step.chosen_id, on_id);
+        assert_eq!(step.grammar_state, "value:enum");
+        assert_eq!(
+            step.allowed_vocab_count,
+            allowed.iter().filter(|&&b| b).count()
+        );
+        // Raw top-5 were all forbidden, so chosen token is appended as #6!
+        assert_eq!(step.top_candidates.len(), 6);
+        for cand in &step.top_candidates[..5] {
+            assert!(!cand.allowed, "raw top-5 candidate should be masked out");
+        }
+        let chosen_cand = &step.top_candidates[5];
+        assert_eq!(chosen_cand.token_id, on_id);
+        assert!(chosen_cand.allowed);
+        // Masked chosen_prob is softmax([4.0, 2.0]) -> e^4 / (e^4 + e^2) ~= 0.8808 (assuming only on/off/o prefix allowed).
+        assert!(step.chosen_prob > 0.5 && step.chosen_prob <= 1.0);
     }
 }

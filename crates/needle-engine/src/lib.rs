@@ -4,6 +4,7 @@
 
 pub mod decoder;
 pub mod grammar;
+pub mod introspect;
 pub mod kv_cache;
 pub mod model;
 pub mod prefix_cache;
@@ -15,8 +16,13 @@ pub mod validation;
 
 pub use decoder::{DecoderWorkspace, GenerateOptions, GenerateOutput, argmax};
 pub use grammar::{
-    GrammarState, TokenGrammarMask, ToolCallGrammar, ToolCallGrammarOptions, generate_constrained,
-    generate_constrained_with_probe,
+    GrammarState, TokenCandidate, TokenDecodeStep, TokenGrammarMask, ToolCallGrammar,
+    ToolCallGrammarOptions, TracedGenerateOutput, build_token_decode_step, format_token_piece,
+    generate_constrained, generate_constrained_with_probe, generate_constrained_with_trace,
+};
+pub use introspect::{
+    CactHeaderField, LayerStorageInfo, LloydMaxCodebooks, NeedleArchitectureSummary,
+    NeedleModelIntrospection, TensorCategoryBreakdown,
 };
 pub use kv_cache::{KvCache, LayerKvCache};
 pub use model::{
