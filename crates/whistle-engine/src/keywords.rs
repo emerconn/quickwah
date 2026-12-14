@@ -7,7 +7,9 @@
 //! - Completing an `n`-token keyword banks its bonus so it is never paid back
 //!   (netting `+2.0 * n`), without double-counting overlapping prefixes/suffixes.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+
+use crate::trace::KeywordHit;
 
 /// Default per-token log-probability bonus for matched keyword tokens (`+2.0`).
 pub const DEFAULT_BONUS: f32 = 2.0;
@@ -68,6 +70,9 @@ pub struct KeywordAutomaton {
     edges: Vec<(u32, u32)>,
     pattern_count: usize,
     bonus: f32,
+    /// Deduplicated human-readable source keyword phrases (populated by
+    /// [`crate::WhistleModel::compile_keywords`] or [`Self::with_source_keywords`]).
+    source_keywords: Vec<String>,
 }
 
 impl Default for KeywordAutomaton {
@@ -85,6 +90,7 @@ impl KeywordAutomaton {
             edges: Vec::new(),
             pattern_count: 0,
             bonus: DEFAULT_BONUS,
+            source_keywords: Vec::new(),
         }
     }
 
@@ -98,6 +104,52 @@ impl KeywordAutomaton {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.pattern_count
+    }
+
+    /// Returns the number of logical keywords registered in this automaton.
+    ///
+    /// When built via [`crate::WhistleModel::compile_keywords`] (or annotated with
+    /// [`Self::with_source_keywords`]), this returns the unique phrase count rather
+    /// than the expanded spelling/token-sequence count; otherwise falls back to [`Self::len`].
+    #[must_use]
+    pub fn keyword_count(&self) -> usize {
+        if self.source_keywords.is_empty() {
+            self.pattern_count
+        } else {
+            self.source_keywords.len()
+        }
+    }
+
+    /// Returns up to `limit` sample keyword phrases compiled into this automaton.
+    #[must_use]
+    pub fn sample_keywords(&self, limit: usize) -> Vec<String> {
+        self.source_keywords.iter().take(limit).cloned().collect()
+    }
+
+    /// Returns all deduplicated source keyword phrases attached to this automaton.
+    #[must_use]
+    pub fn source_keywords(&self) -> &[String] {
+        &self.source_keywords
+    }
+
+    /// Attaches deduplicated human-readable keyword labels for telemetry and X-ray UI display.
+    ///
+    /// Does not affect [`Self::step`] behavior or performance.
+    #[must_use]
+    pub fn with_source_keywords(mut self, keywords: Vec<String>) -> Self {
+        let mut seen = HashSet::with_capacity(keywords.len());
+        let mut deduped = Vec::with_capacity(keywords.len());
+        for kw in keywords {
+            let trimmed = kw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_lowercase()) {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+        self.source_keywords = deduped;
+        self
     }
 
     /// Returns the per-token log-probability bonus configured for this automaton.
@@ -164,6 +216,7 @@ impl KeywordAutomaton {
                 edges: Vec::new(),
                 pattern_count: 0,
                 bonus,
+                source_keywords: Vec::new(),
             };
         }
 
@@ -244,6 +297,7 @@ impl KeywordAutomaton {
             edges,
             pattern_count: valid.len(),
             bonus,
+            source_keywords: Vec::new(),
         }
     }
 
@@ -263,8 +317,61 @@ impl KeywordAutomaton {
     /// Performs zero heap allocations.
     #[must_use]
     pub fn step(&self, state: KeywordState, token_id: u32) -> (KeywordState, f32) {
+        let (next_state, delta, _, _) = self.step_detailed(state, token_id);
+        (next_state, delta)
+    }
+
+    /// Replays `tokens` (plus an optional `trailing_token`, such as EOS) through this
+    /// automaton for opt-in X-ray tracing, returning `(net_bonus, keyword_hits)`.
+    ///
+    /// Performs no allocations when the automaton is empty.
+    #[must_use]
+    pub fn trace_matches<F>(
+        &self,
+        tokens: &[u32],
+        trailing_token: Option<u32>,
+        decode: F,
+    ) -> (f64, Vec<KeywordHit>)
+    where
+        F: Fn(&[u32]) -> String,
+    {
         if self.is_empty() {
-            return (KeywordState::default(), 0.0);
+            return (0.0, Vec::new());
+        }
+
+        let mut state = self.initial_state();
+        let mut net_bonus = 0.0f64;
+        let mut hits = Vec::new();
+
+        for (idx, &tok) in tokens.iter().enumerate() {
+            let (next_state, delta, banked, match_len) = self.step_detailed(state, tok);
+            net_bonus += f64::from(delta);
+            if match_len > 0 {
+                let end = idx + 1;
+                let start = end.saturating_sub(match_len as usize);
+                let decoded = decode(&tokens[start..end]);
+                let keyword = decoded.trim().to_owned();
+                hits.push(KeywordHit {
+                    keyword,
+                    token_span: [start, end],
+                    bonus: banked,
+                });
+            }
+            state = next_state;
+        }
+
+        if let Some(eos) = trailing_token {
+            let (_next_state, delta) = self.step(state, eos);
+            net_bonus += f64::from(delta);
+        }
+
+        (net_bonus, hits)
+    }
+
+    #[inline]
+    fn step_detailed(&self, state: KeywordState, token_id: u32) -> (KeywordState, f32, f32, u32) {
+        if self.is_empty() {
+            return (KeywordState::default(), 0.0, 0.0, 0);
         }
 
         let mut cur = if (state.node as usize) < self.nodes.len() {
@@ -285,7 +392,7 @@ impl KeywordAutomaton {
 
         if next_node == 0 {
             let delta = -state.accumulated_bonus;
-            return (KeywordState::default(), delta);
+            return (KeywordState::default(), delta, 0.0, 0);
         }
 
         let node = self.nodes[next_node as usize];
@@ -294,10 +401,11 @@ impl KeywordAutomaton {
         let new_unbanked = kept_unbanked + self.bonus;
         let delta = new_unbanked - state.accumulated_bonus;
 
-        let next_accumulated = if node.match_len > 0 {
-            (new_unbanked - (node.match_len as f32) * self.bonus).max(0.0)
+        let (next_accumulated, banked) = if node.match_len > 0 {
+            let next_acc = (new_unbanked - (node.match_len as f32) * self.bonus).max(0.0);
+            (next_acc, new_unbanked - next_acc)
         } else {
-            new_unbanked
+            (new_unbanked, 0.0)
         };
 
         let next_state = KeywordState {
@@ -305,7 +413,7 @@ impl KeywordAutomaton {
             accumulated_bonus: next_accumulated,
             matched_depth: node.depth,
         };
-        (next_state, delta)
+        (next_state, delta, banked, node.match_len)
     }
 }
 
@@ -574,5 +682,69 @@ mod tests {
             }
             assert!(visited.len() > 1);
         }
+    }
+
+    #[test]
+    fn keyword_metadata_and_trace_matches_capture_exact_hits_and_bonuses() {
+        let ac = KeywordAutomaton::from_token_sequences(&[
+            vec![10, 20],
+            vec![10, 20, 30, 40],
+            vec![20, 30],
+            vec![77],
+        ])
+        .with_source_keywords(vec![
+            "  Kitchen  ".to_owned(),
+            "kitchen".to_owned(),
+            "Living Room".to_owned(),
+            String::new(),
+            "Thermostat".to_owned(),
+        ]);
+
+        assert_eq!(ac.len(), 4);
+        assert_eq!(ac.keyword_count(), 3);
+        assert_eq!(
+            ac.sample_keywords(2),
+            vec!["Kitchen".to_owned(), "Living Room".to_owned()]
+        );
+        assert_eq!(ac.source_keywords().len(), 3);
+
+        let decode = |toks: &[u32]| {
+            toks.iter()
+                .map(|t| match t {
+                    10 => " living",
+                    20 => " room",
+                    30 => " ceiling",
+                    40 => " light",
+                    77 => " kitchen",
+                    _ => " x",
+                })
+                .collect::<String>()
+        };
+
+        // Complete [10, 20], then mismatch on 99, then [77], then incomplete [10] paid back by EOS 2.
+        let (net_bonus, hits) = ac.trace_matches(&[10, 20, 99, 77, 10], Some(2), decode);
+        assert!((net_bonus - 6.0).abs() < 1e-6);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].keyword, "living room");
+        assert_eq!(hits[0].token_span, [0, 2]);
+        assert!((hits[0].bonus - 4.0).abs() < 1e-6);
+        assert_eq!(hits[1].keyword, "kitchen");
+        assert_eq!(hits[1].token_span, [3, 4]);
+        assert!((hits[1].bonus - 2.0).abs() < 1e-6);
+
+        // Prefix-overlapping full match [10, 20, 30, 40]: banked bonuses sum to 8.0 without double-counting.
+        let (net_overlap, hits_overlap) = ac.trace_matches(&[10, 20, 30, 40], Some(2), decode);
+        assert!((net_overlap - 8.0).abs() < 1e-6);
+        let sum_hit_bonus: f32 = hits_overlap.iter().map(|h| h.bonus).sum();
+        assert!((f64::from(sum_hit_bonus) - net_overlap).abs() < 1e-6);
+        assert_eq!(hits_overlap.last().unwrap().token_span, [0, 4]);
+
+        // Empty automaton produces zero bonus and no hits.
+        let empty = KeywordAutomaton::empty();
+        assert_eq!(empty.keyword_count(), 0);
+        assert_eq!(empty.sample_keywords(5), Vec::<String>::new());
+        let (eb, eh) = empty.trace_matches(&[10, 20], Some(2), decode);
+        assert!((eb - 0.0).abs() < 1e-6);
+        assert_eq!(eh, Vec::<KeywordHit>::new());
     }
 }
