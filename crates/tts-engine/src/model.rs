@@ -2,6 +2,8 @@
 
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
+use std::time::Instant;
+
 use rayon::prelude::*;
 
 use crate::TtsError;
@@ -2136,6 +2138,25 @@ pub struct TraceOutputs {
     pub wav: Vec<f32>,
 }
 
+/// Lightweight per-chunk X-Ray output produced by [`KittenModel::forward_with_workspace_traced`].
+#[derive(Debug, Clone)]
+pub struct ChunkTraceOutput {
+    /// Raw 24 kHz mono float32 waveform prior to chunk post-processing.
+    pub wav: Vec<f32>,
+    /// Predicted integer frame durations (40 Hz) per token.
+    pub durations: Vec<usize>,
+    /// Predicted 80 Hz fundamental frequency (`F0`, Hz) curve (`2 * sum(durations)`).
+    pub f0: Vec<f32>,
+    /// Predicted 80 Hz energy (`N`) curve (`2 * sum(durations)`).
+    pub n: Vec<f32>,
+    /// Wall-clock milliseconds spent in `TextEncoder` + `CustomAlbert` + `bert_encoder`.
+    pub encoder_bert_ms: f64,
+    /// Wall-clock milliseconds spent in `ProsodyPredictor` (duration + alignment + `F0`/`N`).
+    pub prosody_ms: f64,
+    /// Wall-clock milliseconds spent in `Decoder` + `Generator` (`ISTFTNet` vocoder).
+    pub vocoder_ms: f64,
+}
+
 /// Complete `KittenTTS` 2 (`nano` or `pico`) neural TTS model.
 pub struct KittenModel {
     hidden_dim: usize,
@@ -2300,6 +2321,82 @@ impl KittenModel {
             .forward_into(t_dur, sa, zero_noise, &mut rng, ws);
 
         (wav, durations)
+    }
+
+    /// Opt-in traced variant of [`Self::forward_with_workspace`] capturing per-stage wall-clock
+    /// timings (`encoder_bert_ms`, `prosody_ms`, `vocoder_ms`) and the 80 Hz `F0` / `N` prosody
+    /// curves while producing bit-identical `wav` and `durations`.
+    #[must_use]
+    pub fn forward_with_workspace_traced(
+        &self,
+        tokens: &[usize],
+        style: &[f32],
+        speed: f32,
+        zero_noise: bool,
+        seed: u64,
+        ws: &mut TtsWorkspace,
+    ) -> ChunkTraceOutput {
+        let t = tokens.len();
+        let sa = &style[..self.style_dim];
+        let sp = &style[self.style_dim..2 * self.style_dim];
+
+        // 1 & 2. TextEncoder + PL-BERT (ALBERT) + bert_encoder
+        let t_enc = Instant::now();
+        self.text_encoder.forward_into(tokens, ws);
+        self.albert.forward_into(tokens, ws);
+        self.bert_encoder.forward_batch_into(
+            &ws.buf_a[..t * self.albert.hidden_size],
+            t,
+            &mut ws.buf_b,
+        );
+        let encoder_bert_ms = t_enc.elapsed().as_secs_f64() * 1_000.0;
+
+        // 3. ProsodyPredictor: DurationEncoder -> durations -> alignment -> F0Ntrain
+        let t_pros = Instant::now();
+        self.predictor.duration_encode_from_tc_into(t, sp, ws);
+        let durations = self.predictor.predict_durations_into(t, speed, ws);
+        let t_dur: usize = durations.iter().sum();
+
+        let hs = self.hidden_dim + self.style_dim;
+        transpose_2d_into(
+            &ws.buf_a[..t * hs],
+            t,
+            hs,
+            ensure_len(&mut ws.buf_b, t * hs),
+        );
+        repeat_frames_ct_into(&ws.buf_b[..t * hs], hs, t, &durations, t_dur, &mut ws.buf_a);
+        repeat_frames_ct_into(
+            &ws.t_en[..self.hidden_dim * t],
+            self.hidden_dim,
+            t,
+            &durations,
+            t_dur,
+            &mut ws.asr_buf,
+        );
+
+        self.predictor.f0_n_train_into(t_dur, sp, ws);
+        let f0_len = 2 * t_dur;
+        let f0 = ws.f0_buf[..f0_len].to_vec();
+        let n = ws.n_buf[..f0_len].to_vec();
+        let prosody_ms = t_pros.elapsed().as_secs_f64() * 1_000.0;
+
+        // 4 & 5. Decoder + Generator (ISTFTNet vocoder)
+        let t_voc = Instant::now();
+        let mut rng = SimpleRng::new(seed);
+        let wav = self
+            .decoder
+            .forward_into(t_dur, sa, zero_noise, &mut rng, ws);
+        let vocoder_ms = t_voc.elapsed().as_secs_f64() * 1_000.0;
+
+        ChunkTraceOutput {
+            wav,
+            durations,
+            f0,
+            n,
+            encoder_bert_ms,
+            prosody_ms,
+            vocoder_ms,
+        }
     }
 
     /// Run inference and return `(raw_wav, durations)`.
