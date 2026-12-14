@@ -716,6 +716,7 @@ dependencies = [
  "quickwah-stt",
  "quickwah-tts",
  "rayon",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -1344,6 +1345,8 @@ dependencies = [
  "cact-core",
  "criterion",
  "rayon",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

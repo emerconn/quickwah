@@ -18,3 +18,6 @@ pub mod tts_cli;
 
 #[cfg(all(feature = "stt", feature = "agent", feature = "tts"))]
 pub mod all_cli;
+
+#[cfg(all(feature = "stt", feature = "agent", feature = "tts"))]
+pub mod ui;
