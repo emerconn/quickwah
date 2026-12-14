@@ -5,11 +5,12 @@
   interface Props {
     tts: TtsTurnTrace | null;
     wavBase64: string | null | undefined;
+    likelyHaCached?: boolean;
     onLoadSample: () => void;
     onOpenSandbox: () => void;
   }
 
-  let { tts, wavBase64, onLoadSample, onOpenSandbox }: Props = $props();
+  let { tts, wavBase64, likelyHaCached = false, onLoadSample, onOpenSandbox }: Props = $props();
 
   let selectedWordIdx = $state(0);
   let playProgress = $state(0);
@@ -217,8 +218,13 @@
 
 {#if !tts}
   <div class="empty-state">
-    <h3>No KittenTTS 2 trace in this turn</h3>
-    <p>Synthesize speech in the Dry-Run Sandbox or load the walkthrough sample to inspect 4-stage G2P, [510, 256] style vectors, F0 pitch, and 24 kHz ISTFT audio.</p>
+    {#if likelyHaCached}
+      <h3>No Wyoming TTS request received for this live turn</h3>
+      <p>Home Assistant caches repeated TTS replies on disk (<code>/config/tts/</code>) by default and plays them directly without calling <code>quickwah-tts</code>. Speak a new reply phrase, run <code>tts.clear_cache</code> in HA Developer Tools, or test in the Dry-Run Sandbox to capture a KittenTTS 2 trace.</p>
+    {:else}
+      <h3>No KittenTTS 2 trace in this turn</h3>
+      <p>Synthesize speech in the Dry-Run Sandbox or load the walkthrough sample to inspect 4-stage G2P, [510, 256] style vectors, F0 pitch, and 24 kHz ISTFT audio.</p>
+    {/if}
     <div style="display:flex;gap:8px;justify-content:center;">
       <button type="button" class="btn btn-tts" onclick={onOpenSandbox}>Test TTS in Sandbox</button>
       <button type="button" class="btn" onclick={onLoadSample}>Load Sample Walkthrough</button>

@@ -46,6 +46,9 @@ Detailed tensor and diagnostic capture (mel spectrograms, per-token grammar logi
 - **Voice `[510, 256]` Style Vector:** Shows the active voice, phoneme-length row index, and split **Timbre (`sa[..128]`)** vs. **Prosody (`sp[128..]`)** visualizations.
 - **Aligned Prosody & Audio Stack:** Time-aligned 40 Hz phoneme duration ribbon stacked above synchronized 80 Hz F0 pitch contour (Hz), energy (`N`) curve, and 24 kHz ISTFT output waveform with an in-browser HTML5 WAV audio player.
 
+> [!NOTE]
+> **Home Assistant TTS cache:** Quickwah itself does not cache TTS audio to disk (`read_only: true`), but Home Assistant Core's built-in `tts` integration caches synthesized replies under `<ha-config>/tts/` by default. When a voice turn produces a previously spoken confirmation, Home Assistant serves the cached audio directly without calling `quickwah-tts`, so the TTS X-Ray panel will be empty for that turn. To inspect live HA synthesis for a repeated phrase, clear HA's cache via **Developer Tools → Actions → `tts.clear_cache`** (or test with a new phrase / the Dry-Run Sandbox).
+
 ### 5. Inside `.cact` Quantization & Safe Dry-Run Sandbox
 - **Interactive `.cact` Binary Explorer:** Inspects both `whistle.cact` and `needle3.cact`—showing the live 196-byte binary header, a number-line plot of the **28 Lloyd-Max unit-sphere centroids** (`CQ2` 4-level, `CQ3` 8-level, `CQ4` 16-level), tensor byte share by category, Walsh-Hadamard rotated int8 matmul, and 4-lane `mHC` residual routing.
 - **Safe Dry-Run Sandbox (Zero HA Side Effects):**
