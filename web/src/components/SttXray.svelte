@@ -1,119 +1,119 @@
 <script lang="ts">
-  import { fmtMs, infernoRgb } from '../lib/format';
-  import type { SttTurnTrace } from '../lib/types';
+import { fmtMs, infernoRgb } from '../lib/format';
+import type { SttTurnTrace } from '../lib/types';
 
-  interface Props {
-    stt: SttTurnTrace | null;
-    onLoadSample: () => void;
-    onOpenSandbox: () => void;
+interface Props {
+  stt: SttTurnTrace | null;
+  onLoadSample: () => void;
+  onOpenSandbox: () => void;
+}
+
+let { stt, onLoadSample, onOpenSandbox }: Props = $props();
+
+let waveCanvas: HTMLCanvasElement | undefined = $state();
+let melCanvas: HTMLCanvasElement | undefined = $state();
+
+const SUPPORTED_LANGS = ['en', 'de', 'fr', 'es', 'it', 'nl', 'pl'];
+
+$effect(() => {
+  if (!stt || !waveCanvas) return;
+  const ctx = waveCanvas.getContext('2d');
+  if (!ctx) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = waveCanvas.clientWidth || 720;
+  const h = waveCanvas.clientHeight || 86;
+  waveCanvas.width = Math.round(w * dpr);
+  waveCanvas.height = Math.round(h * dpr);
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = '#080c12';
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle grid lines
+  ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2);
+  ctx.lineTo(w, h / 2);
+  ctx.stroke();
+
+  // 80ms conv-stem vertical ticks
+  const encFrames = Math.max(1, stt.encoder_frames_80ms);
+  ctx.strokeStyle = 'rgba(34,211,238,0.13)';
+  for (let i = 0; i <= encFrames; i++) {
+    const x = (i / encFrames) * w;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
+    ctx.stroke();
   }
 
-  let { stt, onLoadSample, onOpenSandbox }: Props = $props();
+  // Waveform peaks
+  const peaks = stt.waveform_peaks;
+  if (peaks.length > 0) {
+    const step = w / peaks.length;
+    ctx.fillStyle = '#22d3ee';
+    for (let i = 0; i < peaks.length; i++) {
+      const amp = Math.min(1, Math.abs(peaks[i]));
+      const barH = Math.max(2, amp * (h * 0.84));
+      ctx.fillRect(i * step, (h - barH) / 2, Math.max(1.5, step - 0.8), barH);
+    }
+  }
+});
 
-  let waveCanvas: HTMLCanvasElement | undefined = $state();
-  let melCanvas: HTMLCanvasElement | undefined = $state();
+$effect(() => {
+  if (!stt?.mel_spectrogram || !melCanvas) return;
+  const mel = stt.mel_spectrogram;
+  const ctx = melCanvas.getContext('2d');
+  if (!ctx) return;
+  const w = melCanvas.clientWidth || 720;
+  const h = melCanvas.clientHeight || 168;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  melCanvas.width = Math.round(w * dpr);
+  melCanvas.height = Math.round(h * dpr);
 
-  const SUPPORTED_LANGS = ['en', 'de', 'fr', 'es', 'it', 'nl', 'pl'];
+  // Render mel matrix into an offscreen pixel buffer for crisp scaling
+  const frames = Math.max(1, mel.frames);
+  const bins = Math.max(1, mel.bins);
+  const off = document.createElement('canvas');
+  off.width = frames;
+  off.height = bins;
+  const octx = off.getContext('2d');
+  if (!octx) return;
+  const img = octx.createImageData(frames, bins);
+  const span = Math.max(1e-3, mel.max_db - mel.min_db);
 
-  $effect(() => {
-    if (!stt || !waveCanvas) return;
-    const ctx = waveCanvas.getContext('2d');
-    if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = waveCanvas.clientWidth || 720;
-    const h = waveCanvas.clientHeight || 86;
-    waveCanvas.width = Math.round(w * dpr);
-    waveCanvas.height = Math.round(h * dpr);
-    ctx.scale(dpr, dpr);
+  for (let b = 0; b < bins; b++) {
+    const row = mel.data[bins - 1 - b] ?? [];
+    for (let f = 0; f < frames; f++) {
+      const val = row[f] ?? mel.min_db;
+      const norm = (val - mel.min_db) / span;
+      const [r, g, bl] = infernoRgb(norm);
+      const idx = (b * frames + f) * 4;
+      img.data[idx] = r;
+      img.data[idx + 1] = g;
+      img.data[idx + 2] = bl;
+      img.data[idx + 3] = 255;
+    }
+  }
+  octx.putImageData(img, 0, 0);
 
-    ctx.fillStyle = '#080c12';
-    ctx.fillRect(0, 0, w, h);
+  ctx.scale(dpr, dpr);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(off, 0, 0, w, h);
 
-    // Subtle grid lines
-    ctx.strokeStyle = 'rgba(148,163,184,0.12)';
-    ctx.lineWidth = 1;
+  // Overlay 80 ms Conv-Stem frame ticks
+  const encFrames = Math.max(1, stt.encoder_frames_80ms);
+  ctx.strokeStyle = 'rgba(34, 211, 238, 0.34)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < encFrames; i++) {
+    const x = Math.round((i / encFrames) * w) + 0.5;
     ctx.beginPath();
-    ctx.moveTo(0, h / 2);
-    ctx.lineTo(w, h / 2);
+    ctx.moveTo(x, h - 10);
+    ctx.lineTo(x, h);
     ctx.stroke();
-
-    // 80ms conv-stem vertical ticks
-    const encFrames = Math.max(1, stt.encoder_frames_80ms);
-    ctx.strokeStyle = 'rgba(34,211,238,0.13)';
-    for (let i = 0; i <= encFrames; i++) {
-      const x = (i / encFrames) * w;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-    }
-
-    // Waveform peaks
-    const peaks = stt.waveform_peaks;
-    if (peaks.length > 0) {
-      const step = w / peaks.length;
-      ctx.fillStyle = '#22d3ee';
-      for (let i = 0; i < peaks.length; i++) {
-        const amp = Math.min(1, Math.abs(peaks[i]));
-        const barH = Math.max(2, amp * (h * 0.84));
-        ctx.fillRect(i * step, (h - barH) / 2, Math.max(1.5, step - 0.8), barH);
-      }
-    }
-  });
-
-  $effect(() => {
-    if (!stt?.mel_spectrogram || !melCanvas) return;
-    const mel = stt.mel_spectrogram;
-    const ctx = melCanvas.getContext('2d');
-    if (!ctx) return;
-    const w = melCanvas.clientWidth || 720;
-    const h = melCanvas.clientHeight || 168;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    melCanvas.width = Math.round(w * dpr);
-    melCanvas.height = Math.round(h * dpr);
-
-    // Render mel matrix into an offscreen pixel buffer for crisp scaling
-    const frames = Math.max(1, mel.frames);
-    const bins = Math.max(1, mel.bins);
-    const off = document.createElement('canvas');
-    off.width = frames;
-    off.height = bins;
-    const octx = off.getContext('2d');
-    if (!octx) return;
-    const img = octx.createImageData(frames, bins);
-    const span = Math.max(1e-3, mel.max_db - mel.min_db);
-
-    for (let b = 0; b < bins; b++) {
-      const row = mel.data[bins - 1 - b] ?? [];
-      for (let f = 0; f < frames; f++) {
-        const val = row[f] ?? mel.min_db;
-        const norm = (val - mel.min_db) / span;
-        const [r, g, bl] = infernoRgb(norm);
-        const idx = (b * frames + f) * 4;
-        img.data[idx] = r;
-        img.data[idx + 1] = g;
-        img.data[idx + 2] = bl;
-        img.data[idx + 3] = 255;
-      }
-    }
-    octx.putImageData(img, 0, 0);
-
-    ctx.scale(dpr, dpr);
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(off, 0, 0, w, h);
-
-    // Overlay 80 ms Conv-Stem frame ticks
-    const encFrames = Math.max(1, stt.encoder_frames_80ms);
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.34)';
-    ctx.lineWidth = 1;
-    for (let i = 1; i < encFrames; i++) {
-      const x = Math.round((i / encFrames) * w) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(x, h - 10);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-    }
-  });
+  }
+});
 </script>
 
 {#if !stt}

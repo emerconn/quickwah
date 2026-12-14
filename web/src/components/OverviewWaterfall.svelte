@@ -1,118 +1,139 @@
 <script lang="ts">
-  import { fmtBytes, fmtMs, fmtPct } from '../lib/format';
-  import type { PipelineTurnRecord, TabId, UiStateResponse } from '../lib/types';
+import { fmtBytes, fmtMs, fmtPct } from '../lib/format';
+import type { PipelineTurnRecord, TabId, UiStateResponse } from '../lib/types';
 
-  interface Props {
-    uiState: UiStateResponse | null;
-    turn: PipelineTurnRecord | null;
-    onNavigate: (tab: TabId) => void;
-    onLoadSample: () => void;
+interface Props {
+  uiState: UiStateResponse | null;
+  turn: PipelineTurnRecord | null;
+  onNavigate: (tab: TabId) => void;
+  onLoadSample: () => void;
+}
+
+let { uiState, turn, onNavigate, onLoadSample }: Props = $props();
+
+interface StageBar {
+  id: string;
+  label: string;
+  detail: string;
+  ms: number;
+  startMs: number;
+  group: 'stt' | 'agent' | 'tts' | 'io';
+  targetTab: TabId;
+}
+
+let stages = $derived.by<StageBar[]>(() => {
+  if (!turn) return [];
+  const list: StageBar[] = [];
+  let cursor = 0;
+
+  const push = (
+    id: string,
+    label: string,
+    detail: string,
+    ms: number | undefined,
+    group: StageBar['group'],
+    targetTab: TabId,
+  ) => {
+    if (ms === undefined || ms <= 0) return;
+    list.push({ id, label, detail, ms, startMs: cursor, group, targetTab });
+    cursor += ms;
+  };
+
+  push('audio_in', 'Wyoming Audio In', '16 kHz s16le framing', turn.audio_in_ms, 'io', 'stt');
+
+  if (turn.stt) {
+    push(
+      'mel',
+      'Whistle Mel',
+      `${turn.stt.raw_mel_frames} frames × 80 bins`,
+      turn.stt.mel_ms,
+      'stt',
+      'stt',
+    );
+    push(
+      'enc',
+      'Whistle Encoder',
+      `8L + 80ms conv stem (${turn.stt.encoder_frames_80ms}f)`,
+      turn.stt.encoder_ms,
+      'stt',
+      'stt',
+    );
+    push(
+      'beam',
+      'Beam Decode',
+      `L=${turn.stt.active_layers}/${turn.stt.max_layers} · ${turn.stt.keyword_hits.length} kw hits`,
+      turn.stt.decoder_ms,
+      'stt',
+      'stt',
+    );
   }
 
-  let { uiState, turn, onNavigate, onLoadSample }: Props = $props();
-
-  interface StageBar {
-    id: string;
-    label: string;
-    detail: string;
-    ms: number;
-    startMs: number;
-    group: 'stt' | 'agent' | 'tts' | 'io';
-    targetTab: TabId;
+  if (turn.agent) {
+    push(
+      'shortlist',
+      'HA Hybrid Shortlist',
+      `${turn.agent.shortlist.shortlisted_entities.length}/${turn.agent.shortlist.total_entities} entities`,
+      turn.agent.timings.shortlist_ms,
+      'agent',
+      'agent',
+    );
+    const kvTag = turn.agent.prefix_cache.hit
+      ? `Prefix KV HIT (${turn.agent.prefix_cache.cached_tokens} tok)`
+      : `Prefix KV MISS (${turn.agent.prefix_cache.prefilled_tokens} tok)`;
+    push('prefill', 'Needle 3 Prefill', kvTag, turn.agent.timings.prefill_ms, 'agent', 'agent');
+    push(
+      'decode',
+      'Constrained Decode',
+      `depth=${turn.agent.depth}/${turn.agent.max_layers} · ${turn.agent.token_steps.length} steps`,
+      turn.agent.timings.decode_ms,
+      'agent',
+      'agent',
+    );
   }
 
-  let stages = $derived.by<StageBar[]>(() => {
-    if (!turn) return [];
-    const list: StageBar[] = [];
-    let cursor = 0;
+  if (turn.tts) {
+    push(
+      'g2p',
+      'KittenTTS G2P',
+      `${turn.tts.g2p_words.length} words espeak-free`,
+      turn.tts.timings.g2p_ms,
+      'tts',
+      'tts',
+    );
+    push(
+      'bert',
+      'BERT + Prosody',
+      `${turn.tts.tokens.length} IPA tokens · ${turn.tts.voice}`,
+      turn.tts.timings.encoder_bert_ms + turn.tts.timings.prosody_ms,
+      'tts',
+      'tts',
+    );
+    push(
+      'vocoder',
+      'ISTFT Vocoder',
+      `${(turn.tts.sample_rate / 1000).toFixed(0)} kHz · ${(turn.tts.audio_duration_ms / 1000).toFixed(2)}s audio`,
+      turn.tts.timings.vocoder_ms,
+      'tts',
+      'tts',
+    );
+  }
 
-    const push = (
-      id: string,
-      label: string,
-      detail: string,
-      ms: number | undefined,
-      group: StageBar['group'],
-      targetTab: TabId,
-    ) => {
-      if (ms === undefined || ms <= 0) return;
-      list.push({ id, label, detail, ms, startMs: cursor, group, targetTab });
-      cursor += ms;
-    };
+  return list;
+});
 
-    push('audio_in', 'Wyoming Audio In', '16 kHz s16le framing', turn.audio_in_ms, 'io', 'stt');
+let totalSpanMs = $derived(
+  Math.max(
+    1,
+    stages.reduce((acc, s) => Math.max(acc, s.startMs + s.ms), turn?.total_ms ?? 0),
+  ),
+);
 
-    if (turn.stt) {
-      push('mel', 'Whistle Mel', `${turn.stt.raw_mel_frames} frames × 80 bins`, turn.stt.mel_ms, 'stt', 'stt');
-      push('enc', 'Whistle Encoder', `8L + 80ms conv stem (${turn.stt.encoder_frames_80ms}f)`, turn.stt.encoder_ms, 'stt', 'stt');
-      push(
-        'beam',
-        'Beam Decode',
-        `L=${turn.stt.active_layers}/${turn.stt.max_layers} · ${turn.stt.keyword_hits.length} kw hits`,
-        turn.stt.decoder_ms,
-        'stt',
-        'stt',
-      );
-    }
+let maxDomainCount = $derived(
+  Math.max(1, ...(uiState?.ha_cache.domains.map((d) => d.count) ?? [1])),
+);
 
-    if (turn.agent) {
-      push(
-        'shortlist',
-        'HA Hybrid Shortlist',
-        `${turn.agent.shortlist.shortlisted_entities.length}/${turn.agent.shortlist.total_entities} entities`,
-        turn.agent.timings.shortlist_ms,
-        'agent',
-        'agent',
-      );
-      const kvTag = turn.agent.prefix_cache.hit
-        ? `Prefix KV HIT (${turn.agent.prefix_cache.cached_tokens} tok)`
-        : `Prefix KV MISS (${turn.agent.prefix_cache.prefilled_tokens} tok)`;
-      push('prefill', 'Needle 3 Prefill', kvTag, turn.agent.timings.prefill_ms, 'agent', 'agent');
-      push(
-        'decode',
-        'Constrained Decode',
-        `depth=${turn.agent.depth}/${turn.agent.max_layers} · ${turn.agent.token_steps.length} steps`,
-        turn.agent.timings.decode_ms,
-        'agent',
-        'agent',
-      );
-    }
-
-    if (turn.tts) {
-      push('g2p', 'KittenTTS G2P', `${turn.tts.g2p_words.length} words espeak-free`, turn.tts.timings.g2p_ms, 'tts', 'tts');
-      push(
-        'bert',
-        'BERT + Prosody',
-        `${turn.tts.tokens.length} IPA tokens · ${turn.tts.voice}`,
-        turn.tts.timings.encoder_bert_ms + turn.tts.timings.prosody_ms,
-        'tts',
-        'tts',
-      );
-      push(
-        'vocoder',
-        'ISTFT Vocoder',
-        `${(turn.tts.sample_rate / 1000).toFixed(0)} kHz · ${(turn.tts.audio_duration_ms / 1000).toFixed(2)}s audio`,
-        turn.tts.timings.vocoder_ms,
-        'tts',
-        'tts',
-      );
-    }
-
-    return list;
-  });
-
-  let totalSpanMs = $derived(
-    Math.max(
-      1,
-      stages.reduce((acc, s) => Math.max(acc, s.startMs + s.ms), turn?.total_ms ?? 0),
-    ),
-  );
-
-  let maxDomainCount = $derived(
-    Math.max(1, ...(uiState?.ha_cache.domains.map((d) => d.count) ?? [1])),
-  );
-
-  let hitRate = $derived(uiState?.ha_cache.prefix_cache.hit_rate ?? 0);
-  let ringDash = $derived(`${Math.round(hitRate * 113.1)} 113.1`);
+let hitRate = $derived(uiState?.ha_cache.prefix_cache.hit_rate ?? 0);
+let ringDash = $derived(`${Math.round(hitRate * 113.1)} 113.1`);
 </script>
 
 <div class="overview-grid">

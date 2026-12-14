@@ -27,19 +27,24 @@
   --danger-bg: rgba(244, 63, 94, 0.13);
   --info: #38bdf8;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Menlo, Consolas, monospace;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  --font-mono:
+    ui-monospace, "JetBrains Mono", "Fira Code", "SFMono-Regular", Menlo, Consolas, monospace;
 
   --radius-sm: 4px;
   --radius-md: 7px;
   --radius-lg: 10px;
 }
 
-*, *::before, *::after {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
-html, body {
+html,
+body {
   margin: 0;
   padding: 0;
   background: var(--bg);
@@ -89,11 +94,25 @@ html, body {
   display: inline-block;
   flex-shrink: 0;
 }
-.dot-stt { background: var(--stt); box-shadow: 0 0 8px rgba(34, 211, 238, 0.6); }
-.dot-agent { background: var(--agent); box-shadow: 0 0 8px rgba(245, 158, 11, 0.6); }
-.dot-tts { background: var(--tts); box-shadow: 0 0 8px rgba(167, 139, 250, 0.6); }
-.dot-ok { background: var(--ok); box-shadow: 0 0 8px rgba(16, 185, 129, 0.6); }
-.dot-danger { background: var(--danger); }
+.dot-stt {
+  background: var(--stt);
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.6);
+}
+.dot-agent {
+  background: var(--agent);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.6);
+}
+.dot-tts {
+  background: var(--tts);
+  box-shadow: 0 0 8px rgba(167, 139, 250, 0.6);
+}
+.dot-ok {
+  background: var(--ok);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.6);
+}
+.dot-danger {
+  background: var(--danger);
+}
 
 .badge {
   display: inline-flex;
@@ -110,12 +129,36 @@ html, body {
   white-space: nowrap;
 }
 
-.badge-stt { color: var(--stt); background: var(--stt-bg); border-color: rgba(34, 211, 238, 0.28); }
-.badge-agent { color: var(--agent); background: var(--agent-bg); border-color: rgba(245, 158, 11, 0.3); }
-.badge-tts { color: var(--tts); background: var(--tts-bg); border-color: rgba(167, 139, 250, 0.3); }
-.badge-ok { color: var(--ok); background: var(--ok-bg); border-color: rgba(16, 185, 129, 0.3); }
-.badge-warn { color: var(--warn); background: var(--warn-bg); border-color: rgba(251, 191, 36, 0.3); }
-.badge-danger { color: var(--danger); background: var(--danger-bg); border-color: rgba(244, 63, 94, 0.3); }
+.badge-stt {
+  color: var(--stt);
+  background: var(--stt-bg);
+  border-color: rgba(34, 211, 238, 0.28);
+}
+.badge-agent {
+  color: var(--agent);
+  background: var(--agent-bg);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+.badge-tts {
+  color: var(--tts);
+  background: var(--tts-bg);
+  border-color: rgba(167, 139, 250, 0.3);
+}
+.badge-ok {
+  color: var(--ok);
+  background: var(--ok-bg);
+  border-color: rgba(16, 185, 129, 0.3);
+}
+.badge-warn {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: rgba(251, 191, 36, 0.3);
+}
+.badge-danger {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: rgba(244, 63, 94, 0.3);
+}
 
 .btn {
   display: inline-flex;
@@ -131,15 +174,18 @@ html, body {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 120ms, border-color 120ms, transform 80ms;
-}
-.btn:hover:not(:disabled) {
-  background: var(--surface-3);
-  border-color: rgba(148, 163, 184, 0.45);
+  transition:
+    background 120ms,
+    border-color 120ms,
+    transform 80ms;
 }
 .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: rgba(148, 163, 184, 0.45);
 }
 .btn-primary {
   background: rgba(34, 211, 238, 0.16);
@@ -254,7 +300,9 @@ table.data-table tr:last-child td {
   border-bottom: none;
 }
 
-input[type='text'], select, textarea {
+input[type="text"],
+select,
+textarea {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border-strong);
@@ -264,16 +312,19 @@ input[type='text'], select, textarea {
   font-size: 12.5px;
   outline: none;
 }
-input[type='text']:focus, select:focus, textarea:focus {
+input[type="text"]:focus,
+select:focus,
+textarea:focus {
   border-color: var(--stt);
 }
 
-input[type='range'] {
+input[type="range"] {
   accent-color: var(--agent);
 }
 
 @media (max-width: 1020px) {
-  .grid-2, .grid-3 {
+  .grid-2,
+  .grid-3 {
     grid-template-columns: 1fr;
   }
 }

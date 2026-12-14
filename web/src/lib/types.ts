@@ -3,12 +3,7 @@
 export type TabId = 'overview' | 'stt' | 'agent' | 'tts' | 'cact';
 
 export type TurnSource =
-  | 'live'
-  | 'sandbox_pipeline'
-  | 'sandbox_stt'
-  | 'sandbox_agent'
-  | 'sandbox_tts'
-  | 'sample';
+  'live' | 'sandbox_pipeline' | 'sandbox_stt' | 'sandbox_agent' | 'sandbox_tts' | 'sample';
 
 // ── GET /api/ui/state ──────────────────────────────────────────────────────
 

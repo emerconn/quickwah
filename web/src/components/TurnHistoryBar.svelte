@@ -1,27 +1,33 @@
 <script lang="ts">
-  import { fmtMs, fmtTime } from '../lib/format';
-  import type { PipelineTurnRecord, SttPartialEvent } from '../lib/types';
+import { fmtMs, fmtTime } from '../lib/format';
+import type { PipelineTurnRecord, SttPartialEvent } from '../lib/types';
 
-  interface Props {
-    turns: PipelineTurnRecord[];
-    selectedId: string | null;
-    livePartial: SttPartialEvent | null;
-    onSelect: (id: string) => void;
-    onLoadSample: () => void;
+interface Props {
+  turns: PipelineTurnRecord[];
+  selectedId: string | null;
+  livePartial: SttPartialEvent | null;
+  onSelect: (id: string) => void;
+  onLoadSample: () => void;
+}
+
+let { turns, selectedId, livePartial, onSelect, onLoadSample }: Props = $props();
+
+function sourceLabel(src: PipelineTurnRecord['source']): string {
+  switch (src) {
+    case 'live':
+      return 'LIVE';
+    case 'sandbox_pipeline':
+      return 'PIPE';
+    case 'sandbox_stt':
+      return 'STT';
+    case 'sandbox_agent':
+      return 'AGENT';
+    case 'sandbox_tts':
+      return 'TTS';
+    case 'sample':
+      return 'SAMPLE';
   }
-
-  let { turns, selectedId, livePartial, onSelect, onLoadSample }: Props = $props();
-
-  function sourceLabel(src: PipelineTurnRecord['source']): string {
-    switch (src) {
-      case 'live': return 'LIVE';
-      case 'sandbox_pipeline': return 'PIPE';
-      case 'sandbox_stt': return 'STT';
-      case 'sandbox_agent': return 'AGENT';
-      case 'sandbox_tts': return 'TTS';
-      case 'sample': return 'SAMPLE';
-    }
-  }
+}
 </script>
 
 <section class="history-bar" aria-label="Turn history ring buffer">

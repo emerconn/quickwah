@@ -38,8 +38,8 @@ export function fmtMs(ms: number | null | undefined): string {
 
 export function fmtBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return '—';
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 ** 3)).toFixed(2)} GiB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 ** 2)).toFixed(2)} MiB`;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 ** 2).toFixed(2)} MiB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${bytes} B`;
 }
@@ -66,7 +66,12 @@ export function fmtUptime(secs: number): string {
 
 export function fmtTime(tsMs: number): string {
   const d = new Date(tsMs);
-  return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return d.toLocaleTimeString([], {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
 }
 
 // 20-line Inferno/Magma-inspired perceptual colormap LUT (t in [0, 1]) -> [r, g, b]
@@ -113,7 +118,11 @@ export function float32ToPcm16Base64(samples: Float32Array): string {
   return bytesToBase64(new Uint8Array(buf));
 }
 
-export function resampleLinear(input: Float32Array, fromRate: number, toRate: number): Float32Array {
+export function resampleLinear(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number,
+): Float32Array {
   if (fromRate === toRate) return input;
   const ratio = fromRate / toRate;
   const outLen = Math.max(1, Math.round(input.length / ratio));
@@ -134,7 +143,9 @@ export function generateSpeechBandTone(durationSec = 1.6, sampleRate = 16000): F
   const out = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     const t = i / sampleRate;
-    const env = Math.sin(Math.PI * Math.min(1, t / durationSec)) * (0.65 + 0.35 * Math.sin(2 * Math.PI * 3.5 * t));
+    const env =
+      Math.sin(Math.PI * Math.min(1, t / durationSec)) *
+      (0.65 + 0.35 * Math.sin(2 * Math.PI * 3.5 * t));
     const f0 = 145 + 35 * Math.sin(2 * Math.PI * 1.3 * t);
     const sig =
       0.45 * Math.sin(2 * Math.PI * f0 * t) +
@@ -175,7 +186,8 @@ export function createSilentWavBase64(durationSec = 1.2, sampleRate = 24000): st
   for (let i = 0; i < numSamples; i++) {
     const t = i / sampleRate;
     const env = Math.sin(Math.PI * (t / durationSec)) * Math.exp(-t * 1.4);
-    const val = env * (0.28 * Math.sin(2 * Math.PI * 220 * t) + 0.14 * Math.sin(2 * Math.PI * 440 * t));
+    const val =
+      env * (0.28 * Math.sin(2 * Math.PI * 220 * t) + 0.14 * Math.sin(2 * Math.PI * 440 * t));
     v.setInt16(44 + i * 2, Math.round(val * 32767), true);
   }
   return bytesToBase64(new Uint8Array(buf));

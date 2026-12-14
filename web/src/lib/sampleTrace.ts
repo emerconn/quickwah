@@ -8,7 +8,7 @@ function makeSyntheticMel(frames: number, bins: number): number[][] {
     for (let f = 0; f < frames; f++) {
       const t = f / frames;
       const speechMask =
-        (t > 0.08 && t < 0.34) || (t > 0.40 && t < 0.64) || (t > 0.70 && t < 0.91) ? 1.0 : 0.12;
+        (t > 0.08 && t < 0.34) || (t > 0.4 && t < 0.64) || (t > 0.7 && t < 0.91) ? 1.0 : 0.12;
       const formant1 = Math.exp(-((b - (14 + 5 * Math.sin(t * 14))) ** 2) / 28);
       const formant2 = Math.exp(-((b - (34 + 9 * Math.cos(t * 9))) ** 2) / 55) * 0.75;
       const formant3 = Math.exp(-((b - (58 + 4 * Math.sin(t * 19))) ** 2) / 90) * 0.4;
@@ -26,12 +26,11 @@ function makeWavePeaks(len: number, phase = 0): number[] {
   const out: number[] = [];
   for (let i = 0; i < len; i++) {
     const t = i / len;
-    const wordEnv =
-      Math.max(
-        Math.exp(-((t - 0.21) ** 2) / 0.012),
-        Math.exp(-((t - 0.52) ** 2) / 0.014),
-        Math.exp(-((t - 0.80) ** 2) / 0.011),
-      );
+    const wordEnv = Math.max(
+      Math.exp(-((t - 0.21) ** 2) / 0.012),
+      Math.exp(-((t - 0.52) ** 2) / 0.014),
+      Math.exp(-((t - 0.8) ** 2) / 0.011),
+    );
     const v = wordEnv * (0.55 + 0.4 * Math.sin(i * 1.7 + phase)) * (i % 2 === 0 ? 1 : -1);
     out.push(Number(Math.max(-1, Math.min(1, v)).toFixed(3)));
   }
@@ -55,10 +54,7 @@ export function buildSampleWalkthroughTurn(): PipelineTurnRecord {
   const energy = Array.from({ length: 120 }, (_, i) => {
     const t = i / 120;
     const e =
-      Math.max(
-        Math.exp(-((t - 0.22) ** 2) / 0.018),
-        Math.exp(-((t - 0.68) ** 2) / 0.025),
-      ) * 0.88 +
+      Math.max(Math.exp(-((t - 0.22) ** 2) / 0.018), Math.exp(-((t - 0.68) ** 2) / 0.025)) * 0.88 +
       0.06;
     return Number(Math.min(1, e).toFixed(3));
   });
@@ -133,7 +129,10 @@ export function buildSampleWalkthroughTurn(): PipelineTurnRecord {
       reply_text: 'Turned off Kitchen Pendant and set Main Thermostat to 70°F.',
       tool_calls: [
         { name: 'ha_light_turn_off', arguments: { area: 'kitchen', name: 'Kitchen Pendant' } },
-        { name: 'ha_climate_set_temperature', arguments: { name: 'Main Thermostat', temperature: 70 } },
+        {
+          name: 'ha_climate_set_temperature',
+          arguments: { name: 'Main Thermostat', temperature: 70 },
+        },
       ],
       depth,
       max_layers: 20,
@@ -254,7 +253,12 @@ export function buildSampleWalkthroughTurn(): PipelineTurnRecord {
           vocab_size: 8192,
           top_candidates: [
             { token_id: 4208, piece: '"ha_light_turn_off"', raw_prob: 0.884, allowed: true },
-            { token_id: 4215, piece: '"ha_climate_set_temperature"', raw_prob: 0.055, allowed: true },
+            {
+              token_id: 4215,
+              piece: '"ha_climate_set_temperature"',
+              raw_prob: 0.055,
+              allowed: true,
+            },
             { token_id: 4209, piece: '"HassTurnOff"', raw_prob: 0.036, allowed: false },
             { token_id: 4210, piece: '"ha_light_set"', raw_prob: 0.018, allowed: false },
             { token_id: 112, piece: '"light"', raw_prob: 0.004, allowed: false },
@@ -301,9 +305,19 @@ export function buildSampleWalkthroughTurn(): PipelineTurnRecord {
           allowed_vocab_count: 412,
           vocab_size: 8192,
           top_candidates: [
-            { token_id: 5301, piece: ',"name":"Kitchen Pendant"}}', raw_prob: 0.842, allowed: true },
+            {
+              token_id: 5301,
+              piece: ',"name":"Kitchen Pendant"}}',
+              raw_prob: 0.842,
+              allowed: true,
+            },
             { token_id: 5302, piece: ',"name":"pendant lights"}}', raw_prob: 0.071, allowed: true },
-            { token_id: 5390, piece: ',"entity":"light.kitchen"}}', raw_prob: 0.046, allowed: false },
+            {
+              token_id: 5390,
+              piece: ',"entity":"light.kitchen"}}',
+              raw_prob: 0.046,
+              allowed: false,
+            },
             { token_id: 44, piece: '}}', raw_prob: 0.025, allowed: true },
             { token_id: 5401, piece: ',"state":"off"}}', raw_prob: 0.011, allowed: false },
           ],
@@ -317,10 +331,25 @@ export function buildSampleWalkthroughTurn(): PipelineTurnRecord {
           allowed_vocab_count: 2,
           vocab_size: 8192,
           top_candidates: [
-            { token_id: 6188, piece: '{"name":"ha_climate_set_temperature",', raw_prob: 0.921, allowed: true },
+            {
+              token_id: 6188,
+              piece: '{"name":"ha_climate_set_temperature",',
+              raw_prob: 0.921,
+              allowed: true,
+            },
             { token_id: 6190, piece: '<|im_end|>', raw_prob: 0.042, allowed: false },
-            { token_id: 6189, piece: '{"name":"ha_climate_set_mode",', raw_prob: 0.019, allowed: false },
-            { token_id: 4208, piece: '{"name":"ha_light_turn_off",', raw_prob: 0.011, allowed: true },
+            {
+              token_id: 6189,
+              piece: '{"name":"ha_climate_set_mode",',
+              raw_prob: 0.019,
+              allowed: false,
+            },
+            {
+              token_id: 4208,
+              piece: '{"name":"ha_light_turn_off",',
+              raw_prob: 0.011,
+              allowed: true,
+            },
             { token_id: 23, piece: '\n', raw_prob: 0.004, allowed: false },
           ],
         },
@@ -360,7 +389,8 @@ export function buildSampleWalkthroughTurn(): PipelineTurnRecord {
     },
     tts: {
       text: 'Turned off Kitchen Pendant and set Main Thermostat to 70°F.',
-      normalized_text: 'Turned off Kitchen Pendant and set Main Thermostat to seventy degrees Fahrenheit.',
+      normalized_text:
+        'Turned off Kitchen Pendant and set Main Thermostat to seventy degrees Fahrenheit.',
       voice: 'Eleanor',
       speed: 1.0,
       sample_rate: 24000,
@@ -467,7 +497,10 @@ export function buildSampleWalkthroughTurn(): PipelineTurnRecord {
 export function buildFallbackCactData(): CactInspectorResponse {
   const codebooks = {
     cq2: [-0.13317214, -0.03990209, 0.04003528, 0.13346045],
-    cq3: [-0.18926136, -0.11788499, -0.06614969, -0.02101346, 0.02210103, 0.06678507, 0.11826207, 0.18982603],
+    cq3: [
+      -0.18926136, -0.11788499, -0.06614969, -0.02101346, 0.02210103, 0.06678507, 0.11826207,
+      0.18982603,
+    ],
     cq4: [
       -0.23953155, -0.18070605, -0.14095794, -0.10901255, -0.08151297, -0.05652765, -0.03293915,
       -0.01011611, 0.0127108, 0.03570792, 0.05945826, 0.08497702, 0.11274162, 0.14469692, 0.184239,
@@ -484,26 +517,140 @@ export function buildFallbackCactData(): CactInspectorResponse {
       codebook_len: 28,
       codebooks,
       header_fields: [
-        { word: 0, offset: 0, name: 'tag', field_type: 'u32', value: '0x05E12A84', notes: 'Needle 3 container magic' },
-        { word: 1, offset: 4, name: 'num_tensors', field_type: 'u32', value: '581', notes: 'Nameless positional directory' },
-        { word: 4, offset: 16, name: 'kv_bits', field_type: 'u32', value: '8', notes: 'Symmetric int8 KV cache' },
-        { word: 5, offset: 20, name: 'vocab', field_type: 'u32', value: '8192', notes: 'Tied CQ4 embedding vocab' },
-        { word: 7, offset: 28, name: 'd_model', field_type: 'u32', value: '768', notes: '6 × group_size(128)' },
-        { word: 8, offset: 32, name: 'num_heads / kv', field_type: 'u32', value: '12 / 2', notes: 'GQA 6:1 ratio' },
-        { word: 10, offset: 40, name: 'num_layers', field_type: 'u32', value: '20', notes: 'Sliceable 2..=20 ladder' },
-        { word: 14, offset: 56, name: 'hada_n', field_type: 'u32', value: '1024', notes: 'Walsh-Hadamard block size' },
-        { word: 15, offset: 60, name: 'mhc_lanes', field_type: 'u32', value: '4', notes: '4-lane mHC residual routing' },
-        { word: 16, offset: 64, name: 'sliding_window', field_type: 'u32', value: '1024', notes: 'Local attention window' },
-        { word: 17, offset: 68, name: 'global_mask_lo', field_type: 'u32', value: '0x00084210', notes: 'Global layers 4, 9, 14, 19' },
-        { word: 48, offset: 192, name: 'rope_theta', field_type: 'f32', value: '100000.0', notes: 'RoPE base frequency' },
+        {
+          word: 0,
+          offset: 0,
+          name: 'tag',
+          field_type: 'u32',
+          value: '0x05E12A84',
+          notes: 'Needle 3 container magic',
+        },
+        {
+          word: 1,
+          offset: 4,
+          name: 'num_tensors',
+          field_type: 'u32',
+          value: '581',
+          notes: 'Nameless positional directory',
+        },
+        {
+          word: 4,
+          offset: 16,
+          name: 'kv_bits',
+          field_type: 'u32',
+          value: '8',
+          notes: 'Symmetric int8 KV cache',
+        },
+        {
+          word: 5,
+          offset: 20,
+          name: 'vocab',
+          field_type: 'u32',
+          value: '8192',
+          notes: 'Tied CQ4 embedding vocab',
+        },
+        {
+          word: 7,
+          offset: 28,
+          name: 'd_model',
+          field_type: 'u32',
+          value: '768',
+          notes: '6 × group_size(128)',
+        },
+        {
+          word: 8,
+          offset: 32,
+          name: 'num_heads / kv',
+          field_type: 'u32',
+          value: '12 / 2',
+          notes: 'GQA 6:1 ratio',
+        },
+        {
+          word: 10,
+          offset: 40,
+          name: 'num_layers',
+          field_type: 'u32',
+          value: '20',
+          notes: 'Sliceable 2..=20 ladder',
+        },
+        {
+          word: 14,
+          offset: 56,
+          name: 'hada_n',
+          field_type: 'u32',
+          value: '1024',
+          notes: 'Walsh-Hadamard block size',
+        },
+        {
+          word: 15,
+          offset: 60,
+          name: 'mhc_lanes',
+          field_type: 'u32',
+          value: '4',
+          notes: '4-lane mHC residual routing',
+        },
+        {
+          word: 16,
+          offset: 64,
+          name: 'sliding_window',
+          field_type: 'u32',
+          value: '1024',
+          notes: 'Local attention window',
+        },
+        {
+          word: 17,
+          offset: 68,
+          name: 'global_mask_lo',
+          field_type: 'u32',
+          value: '0x00084210',
+          notes: 'Global layers 4, 9, 14, 19',
+        },
+        {
+          word: 48,
+          offset: 192,
+          name: 'rope_theta',
+          field_type: 'f32',
+          value: '100000.0',
+          notes: 'RoPE base frequency',
+        },
       ],
       categories: [
-        { name: 'Engram Tables (5 sites)', count: 20, bytes: 20_398_080, share_pct: 57.7, quant_note: 'CQ2 hash slots' },
-        { name: '20 Decoder Blocks', count: 540, bytes: 10_749_440, share_pct: 30.4, quant_note: '~525 KiB/block CQ2' },
-        { name: 'Tied Embedding [8192,768]', count: 1, bytes: 3_244_032, share_pct: 9.2, quant_note: 'CQ4 group=128' },
+        {
+          name: 'Engram Tables (5 sites)',
+          count: 20,
+          bytes: 20_398_080,
+          share_pct: 57.7,
+          quant_note: 'CQ2 hash slots',
+        },
+        {
+          name: '20 Decoder Blocks',
+          count: 540,
+          bytes: 10_749_440,
+          share_pct: 30.4,
+          quant_note: '~525 KiB/block CQ2',
+        },
+        {
+          name: 'Tied Embedding [8192,768]',
+          count: 1,
+          bytes: 3_244_032,
+          share_pct: 9.2,
+          quant_note: 'CQ4 group=128',
+        },
         { name: 'mHC 4-Lane Routing', count: 9, bytes: 761_536, share_pct: 2.2, quant_note: 'CQ4' },
-        { name: 'Hadamard + Confidence + Tok', count: 11, bytes: 156_372, share_pct: 0.4, quant_note: 'FP16/RAW' },
-        { name: 'Header + Codebooks + Dir', count: 0, bytes: 25_920, share_pct: 0.1, quant_note: '196B + 112B + 25.5KB' },
+        {
+          name: 'Hadamard + Confidence + Tok',
+          count: 11,
+          bytes: 156_372,
+          share_pct: 0.4,
+          quant_note: 'FP16/RAW',
+        },
+        {
+          name: 'Header + Codebooks + Dir',
+          count: 0,
+          bytes: 25_920,
+          share_pct: 0.1,
+          quant_note: '196B + 112B + 25.5KB',
+        },
       ],
       architecture: {
         d_model: 768,
@@ -536,24 +683,130 @@ export function buildFallbackCactData(): CactInspectorResponse {
       codebook_len: 28,
       codebooks,
       header_fields: [
-        { word: 0, offset: 0, name: 'tag', field_type: 'u32', value: '0x05E12A84', notes: 'Needle 3 / Whistle magic' },
-        { word: 1, offset: 4, name: 'num_tensors', field_type: 'u32', value: '681', notes: 'Encoder + 8L Decoder + Audio' },
-        { word: 4, offset: 16, name: 'kv_bits', field_type: 'u32', value: '8', notes: 'Symmetric int8 KV cache' },
-        { word: 5, offset: 20, name: 'vocab', field_type: 'u32', value: '8199', notes: '8192 pieces + 7 lang tags' },
-        { word: 7, offset: 28, name: 'd_model', field_type: 'u32', value: '512', notes: '4 × group_size(128)' },
-        { word: 8, offset: 32, name: 'num_heads / kv', field_type: 'u32', value: '8 / 2', notes: 'GQA 4:1 ratio' },
-        { word: 10, offset: 40, name: 'num_layers', field_type: 'u32', value: '8', notes: 'Decoder ladder (2..=8)' },
-        { word: 14, offset: 56, name: 'hada_n', field_type: 'u32', value: '512', notes: 'Monarch Hadamard MLP' },
-        { word: 15, offset: 60, name: 'mhc_lanes', field_type: 'u32', value: '4', notes: '4-lane residual routing' },
-        { word: 48, offset: 192, name: 'rope_theta', field_type: 'f32', value: '100000.0', notes: 'RoPE base frequency' },
+        {
+          word: 0,
+          offset: 0,
+          name: 'tag',
+          field_type: 'u32',
+          value: '0x05E12A84',
+          notes: 'Needle 3 / Whistle magic',
+        },
+        {
+          word: 1,
+          offset: 4,
+          name: 'num_tensors',
+          field_type: 'u32',
+          value: '681',
+          notes: 'Encoder + 8L Decoder + Audio',
+        },
+        {
+          word: 4,
+          offset: 16,
+          name: 'kv_bits',
+          field_type: 'u32',
+          value: '8',
+          notes: 'Symmetric int8 KV cache',
+        },
+        {
+          word: 5,
+          offset: 20,
+          name: 'vocab',
+          field_type: 'u32',
+          value: '8199',
+          notes: '8192 pieces + 7 lang tags',
+        },
+        {
+          word: 7,
+          offset: 28,
+          name: 'd_model',
+          field_type: 'u32',
+          value: '512',
+          notes: '4 × group_size(128)',
+        },
+        {
+          word: 8,
+          offset: 32,
+          name: 'num_heads / kv',
+          field_type: 'u32',
+          value: '8 / 2',
+          notes: 'GQA 4:1 ratio',
+        },
+        {
+          word: 10,
+          offset: 40,
+          name: 'num_layers',
+          field_type: 'u32',
+          value: '8',
+          notes: 'Decoder ladder (2..=8)',
+        },
+        {
+          word: 14,
+          offset: 56,
+          name: 'hada_n',
+          field_type: 'u32',
+          value: '512',
+          notes: 'Monarch Hadamard MLP',
+        },
+        {
+          word: 15,
+          offset: 60,
+          name: 'mhc_lanes',
+          field_type: 'u32',
+          value: '4',
+          notes: '4-lane residual routing',
+        },
+        {
+          word: 48,
+          offset: 192,
+          name: 'rope_theta',
+          field_type: 'f32',
+          value: '100000.0',
+          notes: 'RoPE base frequency',
+        },
       ],
       categories: [
-        { name: 'Engram Tables (2 sites)', count: 8, bytes: 5_439_488, share_pct: 32.1, quant_note: 'CQ2 layers 3,7' },
-        { name: '8 Encoder Blocks + Stem', count: 438, bytes: 4_812_800, share_pct: 28.4, quant_note: '3× stride-2 stem + CQ2' },
-        { name: '8 Decoder Blocks', count: 216, bytes: 3_768_320, share_pct: 22.3, quant_note: 'CQ2 GQA + Hadamard' },
-        { name: 'Tied Embedding [8199,512]', count: 1, bytes: 2_162_688, share_pct: 12.8, quant_note: 'CQ4 group=128' },
-        { name: 'mHC + Manifest + Tokenizer', count: 18, bytes: 705_839, share_pct: 4.2, quant_note: 'CQ4/FP32/RAW' },
-        { name: 'Header + Codebooks + Dir', count: 0, bytes: 30_272, share_pct: 0.2, quant_note: '196B + 112B + 29.9KB' },
+        {
+          name: 'Engram Tables (2 sites)',
+          count: 8,
+          bytes: 5_439_488,
+          share_pct: 32.1,
+          quant_note: 'CQ2 layers 3,7',
+        },
+        {
+          name: '8 Encoder Blocks + Stem',
+          count: 438,
+          bytes: 4_812_800,
+          share_pct: 28.4,
+          quant_note: '3× stride-2 stem + CQ2',
+        },
+        {
+          name: '8 Decoder Blocks',
+          count: 216,
+          bytes: 3_768_320,
+          share_pct: 22.3,
+          quant_note: 'CQ2 GQA + Hadamard',
+        },
+        {
+          name: 'Tied Embedding [8199,512]',
+          count: 1,
+          bytes: 2_162_688,
+          share_pct: 12.8,
+          quant_note: 'CQ4 group=128',
+        },
+        {
+          name: 'mHC + Manifest + Tokenizer',
+          count: 18,
+          bytes: 705_839,
+          share_pct: 4.2,
+          quant_note: 'CQ4/FP32/RAW',
+        },
+        {
+          name: 'Header + Codebooks + Dir',
+          count: 0,
+          bytes: 30_272,
+          share_pct: 0.2,
+          quant_note: '196B + 112B + 29.9KB',
+        },
       ],
       architecture: {
         d_model: 512,
