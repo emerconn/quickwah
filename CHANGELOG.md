@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.19.1](https://github.com/emerconn/quickwah/compare/v0.19.0...v0.19.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **ui:** improve X-Ray wire prompt layout, mic guard, and ring buffer controls ([#302](https://github.com/emerconn/quickwah/issues/302)) ([8eb3b57](https://github.com/emerconn/quickwah/commit/8eb3b5751960657e45c9a85a43d711e4cf9ab5c6))
+
+
+### CI
+
+* add TypeScript/Svelte formatting, linting, SAST, and bundle checks ([#299](https://github.com/emerconn/quickwah/issues/299)) ([a2405cb](https://github.com/emerconn/quickwah/commit/a2405cb8e7a93074ab4f6ac273a3970c4b0e77db))
+
+
+### Chores
+
+* **deps:** update cargo dependencies (non-major) ([#301](https://github.com/emerconn/quickwah/issues/301)) ([b431216](https://github.com/emerconn/quickwah/commit/b4312167ba19858283110488c74cdc58dded1029))
+
 ## [0.19.0](https://github.com/emerconn/quickwah/compare/v0.18.0...v0.19.0) (2026-12-14)
 
 
