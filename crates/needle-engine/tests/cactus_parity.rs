@@ -602,6 +602,169 @@ fn enum_word_boundary_off_never_matches_office_and_single_option_snaps() {
 }
 
 #[test]
+fn ungrounded_optional_non_location_enum_is_dropped() {
+    let tools = vec![json!({
+        "name": "set_thermostat",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "temperature": {"type": "number", "minimum": 50, "maximum": 90},
+                "mode": {"type": "string", "enum": ["heat", "cool", "fan only", "off"]}
+            },
+            "required": ["temperature"]
+        }
+    })];
+
+    // Hallucinated optional `mode="cool"` when user only spoke temperature -> dropped.
+    let dropped_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "set_thermostat".to_owned(),
+            arguments: json!({"temperature": 69, "mode": "cool"}),
+        }],
+        &tools,
+        "Set the thermostat to 69 degrees.",
+        None,
+        Some(0.8),
+        Some(0.6),
+        ValidationOptions::default(),
+    );
+    assert_eq!(dropped_turn.function_calls.len(), 1);
+    assert_eq!(
+        dropped_turn.function_calls[0].arguments,
+        json!({"temperature": 69})
+    );
+    assert!(
+        dropped_turn
+            .ungrounded
+            .contains(&"set_thermostat.mode".to_owned())
+    );
+    assert!(
+        dropped_turn
+            .rules_applied
+            .contains(&"drop_ungrounded_optional")
+    );
+
+    // Explicitly spoken `mode="heat"` is preserved.
+    let kept_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "set_thermostat".to_owned(),
+            arguments: json!({"temperature": 69, "mode": "heat"}),
+        }],
+        &tools,
+        "Set the thermostat to heat at 69 degrees.",
+        None,
+        Some(0.8),
+        Some(0.9),
+        ValidationOptions::default(),
+    );
+    assert_eq!(kept_turn.function_calls.len(), 1);
+    assert_eq!(
+        kept_turn.function_calls[0].arguments,
+        json!({"temperature": 69, "mode": "heat"})
+    );
+    assert_eq!(kept_turn.ungrounded, Vec::<String>::new());
+
+    // System `<context>` device names (e.g. "Bedroom Fan", "Cool White Lamp") must NOT ground
+    // unspoken optional action-modifier enums such as `mode="fan only"` or `mode="cool"`.
+    let sys_ctx = "<context>Devices: Bedroom Fan, Cool White Lamp</context>";
+    for hallucinated_mode in ["fan only", "cool"] {
+        let ctx_turn = validate_and_ground_calls(
+            vec![ToolCall {
+                name: "set_thermostat".to_owned(),
+                arguments: json!({"temperature": 69, "mode": hallucinated_mode}),
+            }],
+            &tools,
+            "Set the thermostat to 69 degrees.",
+            Some(sys_ctx),
+            Some(0.85),
+            Some(0.75),
+            ValidationOptions::default(),
+        );
+        assert_eq!(ctx_turn.function_calls.len(), 1);
+        assert_eq!(
+            ctx_turn.function_calls[0].arguments,
+            json!({"temperature": 69}),
+            "system context must not ground unspoken optional mode={hallucinated_mode:?}"
+        );
+        assert!(
+            ctx_turn
+                .ungrounded
+                .contains(&"set_thermostat.mode".to_owned())
+        );
+        assert!(ctx_turn.rules_applied.contains(&"drop_ungrounded_optional"));
+    }
+}
+
+#[test]
+fn required_empty_tool_with_only_ungrounded_optional_arg_is_withheld() {
+    let tools = vec![
+        json!({
+            "name": "get_state",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "domain": {"type": "string", "enum": ["light", "climate", "cover"]}
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "get_time",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }),
+    ];
+
+    // Dropping the only argument on a `required: []` tool withholds the call instead of
+    // emitting an empty `{}` call.
+    let withheld_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "get_state".to_owned(),
+            arguments: json!({"domain": "cover"}),
+        }],
+        &tools,
+        "Is the garage door closed?",
+        None,
+        Some(0.85),
+        Some(0.8),
+        ValidationOptions::default(),
+    );
+    assert_eq!(withheld_turn.function_calls, Vec::<ToolCall>::new());
+    assert_eq!(withheld_turn.suppressed_calls.len(), 1);
+    assert_eq!(withheld_turn.suppressed_calls[0].name, "get_state");
+    assert!(
+        withheld_turn
+            .ungrounded
+            .contains(&"get_state.domain".to_owned())
+    );
+    assert!(
+        withheld_turn
+            .rules_applied
+            .contains(&"withhold_ungrounded_required")
+    );
+
+    // Genuine zero-argument calls (originally `{}`) are preserved.
+    let zero_arg_turn = validate_and_ground_calls(
+        vec![ToolCall {
+            name: "get_time".to_owned(),
+            arguments: json!({}),
+        }],
+        &tools,
+        "What time is it?",
+        None,
+        Some(0.9),
+        Some(0.9),
+        ValidationOptions::default(),
+    );
+    assert_eq!(zero_arg_turn.function_calls.len(), 1);
+    assert_eq!(zero_arg_turn.function_calls[0].arguments, json!({}));
+    assert_eq!(zero_arg_turn.suppressed_calls, Vec::<ToolCall>::new());
+}
+
+#[test]
 fn non_triggered_ungrounded_required_target_and_unknown_room_withheld() {
     let tools = vec![
         json!({

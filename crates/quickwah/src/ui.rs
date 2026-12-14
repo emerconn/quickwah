@@ -2240,7 +2240,11 @@ fn build_sandbox_spoken_reply(trace: &AgentTurnTrace) -> String {
 fn format_tool_call_sentence(name: &str, args: &Value) -> String {
     if let Some(obj) = args.as_object() {
         let area = obj.get("area").and_then(Value::as_str);
-        let target = obj.get("name").and_then(Value::as_str).or(area);
+        let target = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("target").and_then(Value::as_str))
+            .or(area);
         if let Some(target_name) = target {
             if let Some(temp) = obj.get("temperature").and_then(Value::as_f64) {
                 return format!("Dry run: set the {target_name} thermostat to {temp:.0} degrees.");
@@ -2408,17 +2412,32 @@ pub fn demo_smart_home_tools() -> Vec<Value> {
 
 #[allow(clippy::too_many_lines)]
 fn build_compact_smart_home_tools(areas: &[String]) -> Vec<Value> {
-    let area_enum: Vec<Value> = if areas.is_empty() {
-        vec![
-            json!("Kitchen"),
-            json!("Living Room"),
-            json!("Bedroom"),
-            json!("Office"),
-            json!("Garage"),
-        ]
+    const WRITE_PREFIX: &str = r"^(?![\s\S]*\b(and|then|also)\b)(?![\s\S]*\?\s*$)(?!\s*(?:is|are|check|what|what's|whats|how)\b)";
+
+    let area_names: Vec<&str> = if areas.is_empty() {
+        vec!["Kitchen", "Living Room", "Bedroom", "Office", "Garage"]
     } else {
-        areas.iter().take(12).map(|a| json!(a)).collect()
+        areas.iter().take(12).map(String::as_str).collect()
     };
+    let area_enum: Vec<Value> = area_names.iter().map(|a| json!(a)).collect();
+
+    let mut state_targets: Vec<String> = vec![
+        "garage door".to_owned(),
+        "living room blinds".to_owned(),
+        "front door lock".to_owned(),
+        "thermostat".to_owned(),
+        "weather".to_owned(),
+    ];
+    for area in &area_names {
+        if state_targets.len() >= 12 {
+            break;
+        }
+        let lower = area.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !state_targets.iter().any(|existing| existing == &lower) {
+            state_targets.push(lower);
+        }
+    }
+    let state_target_enum: Vec<Value> = state_targets.into_iter().map(Value::String).collect();
 
     vec![
         json!({
@@ -2426,7 +2445,9 @@ fn build_compact_smart_home_tools(areas: &[String]) -> Vec<Value> {
             "function": {
                 "name": "set_lights",
                 "description": "Turn lights on or off, or adjust brightness or color in an area or by light name.",
-                "triggers": ["\\b(lights?|lamps?|pendant|dim|brighten|brightness)\\b"],
+                "triggers": [
+                    format!(r"{WRITE_PREFIX}[\s\S]*\b(lights?|lamps?|pendant|dim|brighten|brightness)\b")
+                ],
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2448,7 +2469,9 @@ fn build_compact_smart_home_tools(areas: &[String]) -> Vec<Value> {
             "function": {
                 "name": "set_thermostat",
                 "description": "Set thermostat target temperature or HVAC mode.",
-                "triggers": ["\\b(thermostat|temperature|degrees|heat|cool|hvac|ac)\\b"],
+                "triggers": [
+                    format!(r"{WRITE_PREFIX}[\s\S]*\b(thermostat|temperature|degrees|heat|cool|hvac|ac)\b")
+                ],
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2465,7 +2488,9 @@ fn build_compact_smart_home_tools(areas: &[String]) -> Vec<Value> {
             "function": {
                 "name": "set_cover",
                 "description": "Open or close doors, blinds, shades, or the garage door.",
-                "triggers": ["\\b(garage|blinds|shades|curtains|cover)\\b"],
+                "triggers": [
+                    format!(r"{WRITE_PREFIX}[\s\S]*\b(open|close|stop|raise|lower)\b[\s\S]*\b(garage|blinds|shades|curtains|cover)\b")
+                ],
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2481,7 +2506,7 @@ fn build_compact_smart_home_tools(areas: &[String]) -> Vec<Value> {
             "function": {
                 "name": "set_lock",
                 "description": "Lock or unlock a smart door lock.",
-                "triggers": ["\\b(lock|unlock|deadbolt)\\b"],
+                "triggers": [format!(r"{WRITE_PREFIX}[\s\S]*\b(lock|unlock|deadbolt)\b")],
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2497,7 +2522,9 @@ fn build_compact_smart_home_tools(areas: &[String]) -> Vec<Value> {
             "function": {
                 "name": "set_switch",
                 "description": "Turn a switch, fan, or appliance on or off.",
-                "triggers": ["\\b(coffee|fan|switch|tv|television)\\b"],
+                "triggers": [
+                    format!(r"{WRITE_PREFIX}[\s\S]*\b(coffee|fan|switch|tv|television)\b")
+                ],
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -2515,19 +2542,20 @@ fn build_compact_smart_home_tools(areas: &[String]) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "get_state",
-                "description": "Check whether a door, light, lock, thermostat, or sensor is currently open, closed, on, or off.",
-                "triggers": ["\\b(is|are|check|status|what is|temperature)\\b"],
+                "description": "Check current device status, temperature, lock state, or weather (e.g. 'is the garage door closed?'). Never use to control devices.",
+                "triggers": [
+                    r"^(?![\s\S]*\b(and|then|also)\b)\s*(?:is|are|check|what's|what is|whats|how)\b"
+                ],
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "area": { "type": "string", "enum": area_enum },
-                        "name": { "type": "string", "maxLength": 40 },
-                        "domain": {
+                        "target": {
                             "type": "string",
-                            "enum": ["light", "climate", "cover", "lock", "switch", "fan", "sensor"]
+                            "description": "The device, room, or weather to check.",
+                            "enum": state_target_enum
                         }
                     },
-                    "required": []
+                    "required": ["target"]
                 }
             }
         }),
@@ -2844,6 +2872,97 @@ mod tests {
                 }
             }
         }
+
+        let get_state = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "get_state")
+            .expect("get_state tool present");
+        let params = &get_state["function"]["parameters"];
+        assert_eq!(params["required"], json!(["target"]));
+        let props = params["properties"].as_object().expect("properties");
+        assert_eq!(props.len(), 1);
+        assert!(props.contains_key("target"));
+        let targets: Vec<&str> = props["target"]["enum"]
+            .as_array()
+            .expect("target enum array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(targets.len() <= 12);
+        assert!(targets.contains(&"garage door"));
+        assert!(targets.contains(&"thermostat"));
+        assert!(targets.contains(&"weather"));
+        assert!(targets.contains(&"kitchen"));
+    }
+
+    #[test]
+    fn demo_smart_home_sandbox_dry_run_real_model() {
+        let model_path = [
+            std::env::var("QUICKWAH_AGENT_TEST_MODEL")
+                .ok()
+                .map(std::path::PathBuf::from),
+            Some(std::path::PathBuf::from("models/needle3.cact")),
+            Some(std::path::PathBuf::from("../../models/needle3.cact")),
+            Some(std::path::PathBuf::from(
+                "/home/emerconn/workspace/gh/emerconn/quickwah/models/needle3.cact",
+            )),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| p.exists());
+
+        let Some(path) = model_path else {
+            return;
+        };
+
+        let model = Arc::new(
+            needle_engine::NeedleModel::from_file(&path)
+                .expect("load needle3.cact for sandbox test"),
+        );
+        let backend = Arc::new(quickwah_agent::NeedleBackend::new(model, 4));
+        let agent = ConversationAgent::new(backend, quickwah_agent::AgentConfig::default());
+        let tools = demo_smart_home_tools();
+        let entities = demo_smart_home_entities();
+
+        let state_trace = agent
+            .run_sandbox_dry_run(
+                "Is the garage door closed?",
+                None,
+                Some(&tools),
+                Some(&entities),
+            )
+            .expect("sandbox dry run for garage door query");
+        assert_eq!(state_trace.tool_calls.len(), 1, "trace: {state_trace:?}");
+        assert_eq!(state_trace.tool_calls[0].name, "get_state");
+        assert_eq!(
+            state_trace.tool_calls[0].arguments,
+            json!({"target": "garage door"})
+        );
+        assert!(
+            state_trace.confidence.grounded,
+            "expected grounded=true, notes={:?}",
+            state_trace.confidence.notes
+        );
+
+        let thermo_trace = agent
+            .run_sandbox_dry_run(
+                "Set the living room thermostat to 71 degrees",
+                None,
+                Some(&tools),
+                Some(&entities),
+            )
+            .expect("sandbox dry run for thermostat command");
+        assert_eq!(thermo_trace.tool_calls.len(), 1, "trace: {thermo_trace:?}");
+        assert_eq!(thermo_trace.tool_calls[0].name, "set_thermostat");
+        assert_eq!(
+            thermo_trace.tool_calls[0].arguments["temperature"],
+            json!(71)
+        );
+        assert!(
+            thermo_trace.tool_calls[0].arguments.get("mode").is_none(),
+            "unspoken optional mode should not be emitted: {:?}",
+            thermo_trace.tool_calls[0].arguments
+        );
     }
 
     #[test]
