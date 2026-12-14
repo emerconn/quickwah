@@ -7,6 +7,7 @@ import enum
 import importlib
 import io
 import json
+import re
 import stat
 import sys
 import tarfile
@@ -1237,6 +1238,57 @@ def test_select_tool_name_strips_colliding_domain_prefixes(monkeypatch: pytest.M
     assert "set_house_mode" in tool_names
     assert "set_thermostat" in tool_names
     assert tool_names.index("set_sensor") < tool_names.index("set_thermostat")
+
+    # SelectOptionTool attaches single-clause triggers so Needle 3 narrows grammar
+    # to `set_sensor` instead of `set_thermostat` on sensor/thermometer utterances.
+    by_name = {t.name: t for t in inst.tools}
+    sensor_triggers = by_name["set_sensor"].triggers
+    assert sensor_triggers
+    for pat in sensor_triggers:
+        assert re.compile(pat, re.IGNORECASE) is not None
+    assert any(
+        re.search(p, "Set the thermostat sensor to bedroom.", re.IGNORECASE)
+        for p in sensor_triggers
+    )
+    assert any(
+        re.search(p, "Set the thermostat sensor to the living room.", re.IGNORECASE)
+        for p in sensor_triggers
+    )
+    assert any(re.search(p, "Use the bedroom thermometer.", re.IGNORECASE) for p in sensor_triggers)
+    assert not any(
+        re.search(p, "What's the temperature in the bedroom?", re.IGNORECASE)
+        for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "Is the bedroom sensor online?", re.IGNORECASE) for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "What room is the thermostat sensor using?", re.IGNORECASE)
+        for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "What does the bedroom sensor say?", re.IGNORECASE) for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "Which sensor is in the bedroom?", re.IGNORECASE) for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "Check the bedroom sensor.", re.IGNORECASE) for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "The bedroom thermometer is offline?", re.IGNORECASE) for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "Set the thermostat to 68 degrees.", re.IGNORECASE) for p in sensor_triggers
+    )
+    assert not any(
+        re.search(p, "Set thermostat sensor to bedroom and turn off the lights.", re.IGNORECASE)
+        for p in sensor_triggers
+    )
+    mode_triggers = by_name["set_house_mode"].triggers
+    assert mode_triggers
+    assert any(re.search(p, "Set house mode to away.", re.IGNORECASE) for p in mode_triggers)
+    assert not any(re.search(p, "What is the house mode?", re.IGNORECASE) for p in mode_triggers)
 
 
 def test_set_thermostat_rejects_out_of_range_temperature(monkeypatch: pytest.MonkeyPatch) -> None:

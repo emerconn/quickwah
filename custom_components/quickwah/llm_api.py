@@ -1245,6 +1245,53 @@ class ControlVacuumTool(llm.Tool):
         return _speech(f"Sent {phrase} to its dock.")
 
 
+def _build_select_triggers(
+    tool_name: str,
+    labels: dict[str, str],
+    options: list[str],
+) -> tuple[str, ...]:
+    """Build single-clause trigger regexes from a select helper's labels and options."""
+    target_terms: list[str] = []
+    for label in labels.values():
+        cleaned = label.strip().lower()
+        if cleaned and cleaned not in target_terms:
+            target_terms.append(cleaned)
+
+    suffix = ""
+    if tool_name.startswith("set_"):
+        suffix = tool_name[len("set_") :].replace("_", " ").strip().lower()
+    elif tool_name.startswith("select_"):
+        suffix = tool_name[len("select_") :].replace("_", " ").strip().lower()
+    if suffix and suffix != "option" and suffix not in target_terms:
+        target_terms.append(suffix)
+
+    has_thermo_label = any("thermostat" in t or "temp" in t for t in target_terms)
+    has_sensor_term = any("sensor" in t for t in target_terms)
+    if has_thermo_label and has_sensor_term and "thermometer" not in target_terms:
+        target_terms.append("thermometer")
+
+    option_terms: list[str] = []
+    for opt in options[:MAX_ENUM_ITEMS]:
+        cleaned = opt.strip().lower()
+        if cleaned and cleaned not in option_terms:
+            option_terms.append(cleaned)
+
+    if not target_terms or not option_terms:
+        return ()
+
+    escaped_targets = "|".join(re.escape(t) for t in target_terms)
+    escaped_options = "|".join(re.escape(o) for o in option_terms)
+    prefix = (
+        r"^(?![\s\S]*\b(and|then|also)\b)"
+        r"(?![\s\S]*\?\s*$)"
+        r"(?!\s*(?:is|are|what|what's|whats|which|where|when|why|who|how|does|do|did|can|check)\b)"
+    )
+    return (
+        rf"{prefix}[\s\S]*\b({escaped_targets})\b[\s\S]*\b({escaped_options})\b",
+        rf"{prefix}[\s\S]*\b({escaped_options})\b[\s\S]*\b({escaped_targets})\b",
+    )
+
+
 class SelectOptionTool(llm.Tool):
     """Select an option on an exposed select or input_select entity."""
 
@@ -1285,6 +1332,7 @@ class SelectOptionTool(llm.Tool):
             )
             self.parameter_info["target"] = {"description": "The selector entity to update."}
         self.parameters = vol.Schema(schema)
+        self.triggers: tuple[str, ...] = _build_select_triggers(tool_name, labels, options)
 
     async def async_call(
         self,
