@@ -2,6 +2,7 @@
 /docs/book
 /docs/src/changelog.md
 models/*.cact
+uv.lock
 .env
 .env.*
 !.env.example
