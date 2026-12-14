@@ -12,8 +12,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 use whistle_engine::{
-    InferenceWorkspace, KeywordAutomaton, Language, StreamConfig, StreamDelta, StreamSession,
-    TranscribeOptions, Transcript, WhistleError, WhistleModel,
+    InferenceWorkspace, KeywordAutomaton, Language, MAX_DECODER_LAYERS, StreamConfig, StreamDelta,
+    StreamSession, SttPartialUpdate, SttTurnTrace, TranscribeOptions, Transcript, WhistleError,
+    WhistleModel,
 };
 use wyoming::{AsrModel, AsrProgram, Attribution, Info};
 pub use wyoming::{
@@ -295,6 +296,28 @@ fn resample_linear_into(
     (take, truncated)
 }
 
+/// Optional zero-overhead-when-absent observer for live Wyoming STT sessions.
+///
+/// Standalone `quickwah-stt` leaves [`ServerState::trace_observer`] set to `None`,
+/// incurring zero extra allocations or trace capture. The all-in-one `quickwah` binary
+/// attaches an observer backed by its UI capture toggle and live SSE subscriber count.
+pub trait SttTraceObserver: Send + Sync + 'static {
+    /// Returns `true` when detailed X-ray tracing (waveform peaks, log-mel spectrogram,
+    /// final beam hypotheses, and keyword hits) should be captured for the active turn.
+    ///
+    /// When `false`, live STT executes the standard zero-overhead inference path and
+    /// emits only a lightweight summary trace without tensor buffers.
+    fn should_capture_detailed(&self) -> bool {
+        true
+    }
+
+    /// Called when a live streaming session produces a new partial transcript update.
+    fn on_partial(&self, _partial: SttPartialUpdate) {}
+
+    /// Called after a live Wyoming utterance completes and its response has been written.
+    fn on_turn_complete(&self, trace: SttTurnTrace);
+}
+
 /// Active streaming transcription session for a single utterance.
 pub trait StreamingSession: Send + 'static {
     /// Pushes 16 kHz mono `f32` PCM samples and runs any due interim decode passes,
@@ -327,6 +350,21 @@ pub trait StreamingSession: Send + 'static {
 
     /// Finalizes the utterance, decoding any remaining tail audio.
     fn finish(self: Box<Self>) -> std::result::Result<Transcript, WhistleError>;
+
+    /// Finalizes the utterance while capturing an opt-in [`SttTurnTrace`].
+    ///
+    /// Production sessions backed by [`StreamSession`] override this to capture full
+    /// waveform, mel-spectrogram, beam, and keyword traces.
+    fn finish_traced(
+        self: Box<Self>,
+    ) -> std::result::Result<(Transcript, SttTurnTrace), WhistleError> {
+        let started = Instant::now();
+        let transcript = self.finish()?;
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let trace =
+            SttTurnTrace::minimal_from_transcript(&[], &transcript, MAX_DECODER_LAYERS, total_ms);
+        Ok((transcript, trace))
+    }
 }
 
 /// Abstraction over speech-to-text inference so the Wyoming server can be
@@ -338,6 +376,20 @@ pub trait Transcriber: Send + Sync + 'static {
         pcm_16k_f32: &[f32],
         opts: &TranscribeOptions,
     ) -> std::result::Result<Transcript, WhistleError>;
+
+    /// Runs synchronous batch transcription while capturing an opt-in [`SttTurnTrace`].
+    fn transcribe_traced(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+    ) -> std::result::Result<(Transcript, SttTurnTrace), WhistleError> {
+        let started = Instant::now();
+        let transcript = self.transcribe(pcm_16k_f32, opts)?;
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let trace =
+            SttTurnTrace::minimal_from_transcript(pcm_16k_f32, &transcript, opts.layers, total_ms);
+        Ok((transcript, trace))
+    }
 
     /// Starts a streaming transcription session for a single utterance.
     fn start_stream(
@@ -367,6 +419,33 @@ impl WhistleTranscriber {
             model,
             workspaces: Arc::new(Mutex::new(workspaces)),
         }
+    }
+
+    /// Returns the underlying loaded [`WhistleModel`] (e.g. for `.cact` introspection).
+    #[must_use]
+    pub const fn model(&self) -> &Arc<WhistleModel> {
+        &self.model
+    }
+
+    /// Runs synchronous transcription using a pooled workspace while capturing a full
+    /// [`SttTurnTrace`] for X-ray visualization or dry-run sandbox requests.
+    pub fn transcribe_traced(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+    ) -> std::result::Result<(Transcript, SttTurnTrace), WhistleError> {
+        let ws = self.take_workspace();
+        let mut ws_guard = WorkspaceGuard {
+            pool: &self.workspaces,
+            workspace: Some(ws),
+        };
+
+        let ws_ref = ws_guard
+            .workspace
+            .as_mut()
+            .expect("workspace is always present until Drop");
+        self.model
+            .transcribe_pcm_with_trace(pcm_16k_f32, opts, ws_ref)
     }
 
     fn take_workspace(&self) -> InferenceWorkspace {
@@ -467,6 +546,22 @@ impl StreamingSession for WhistleStreamSession {
         guard.push(ws);
         Ok(transcript)
     }
+
+    fn finish_traced(
+        mut self: Box<Self>,
+    ) -> std::result::Result<(Transcript, SttTurnTrace), WhistleError> {
+        let session = self
+            .session
+            .take()
+            .expect("stream session is always present until finish or drop");
+        let (transcript, trace, ws) = session.finish_with_workspace_traced()?;
+        let mut guard = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(ws);
+        Ok((transcript, trace))
+    }
 }
 
 impl Transcriber for WhistleTranscriber {
@@ -486,6 +581,14 @@ impl Transcriber for WhistleTranscriber {
             .as_mut()
             .expect("workspace is always present until Drop");
         self.model.transcribe(pcm_16k_f32, opts, ws_ref)
+    }
+
+    fn transcribe_traced(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+    ) -> std::result::Result<(Transcript, SttTurnTrace), WhistleError> {
+        Self::transcribe_traced(self, pcm_16k_f32, opts)
     }
 
     fn start_stream(
@@ -534,6 +637,8 @@ pub struct ServerState<T: Transcriber> {
     pub semaphore: Arc<Semaphore>,
     /// Transcript streaming settings.
     pub streaming: ServerStreamConfig,
+    /// Optional live STT X-ray trace observer (`None` for standalone `quickwah-stt`).
+    pub trace_observer: Option<Arc<dyn SttTraceObserver>>,
 }
 
 impl<T: Transcriber> ServerState<T> {
@@ -554,6 +659,7 @@ impl<T: Transcriber> ServerState<T> {
             keywords,
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             streaming: ServerStreamConfig::default(),
+            trace_observer: None,
         }
     }
 
@@ -561,6 +667,13 @@ impl<T: Transcriber> ServerState<T> {
     #[must_use]
     pub const fn with_streaming(mut self, streaming: ServerStreamConfig) -> Self {
         self.streaming = streaming;
+        self
+    }
+
+    /// Attaches an optional live STT trace observer.
+    #[must_use]
+    pub fn with_trace_observer(mut self, observer: Arc<dyn SttTraceObserver>) -> Self {
+        self.trace_observer = Some(observer);
         self
     }
 
@@ -677,6 +790,8 @@ struct ActiveStream {
     has_run_pass: bool,
     started_emitted: bool,
     last_emitted_text: String,
+    last_observed_partial: String,
+    partials: Vec<SttPartialUpdate>,
     language: Option<Language>,
     context: Option<Value>,
     truncated_warned: bool,
@@ -711,6 +826,8 @@ impl ActiveStream {
             has_run_pass: false,
             started_emitted: false,
             last_emitted_text: String::new(),
+            last_observed_partial: String::new(),
+            partials: Vec::new(),
             language: effective_language,
             context,
             truncated_warned: false,
@@ -850,6 +967,7 @@ impl ActiveStream {
     async fn handle_interim_result<W: AsyncWrite + Unpin>(
         &mut self,
         result: std::result::Result<InterimOutput, tokio::task::JoinError>,
+        observer: Option<&Arc<dyn SttTraceObserver>>,
         writer: &mut W,
     ) -> Result<()> {
         self.in_flight = None;
@@ -888,6 +1006,18 @@ impl ActiveStream {
         for delta in deltas {
             if let Some(lang) = delta.language {
                 self.language = Some(lang);
+            }
+            if let Some(obs) = observer {
+                let partial_text = delta.full_text();
+                if !partial_text.is_empty() && partial_text != self.last_observed_partial {
+                    let update = SttPartialUpdate {
+                        text: partial_text.clone(),
+                        at_ms: self.audio_started_at.elapsed().as_millis() as u64,
+                    };
+                    self.partials.push(update.clone());
+                    obs.on_partial(update);
+                    self.last_observed_partial = partial_text;
+                }
             }
             if delta.confirmed_text.is_empty() || delta.confirmed_text == self.last_emitted_text {
                 continue;
@@ -955,6 +1085,39 @@ impl ActiveStream {
         self.interim_upgrade.store(false, Ordering::Relaxed);
     }
 
+    async fn run_finish_session<T: Transcriber>(
+        session: Box<dyn StreamingSession>,
+        tail: Vec<f32>,
+        capture_detailed: bool,
+        state: &ServerState<T>,
+    ) -> Result<std::result::Result<(Transcript, Option<SttTurnTrace>), WhistleError>> {
+        if !capture_detailed && tail.is_empty() && session.is_final_ready() {
+            debug!("reusing upgraded final pass directly without re-running inference");
+            return Ok(session.finish().map(|t| (t, None)));
+        }
+        let permit = state
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .context("inference semaphore closed")?;
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut session = session;
+            if !tail.is_empty() {
+                session.buffer_pcm_f32(&tail);
+            }
+            if capture_detailed {
+                session.finish_traced().map(|(t, tr)| (t, Some(tr)))
+            } else {
+                session.finish().map(|t| (t, None))
+            }
+        })
+        .await
+        .context("streaming finish task panicked")
+    }
+
     async fn finish<T: Transcriber, W: AsyncWrite + Unpin>(
         mut self,
         state: &ServerState<T>,
@@ -962,7 +1125,11 @@ impl ActiveStream {
     ) -> Result<()> {
         self.settle_in_flight().await;
 
-        let (final_text, final_lang) = if self.total_samples < MIN_AUDIO_SAMPLES
+        let observer = state.trace_observer.as_ref();
+        let capture_detailed = observer.is_some_and(|obs| obs.should_capture_detailed());
+        let finish_started = Instant::now();
+
+        let (final_text, final_lang, completed_trace) = if self.total_samples < MIN_AUDIO_SAMPLES
             && !self.has_run_pass
         {
             debug!(
@@ -971,33 +1138,11 @@ impl ActiveStream {
                 "streaming audio shorter than 100ms; returning empty transcript"
             );
             drop(self.session.take());
-            (String::new(), self.language)
-        } else if let Some(mut session) = self.session.take() {
+            (String::new(), self.language, None)
+        } else if let Some(session) = self.session.take() {
             let tail = std::mem::take(&mut self.pending_pcm);
-            let result = if tail.is_empty() && session.is_final_ready() {
-                debug!("reusing upgraded final pass directly without re-running inference");
-                session.finish()
-            } else {
-                let permit = state
-                    .semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .context("inference semaphore closed")?;
-
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    if !tail.is_empty() {
-                        session.buffer_pcm_f32(&tail);
-                    }
-                    session.finish()
-                })
-                .await
-                .context("streaming finish task panicked")?
-            };
-
-            match result {
-                Ok(transcript) => {
+            match Self::run_finish_session(session, tail, capture_detailed, state).await? {
+                Ok((transcript, maybe_trace)) => {
                     let lang = if transcript.text.is_empty() {
                         self.language
                     } else {
@@ -1006,7 +1151,7 @@ impl ActiveStream {
                     let text = if lang == Some(Language::En) {
                         crate::text_norm::normalize_english_numbers(&transcript.text)
                     } else {
-                        transcript.text
+                        transcript.text.clone()
                     };
                     info!(
                         language = ?lang,
@@ -1014,15 +1159,27 @@ impl ActiveStream {
                         text = %text,
                         "completed streaming transcription"
                     );
-                    (text, lang)
+                    let turn_trace = observer.map(|_| {
+                        finalize_observed_trace(
+                            maybe_trace,
+                            &transcript,
+                            &text,
+                            lang,
+                            state.layers,
+                            self.total_samples,
+                            finish_started.elapsed().as_secs_f64() * 1000.0,
+                            std::mem::take(&mut self.partials),
+                        )
+                    });
+                    (text, lang, turn_trace)
                 }
                 Err(err) => {
                     warn!(error = %err, "streaming finalization failed; returning empty transcript");
-                    (String::new(), self.language)
+                    (String::new(), self.language, None)
                 }
             }
         } else {
-            (String::new(), self.language)
+            (String::new(), self.language, None)
         };
 
         let lang_code = final_lang.map(Language::code);
@@ -1039,6 +1196,10 @@ impl ActiveStream {
         )
         .await?;
         write_event(writer, &build_transcript_stop_event()).await?;
+
+        if let (Some(obs), Some(trace)) = (observer, completed_trace) {
+            obs.on_turn_complete(trace);
+        }
         Ok(())
     }
 
@@ -1281,13 +1442,16 @@ impl ConnectionSession {
                     .await?;
             }
         } else {
-            let (text, lang) =
+            let (text, lang, completed_trace) =
                 transcribe_utterance(state, &raw_audio, fmt, effective_language).await?;
             write_event(
                 writer,
                 &build_transcript_event(&text, lang.map(Language::code), context.as_ref()),
             )
             .await?;
+            if let (Some(obs), Some(trace)) = (state.trace_observer.as_ref(), completed_trace) {
+                obs.on_turn_complete(trace);
+            }
         }
         Ok(())
     }
@@ -1342,7 +1506,9 @@ pub async fn handle_connection<T: Transcriber>(
                 biased;
                 res = handle => {
                     if let Some(active) = conn.active_stream.as_mut() {
-                        active.handle_interim_result(res, &mut writer).await?;
+                        active
+                            .handle_interim_result(res, state.trace_observer.as_ref(), &mut writer)
+                            .await?;
                     }
                     if drain_queued_events(&mut ev_rx, Some(&recycle_tx), &mut conn, &state, &mut writer).await? {
                         break;
@@ -1385,17 +1551,47 @@ pub async fn handle_connection<T: Transcriber>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_observed_trace(
+    maybe_trace: Option<SttTurnTrace>,
+    transcript: &Transcript,
+    normalized_text: &str,
+    lang: Option<Language>,
+    layers: usize,
+    total_samples: usize,
+    elapsed_ms: f64,
+    partials: Vec<SttPartialUpdate>,
+) -> SttTurnTrace {
+    let mut tr = maybe_trace.unwrap_or_else(|| {
+        SttTurnTrace::minimal_from_transcript(&[], transcript, layers, elapsed_ms)
+    });
+    normalized_text.clone_into(&mut tr.transcript);
+    if let Some(l) = lang {
+        l.code().clone_into(&mut tr.language);
+    }
+    if tr.audio_duration_ms <= 0.0 && total_samples > 0 {
+        tr.audio_duration_ms = whistle_engine::trace::audio_duration_ms(total_samples);
+        tr.rtf = if tr.audio_duration_ms > 0.0 {
+            tr.total_ms / tr.audio_duration_ms
+        } else {
+            0.0
+        };
+    }
+    tr.partials = partials;
+    tr
+}
+
 async fn transcribe_utterance<T: Transcriber>(
     state: &ServerState<T>,
     raw_audio: &[u8],
     fmt: AudioFormat,
     effective_language: Option<Language>,
-) -> Result<(String, Option<Language>)> {
+) -> Result<(String, Option<Language>, Option<SttTurnTrace>)> {
     let pcm = match normalize_pcm(raw_audio, fmt.rate, fmt.width, fmt.channels) {
         Ok(samples) => samples,
         Err(err) => {
             warn!(error = %err, "failed to normalize incoming PCM audio");
-            return Ok((String::new(), effective_language));
+            return Ok((String::new(), effective_language, None));
         }
     };
 
@@ -1405,10 +1601,14 @@ async fn transcribe_utterance<T: Transcriber>(
             min_samples = MIN_AUDIO_SAMPLES,
             "audio shorter than 100ms; returning empty transcript"
         );
-        return Ok((String::new(), effective_language));
+        return Ok((String::new(), effective_language, None));
     }
 
     let opts = state.build_transcribe_options(effective_language);
+    let observer = state.trace_observer.as_ref();
+    let capture_detailed = observer.is_some_and(|obs| obs.should_capture_detailed());
+    let pcm_len = pcm.len();
+    let started = Instant::now();
 
     let permit = state
         .semaphore
@@ -1418,15 +1618,22 @@ async fn transcribe_utterance<T: Transcriber>(
         .context("inference semaphore closed")?;
     let transcriber = Arc::clone(&state.transcriber);
 
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        transcriber.transcribe(&pcm, &opts)
-    })
-    .await
-    .context("inference task panicked")?;
+    let result: std::result::Result<(Transcript, Option<SttTurnTrace>), WhistleError> =
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if capture_detailed {
+                transcriber
+                    .transcribe_traced(&pcm, &opts)
+                    .map(|(t, tr)| (t, Some(tr)))
+            } else {
+                transcriber.transcribe(&pcm, &opts).map(|t| (t, None))
+            }
+        })
+        .await
+        .context("inference task panicked")?;
 
     match result {
-        Ok(transcript) => {
+        Ok((transcript, maybe_trace)) => {
             let lang = if transcript.text.is_empty() {
                 effective_language
             } else {
@@ -1435,7 +1642,7 @@ async fn transcribe_utterance<T: Transcriber>(
             let text = if lang == Some(Language::En) {
                 crate::text_norm::normalize_english_numbers(&transcript.text)
             } else {
-                transcript.text
+                transcript.text.clone()
             };
             info!(
                 language = ?lang,
@@ -1443,11 +1650,23 @@ async fn transcribe_utterance<T: Transcriber>(
                 text = %text,
                 "completed transcription"
             );
-            Ok((text, lang))
+            let turn_trace = observer.map(|_| {
+                finalize_observed_trace(
+                    maybe_trace,
+                    &transcript,
+                    &text,
+                    lang,
+                    state.layers,
+                    pcm_len,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    Vec::new(),
+                )
+            });
+            Ok((text, lang, turn_trace))
         }
         Err(err) => {
             warn!(error = %err, "transcription failed; returning empty transcript");
-            Ok((String::new(), effective_language))
+            Ok((String::new(), effective_language, None))
         }
     }
 }

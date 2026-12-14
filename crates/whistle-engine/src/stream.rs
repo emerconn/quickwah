@@ -15,6 +15,7 @@ use crate::audio;
 use crate::beam;
 use crate::decoder;
 use crate::encoder;
+use crate::trace::{self, SttTurnTrace};
 use crate::{
     InferenceWorkspace, Language, MAX_DECODER_LAYERS, MIN_DECODER_LAYERS, Result,
     TranscribeOptions, Transcript, WhistleError, WhistleModel,
@@ -669,6 +670,104 @@ impl StreamSession {
             },
             self.ws,
         ))
+    }
+
+    /// Finalizes the stream like [`Self::finish_with_workspace`] while also capturing an
+    /// opt-in [`SttTurnTrace`] for X-ray visualization.
+    ///
+    /// Intended for callers that explicitly requested detailed tracing; standard
+    /// [`Self::finish_with_workspace`] performs zero trace work.
+    pub fn finish_with_workspace_traced(
+        mut self,
+    ) -> Result<(Transcript, SttTurnTrace, InferenceWorkspace)> {
+        self.flush_overflow_into_window(None, None)?;
+
+        if self.total_samples_pushed < MIN_FINISH_AUDIO_SAMPLES as u64 {
+            let language = self
+                .detected_language
+                .or(self.opts.language)
+                .unwrap_or(Language::En);
+            let transcript = Transcript {
+                text: String::new(),
+                language,
+                tokens: Vec::new(),
+            };
+            let mut turn_trace = SttTurnTrace::minimal_from_transcript(
+                &self.window_buf,
+                &transcript,
+                self.opts.layers,
+                0.0,
+            );
+            turn_trace.waveform_peaks =
+                trace::compute_waveform_peaks(&self.window_buf, trace::MAX_WAVEFORM_PEAK_BINS);
+            return Ok((transcript, turn_trace, self.ws));
+        }
+
+        if self.has_rolled && self.window_buf.len() < MIN_FINISH_AUDIO_SAMPLES {
+            let text = self.agreement.rolled_text;
+            let language = self
+                .detected_language
+                .or(self.opts.language)
+                .unwrap_or(Language::En);
+            let tokens = if text.is_empty() {
+                Vec::new()
+            } else {
+                self.model.cact().tokenizer.encode(&text)
+            };
+            let transcript = Transcript {
+                text,
+                language,
+                tokens,
+            };
+            let mut turn_trace = SttTurnTrace::minimal_from_transcript(
+                &self.window_buf,
+                &transcript,
+                self.opts.layers,
+                0.0,
+            );
+            turn_trace.audio_duration_ms =
+                trace::audio_duration_ms(self.total_samples_pushed as usize);
+            turn_trace.waveform_peaks =
+                trace::compute_waveform_peaks(&self.window_buf, trace::MAX_WAVEFORM_PEAK_BINS);
+            return Ok((transcript, turn_trace, self.ws));
+        }
+
+        let (mut transcript, mut turn_trace) =
+            self.model
+                .transcribe_pcm_with_trace(&self.window_buf, &self.opts, &mut self.ws)?;
+
+        if !transcript.text.trim().is_empty() && self.detected_language.is_none() {
+            self.detected_language = Some(transcript.language);
+            self.opts.language = Some(transcript.language);
+        }
+
+        let language = self
+            .detected_language
+            .or(self.opts.language)
+            .unwrap_or(Language::En);
+        transcript.language = language;
+        language.code().clone_into(&mut turn_trace.language);
+
+        if self.has_rolled {
+            let text = self.agreement.stitch_final_window(&transcript.text);
+            let tokens = if text.is_empty() {
+                Vec::new()
+            } else {
+                self.model.cact().tokenizer.encode(&text)
+            };
+            transcript.text.clone_from(&text);
+            transcript.tokens = tokens;
+            turn_trace.transcript = text;
+            turn_trace.audio_duration_ms =
+                trace::audio_duration_ms(self.total_samples_pushed as usize);
+            turn_trace.rtf = if turn_trace.audio_duration_ms > 0.0 {
+                turn_trace.total_ms / turn_trace.audio_duration_ms
+            } else {
+                0.0
+            };
+        }
+
+        Ok((transcript, turn_trace, self.ws))
     }
 
     fn resolve_final_window(&mut self) -> Result<(String, Vec<u32>)> {

@@ -412,3 +412,84 @@ fn smart_home_commands_wer_regression() {
         "mean WER regression across smart-home commands: {mean_wer:.3}"
     );
 }
+
+#[test]
+fn transcribe_pcm_with_trace_and_cact_info_parity() {
+    let root = repo_root();
+    let Some(model_path) = resolve_whistle_model_path(&root) else {
+        eprintln!("skipping: whistle.cact not present");
+        return;
+    };
+    let wav_path = root.join("tests/fixtures/stt_commands/kitchen_lights_off.wav");
+    if !wav_path.is_file() {
+        eprintln!("skipping: {} not present", wav_path.display());
+        return;
+    }
+
+    let model = WhistleModel::from_file(&model_path).expect("load whistle.cact");
+    let info = model.cact_info();
+    assert_eq!(info.magic_tag, "0x05E12A84");
+    assert_eq!(info.num_tensors, 681);
+    assert!(info.file_bytes > 10_000_000);
+    assert_eq!(info.mhc_lanes, 4);
+    assert_eq!(info.hada_n, 512);
+    assert_eq!(info.kv_bits, 8);
+    assert_eq!(info.codebooks.cq2.len(), 4);
+    assert_eq!(info.codebooks.cq3.len(), 8);
+    assert_eq!(info.codebooks.cq4.len(), 16);
+    let total_cat_tensors: usize = info.categories.iter().map(|c| c.tensor_count).sum();
+    assert_eq!(total_cat_tensors, info.num_tensors);
+    assert_eq!(
+        info.categories.iter().map(|c| c.bytes).sum::<usize>(),
+        info.tensor_payload_bytes
+    );
+
+    let kw = Arc::new(model.compile_keywords(&[
+        "kitchen".to_owned(),
+        "living room".to_owned(),
+        "lights".to_owned(),
+    ]));
+    assert_eq!(kw.keyword_count(), 3);
+    assert_eq!(
+        kw.sample_keywords(2),
+        vec!["kitchen".to_owned(), "living room".to_owned()]
+    );
+
+    let pcm = read_wav_f32(&wav_path);
+    let opts = TranscribeOptions {
+        language: Some(Language::En),
+        layers: 8,
+        keywords: Some(kw),
+    };
+    let mut ws = model.new_workspace();
+    let plain = model.transcribe(&pcm, &opts, &mut ws).expect("plain");
+    let (traced, trace) = model
+        .transcribe_pcm_with_trace(&pcm, &opts, &mut ws)
+        .expect("traced");
+
+    assert_eq!(traced, plain);
+    assert_eq!(trace.transcript, plain.text);
+    assert_eq!(trace.language, "en");
+    assert_eq!(trace.active_layers, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(trace.max_layers, 8);
+    assert!(!trace.is_silence);
+    assert!(trace.audio_duration_ms > 500.0);
+    assert!(trace.total_ms > 0.0);
+    assert!(trace.rtf > 0.0);
+    assert_ne!(trace.waveform_peaks.len(), 0);
+    assert!(trace.waveform_peaks.len() <= 240);
+    assert_eq!(trace.mel_spectrogram.bins, 80);
+    assert!(trace.mel_spectrogram.frames > 0);
+    assert!(trace.mel_spectrogram.frames <= 180);
+    assert!(trace.mel_spectrogram.encoder_frames_80ms > 0);
+    assert_ne!(trace.beams.len(), 0);
+    assert_eq!(trace.beams[0].text, plain.text);
+    assert!(trace.beams[0].keyword_bonus > 0.0);
+    assert_ne!(trace.keyword_hits.len(), 0);
+    assert!(
+        trace
+            .keyword_hits
+            .iter()
+            .any(|h| h.keyword.to_lowercase().contains("kitchen"))
+    );
+}

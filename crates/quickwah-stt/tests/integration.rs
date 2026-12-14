@@ -10,9 +10,10 @@ use arc_swap::ArcSwap;
 use futures_util::{SinkExt, StreamExt};
 use quickwah_stt::ha_keywords::{HaSyncConfig, KeywordCompiler, sync_once};
 use quickwah_stt::wyoming::{
-    ServerState, ServerStreamConfig, StreamingSession, Transcriber, WhistleTranscriber,
-    WyomingEvent, read_event, run_server, write_event,
+    ServerState, ServerStreamConfig, StreamingSession, SttTraceObserver, Transcriber,
+    WhistleTranscriber, WyomingEvent, read_event, run_server, write_event,
 };
+use quickwah_stt::{SttPartialUpdate, SttTurnTrace};
 use serde_json::{Map, Value, json};
 use tokio::io::{BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
@@ -44,6 +45,7 @@ struct MockTranscriber {
     interim_started: Arc<Notify>,
     interim_delay: Duration,
     interim_pass_ms: u64,
+    traced_calls: Arc<AtomicUsize>,
 }
 
 impl MockTranscriber {
@@ -60,6 +62,7 @@ impl MockTranscriber {
             interim_started: Arc::new(Notify::new()),
             interim_delay: Duration::ZERO,
             interim_pass_ms: 5,
+            traced_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -95,6 +98,7 @@ struct MockStreamSession {
     interim_started: Arc<Notify>,
     interim_delay: Duration,
     interim_pass_ms: u64,
+    traced_calls: Arc<AtomicUsize>,
 }
 
 impl Drop for MockStreamSession {
@@ -188,6 +192,16 @@ impl StreamingSession for MockStreamSession {
             tokens: vec![1, 2, 3],
         })
     }
+
+    fn finish_traced(self: Box<Self>) -> Result<(Transcript, SttTurnTrace), WhistleError> {
+        self.traced_calls.fetch_add(1, Ordering::SeqCst);
+        let total_samples = self.total_samples;
+        let transcript = self.finish()?;
+        let mut trace = SttTurnTrace::minimal_from_transcript(&[], &transcript, 8, 12.5);
+        trace.audio_duration_ms = whistle_engine::trace::audio_duration_ms(total_samples);
+        trace.waveform_peaks = vec![0.25, -0.5, 0.75];
+        Ok((transcript, trace))
+    }
 }
 
 impl Transcriber for MockTranscriber {
@@ -208,6 +222,19 @@ impl Transcriber for MockTranscriber {
             language: opts.language.unwrap_or(Language::En),
             tokens: vec![1, 2, 3],
         })
+    }
+
+    fn transcribe_traced(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+    ) -> Result<(Transcript, SttTurnTrace), WhistleError> {
+        self.traced_calls.fetch_add(1, Ordering::SeqCst);
+        let transcript = self.transcribe(pcm_16k_f32, opts)?;
+        let mut trace =
+            SttTurnTrace::minimal_from_transcript(pcm_16k_f32, &transcript, opts.layers, 9.0);
+        trace.waveform_peaks = whistle_engine::trace::compute_waveform_peaks(pcm_16k_f32, 240);
+        Ok((transcript, trace))
     }
 
     fn start_stream(
@@ -231,6 +258,7 @@ impl Transcriber for MockTranscriber {
             interim_started: Arc::clone(&self.interim_started),
             interim_delay: self.interim_delay,
             interim_pass_ms: self.interim_pass_ms,
+            traced_calls: Arc::clone(&self.traced_calls),
         }))
     }
 }
@@ -1600,6 +1628,234 @@ async fn wyoming_tcp_streaming_reuse_encoder_on_silence_real_model_if_present() 
     }
 
     assert_eq!(final_text.as_deref(), Some(expected.text.as_str()));
+
+    drop(reader);
+    drop(writer);
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
+}
+
+struct RecordingTraceObserver {
+    detailed: Arc<AtomicBool>,
+    partials: Mutex<Vec<SttPartialUpdate>>,
+    turns: Mutex<Vec<SttTurnTrace>>,
+}
+
+impl RecordingTraceObserver {
+    fn new(detailed: bool) -> Self {
+        Self {
+            detailed: Arc::new(AtomicBool::new(detailed)),
+            partials: Mutex::new(Vec::new()),
+            turns: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl SttTraceObserver for RecordingTraceObserver {
+    fn should_capture_detailed(&self) -> bool {
+        self.detailed.load(Ordering::Relaxed)
+    }
+
+    fn on_partial(&self, partial: SttPartialUpdate) {
+        self.partials.lock().unwrap().push(partial);
+    }
+
+    fn on_turn_complete(&self, trace: SttTurnTrace) {
+        self.turns.lock().unwrap().push(trace);
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn wyoming_streaming_observer_emits_partials_and_gates_detailed_trace() {
+    let transcriber = Arc::new(
+        MockTranscriber::new("set thermostat to seventy two")
+            .with_stream_steps(vec!["set thermostat"]),
+    );
+    let observer = Arc::new(RecordingTraceObserver::new(true));
+    let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+    let state = Arc::new(
+        ServerState::new(Arc::clone(&transcriber), Some(Language::En), 8, keywords, 1)
+            .with_streaming(ServerStreamConfig {
+                enabled: true,
+                engine: StreamConfig {
+                    min_audio_ms: 50,
+                    step_interval_ms: 250,
+                    ..StreamConfig::default()
+                },
+            })
+            .with_trace_observer(Arc::clone(&observer) as Arc<dyn SttTraceObserver>),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(run_server(listener, state, shutdown_rx));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    // Turn 1: detailed capture enabled -> calls `finish_traced`, emits partial + full trace.
+    let start_data = audio_start_map();
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    send_audio_chunk(&mut writer, &start_data, 1_600).await;
+
+    assert_eq!(
+        read_event(&mut reader).await.unwrap().unwrap().event_type,
+        "transcript-start"
+    );
+    let chunk = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(chunk.event_type, "transcript-chunk");
+    assert_eq!(chunk.data["text"], "set thermostat");
+
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+    let final_ev = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(final_ev.event_type, "transcript");
+    assert_eq!(final_ev.data["text"], "set thermostat to 72");
+    assert_eq!(
+        read_event(&mut reader).await.unwrap().unwrap().event_type,
+        "transcript-stop"
+    );
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(transcriber.traced_calls.load(Ordering::SeqCst), 1);
+    {
+        let partials = observer.partials.lock().unwrap();
+        assert_eq!(partials.len(), 1);
+        assert_eq!(partials[0].text, "set thermostat");
+        let turns = observer.turns.lock().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].transcript, "set thermostat to 72");
+        assert_eq!(turns[0].language, "en");
+        assert_eq!(turns[0].waveform_peaks, vec![0.25, -0.5, 0.75]);
+        assert_eq!(turns[0].partials.len(), 1);
+    }
+
+    // Turn 2: disable detailed capture -> skips `finish_traced`, emits lightweight summary only.
+    observer.detailed.store(false, Ordering::Relaxed);
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+    send_audio_chunk(&mut writer, &start_data, 2_000).await;
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_event(&mut reader).await.unwrap().unwrap().event_type,
+        "transcript-start"
+    );
+    assert_eq!(
+        read_event(&mut reader).await.unwrap().unwrap().event_type,
+        "transcript"
+    );
+    assert_eq!(
+        read_event(&mut reader).await.unwrap().unwrap().event_type,
+        "transcript-stop"
+    );
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(transcriber.traced_calls.load(Ordering::SeqCst), 1);
+    {
+        let turns = observer.turns.lock().unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].transcript, "set thermostat to 72");
+        assert_eq!(turns[1].waveform_peaks, Vec::<f32>::new());
+        assert!(turns[1].audio_duration_ms > 0.0);
+    }
+
+    drop(reader);
+    drop(writer);
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wyoming_batch_observer_gates_detailed_trace() {
+    let transcriber = Arc::new(MockTranscriber::new("turn on kitchen light"));
+    let observer = Arc::new(RecordingTraceObserver::new(true));
+    let keywords = Arc::new(ArcSwap::from_pointee(KeywordAutomaton::default()));
+    let state = Arc::new(
+        ServerState::new(Arc::clone(&transcriber), Some(Language::En), 6, keywords, 1)
+            .with_streaming(ServerStreamConfig {
+                enabled: false,
+                engine: StreamConfig::default(),
+            })
+            .with_trace_observer(Arc::clone(&observer) as Arc<dyn SttTraceObserver>),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(run_server(listener, state, shutdown_rx));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = BufWriter::new(write_half);
+
+    let start_data = audio_start_map();
+
+    // Detailed = true -> invokes `transcribe_traced`.
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+    send_audio_chunk(&mut writer, &start_data, 3_200).await;
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+    let ev = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev.event_type, "transcript");
+    assert_eq!(ev.data["text"], "turn on kitchen light");
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(transcriber.traced_calls.load(Ordering::SeqCst), 1);
+    {
+        let turns = observer.turns.lock().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].transcript, "turn on kitchen light");
+        assert_eq!(turns[0].active_layers.len(), 6);
+        assert_ne!(turns[0].waveform_peaks.len(), 0);
+    }
+
+    // Detailed = false -> skips `transcribe_traced`.
+    observer.detailed.store(false, Ordering::Relaxed);
+    write_event(
+        &mut writer,
+        &WyomingEvent::with_data("audio-start", start_data.clone()),
+    )
+    .await
+    .unwrap();
+    send_audio_chunk(&mut writer, &start_data, 3_200).await;
+    write_event(&mut writer, &WyomingEvent::new("audio-stop"))
+        .await
+        .unwrap();
+    let ev2 = read_event(&mut reader).await.unwrap().unwrap();
+    assert_eq!(ev2.event_type, "transcript");
+    assert_eq!(ev2.data["text"], "turn on kitchen light");
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(transcriber.traced_calls.load(Ordering::SeqCst), 1);
+    {
+        let turns = observer.turns.lock().unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].waveform_peaks, Vec::<f32>::new());
+    }
 
     drop(reader);
     drop(writer);

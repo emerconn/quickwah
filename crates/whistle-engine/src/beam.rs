@@ -13,7 +13,25 @@ use crate::decoder::{
 use crate::encoder::CrossAttentionCache;
 use crate::kernels::{QuantizedActivation, log_sum_exp, qmat_mat_slice, qmat_mat_slice_serial};
 use crate::keywords::{KeywordAutomaton, KeywordState};
+use crate::trace::{BeamHypothesisTrace, KeywordHit};
 use crate::{Language, Result, Transcript, WhistleError};
+
+/// Opt-in trace captured from a single beam search run.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BeamSearchTrace {
+    /// Ranked final beam hypotheses (best hypothesis first).
+    pub beams: Vec<BeamHypothesisTrace>,
+    /// Exact [`KeywordAutomaton`] matches and bonuses on the winning hypothesis.
+    pub keyword_hits: Vec<KeywordHit>,
+}
+
+#[derive(Debug, Clone)]
+struct FinishedBeam {
+    tokens: Vec<u32>,
+    raw_score: f64,
+    norm_score: f64,
+    ended_with_eos: bool,
+}
 
 #[inline]
 fn check_stop(cancel: Option<&AtomicBool>, early_stop: Option<&AtomicBool>) -> Result<()> {
@@ -332,7 +350,7 @@ pub fn beam_search_with_config(
     ws: &mut DecoderWorkspace,
     cancel: Option<&AtomicBool>,
 ) -> Result<Transcript> {
-    beam_search_with_signals(
+    beam_search_with_signals_and_trace(
         model,
         cross,
         forced_language,
@@ -342,12 +360,42 @@ pub fn beam_search_with_config(
         ws,
         cancel,
         None,
+        None,
     )
+}
+
+/// Runs autoregressive beam search while capturing top beam hypotheses and exact
+/// [`KeywordAutomaton`] hits into [`BeamSearchTrace`].
+#[allow(clippy::too_many_arguments)]
+pub fn beam_search_traced(
+    model: &CactModel,
+    cross: &CrossAttentionCache,
+    forced_language: Option<Language>,
+    layers: usize,
+    beam_size: usize,
+    keywords: Option<&KeywordAutomaton>,
+    ws: &mut DecoderWorkspace,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Transcript, BeamSearchTrace)> {
+    let mut trace = BeamSearchTrace::default();
+    let transcript = beam_search_with_signals_and_trace(
+        model,
+        cross,
+        forced_language,
+        layers,
+        beam_size,
+        keywords,
+        ws,
+        cancel,
+        None,
+        Some(&mut trace),
+    )?;
+    Ok((transcript, trace))
 }
 
 /// Internal beam search entry point supporting both `cancel` and an optional `early_stop`
 /// flag (used to interrupt an interim greedy decode immediately when upgraded to final).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn beam_search_with_signals(
     model: &CactModel,
     cross: &CrossAttentionCache,
@@ -358,6 +406,33 @@ pub(crate) fn beam_search_with_signals(
     ws: &mut DecoderWorkspace,
     cancel: Option<&AtomicBool>,
     early_stop: Option<&AtomicBool>,
+) -> Result<Transcript> {
+    beam_search_with_signals_and_trace(
+        model,
+        cross,
+        forced_language,
+        layers,
+        beam_size,
+        keywords,
+        ws,
+        cancel,
+        early_stop,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn beam_search_with_signals_and_trace(
+    model: &CactModel,
+    cross: &CrossAttentionCache,
+    forced_language: Option<Language>,
+    layers: usize,
+    beam_size: usize,
+    keywords: Option<&KeywordAutomaton>,
+    ws: &mut DecoderWorkspace,
+    cancel: Option<&AtomicBool>,
+    early_stop: Option<&AtomicBool>,
+    trace_out: Option<&mut BeamSearchTrace>,
 ) -> Result<Transcript> {
     check_stop(cancel, early_stop)?;
 
@@ -413,7 +488,7 @@ pub(crate) fn beam_search_with_signals(
 
     let lang_token = LANG_TOKEN_BASE + (lang_idx as u32);
     let active_keywords = keywords.filter(|a| !a.is_empty());
-    let greedy_no_kw = width == 1 && active_keywords.is_none();
+    let greedy_no_kw = width == 1 && active_keywords.is_none() && trace_out.is_none();
     let initial_kw =
         active_keywords.map_or_else(KeywordState::default, KeywordAutomaton::initial_state);
 
@@ -437,6 +512,9 @@ pub(crate) fn beam_search_with_signals(
     let mut best_score = f64::NEG_INFINITY;
     let mut best_tokens: Vec<u32> = Vec::new();
     let mut has_best = false;
+    let mut best_ended_with_eos = false;
+    let mut finished_candidates: Option<Vec<FinishedBeam>> =
+        trace_out.is_some().then(|| Vec::with_capacity(width));
 
     let caches = &mut ws.caches_a;
     let mut pos = 1usize;
@@ -642,10 +720,19 @@ pub(crate) fn beam_search_with_signals(
             let parent = &beams[prop.beam_idx];
             if prop.token == eos_id {
                 let norm = prop.score / (parent.tokens.len().max(1) as f64);
+                if let Some(cands) = finished_candidates.as_mut() {
+                    cands.push(FinishedBeam {
+                        tokens: parent.tokens.clone(),
+                        raw_score: prop.score,
+                        norm_score: norm,
+                        ended_with_eos: true,
+                    });
+                }
                 if norm > best_score {
                     best_score = norm;
                     best_tokens.clone_from(&parent.tokens);
                     has_best = true;
+                    best_ended_with_eos = true;
                 }
                 finished += 1;
                 continue;
@@ -660,13 +747,22 @@ pub(crate) fn beam_search_with_signals(
 
             if loop_trunc.is_some() || hit_max {
                 let norm = prop.score / (cand_tokens.len().max(1) as f64);
+                if let Some(trunc_len) = loop_trunc {
+                    cand_tokens.truncate(trunc_len);
+                }
+                if let Some(cands) = finished_candidates.as_mut() {
+                    cands.push(FinishedBeam {
+                        tokens: cand_tokens.clone(),
+                        raw_score: prop.score,
+                        norm_score: norm,
+                        ended_with_eos: false,
+                    });
+                }
                 if norm > best_score {
-                    if let Some(trunc_len) = loop_trunc {
-                        cand_tokens.truncate(trunc_len);
-                    }
                     best_score = norm;
                     best_tokens = cand_tokens;
                     has_best = true;
+                    best_ended_with_eos = false;
                 }
                 finished += 1;
             } else {
@@ -716,8 +812,56 @@ pub(crate) fn beam_search_with_signals(
             if norm > best_score {
                 best_score = norm;
                 best_tokens.clone_from(&beam.tokens);
+                best_ended_with_eos = false;
             }
         }
+    }
+
+    if let Some(trace) = trace_out {
+        let mut cands = finished_candidates.unwrap_or_default();
+        if cands.is_empty() {
+            for beam in &beams {
+                let norm = beam.score / (beam.tokens.len().max(1) as f64);
+                cands.push(FinishedBeam {
+                    tokens: beam.tokens.clone(),
+                    raw_score: beam.score,
+                    norm_score: norm,
+                    ended_with_eos: false,
+                });
+            }
+        }
+        cands.sort_by(|a, b| b.norm_score.total_cmp(&a.norm_score));
+        cands.truncate(width);
+
+        trace.beams = cands
+            .into_iter()
+            .map(|cand| {
+                let kw_bonus = active_keywords.map_or(0.0, |kw| {
+                    kw.trace_matches(
+                        &cand.tokens,
+                        cand.ended_with_eos.then_some(eos_id),
+                        |toks| model.tokenizer.decode(toks),
+                    )
+                    .0
+                });
+                BeamHypothesisTrace {
+                    text: model.tokenizer.decode(&cand.tokens),
+                    score: cand.norm_score,
+                    acoustic_logprob: cand.raw_score - kw_bonus,
+                    keyword_bonus: kw_bonus,
+                    token_count: cand.tokens.len(),
+                }
+            })
+            .collect();
+
+        trace.keyword_hits = active_keywords.map_or_else(Vec::new, |kw| {
+            kw.trace_matches(
+                &best_tokens,
+                best_ended_with_eos.then_some(eos_id),
+                |toks| model.tokenizer.decode(toks),
+            )
+            .1
+        });
     }
 
     let text = model.tokenizer.decode(&best_tokens);
