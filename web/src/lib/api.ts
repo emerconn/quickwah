@@ -39,6 +39,12 @@ export function fetchTurns(): Promise<UiTurnsResponse> {
   return jsonFetch<UiTurnsResponse>('/api/ui/turns');
 }
 
+export function clearTurns(): Promise<UiTurnsResponse> {
+  return jsonFetch<UiTurnsResponse>('/api/ui/turns', {
+    method: 'DELETE',
+  });
+}
+
 export function setCaptureEnabled(enabled: boolean): Promise<CaptureToggleResponse> {
   return jsonFetch<CaptureToggleResponse>('/api/ui/capture', {
     method: 'POST',
@@ -78,6 +84,7 @@ export interface SseHandlers {
   onStatus: (status: 'connecting' | 'live' | 'reconnecting') => void;
   onState: (state: UiStateResponse) => void;
   onTurn: (turn: PipelineTurnRecord) => void;
+  onTurnsCleared: () => void;
   onPartial: (partial: SttPartialEvent) => void;
 }
 
@@ -109,6 +116,10 @@ export function subscribeUiEvents(handlers: SseHandlers): () => void {
       } catch {
         // ignore malformed event
       }
+    });
+
+    es.addEventListener('turns_cleared', () => {
+      handlers.onTurnsCleared();
     });
 
     es.addEventListener('stt_partial', (ev) => {

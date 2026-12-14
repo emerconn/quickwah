@@ -79,6 +79,13 @@ async function toggleMic() {
     return;
   }
 
+  if (!navigator.mediaDevices?.getUserMedia) {
+    errorMsg = window.isSecureContext
+      ? 'Microphone unavailable: this browser does not support getUserMedia (use Drop WAV).'
+      : `Microphone unavailable: browsers block mic capture on non-HTTPS origin ${window.location.origin} (open via HTTPS or localhost, or use Drop WAV).`;
+    return;
+  }
+
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioCtx = new AudioContext();
