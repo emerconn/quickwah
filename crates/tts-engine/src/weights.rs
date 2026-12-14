@@ -227,6 +227,19 @@ struct TensorInfo {
     data_offsets: [usize; 2],
 }
 
+/// Summary statistics for a loaded `.safetensors` weight file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SafeTensorsStats {
+    /// Total `.safetensors` container size in bytes.
+    pub total_bytes: u64,
+    /// Total number of tensors in the container.
+    pub total_tensors: usize,
+    /// Number of quantized tensors (e.g. `I8`, `I4`, `U8`).
+    pub quantized_tensors: usize,
+    /// Number of FP32 (`F32`) tensors.
+    pub fp32_tensors: usize,
+}
+
 /// Memory-mapped (or owned-byte-backed) safetensors container supporting zero-copy FP32 & INT8.
 pub struct SafeTensors {
     storage: Arc<BackingStorage>,
@@ -346,6 +359,26 @@ impl SafeTensors {
     /// Iterate over all tensor names in this container.
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
+    }
+
+    /// Compute summary byte size and tensor dtype breakdown for this container.
+    #[must_use]
+    pub fn stats(&self) -> SafeTensorsStats {
+        let mut quantized_tensors = 0usize;
+        let mut fp32_tensors = 0usize;
+        for info in self.tensors.values() {
+            match info.dtype.as_str() {
+                "F32" => fp32_tensors += 1,
+                "I8" | "I4" | "U8" => quantized_tensors += 1,
+                _ => {}
+            }
+        }
+        SafeTensorsStats {
+            total_bytes: self.storage.as_bytes().len() as u64,
+            total_tensors: self.tensors.len(),
+            quantized_tensors,
+            fp32_tensors,
+        }
     }
 
     /// Borrow a required `F32` tensor zero-copy when aligned (or copy into `Owned` if unaligned),
@@ -916,8 +949,21 @@ impl VoicePack {
     /// Select style vector `[256]` for a given token count (`min(token_len - 1, rows - 1)`).
     #[must_use]
     pub fn style_for_tokens(&self, token_len: usize) -> &[f32] {
+        self.style_row_for_tokens(token_len).1
+    }
+
+    /// Select `(row_index, style_vector)` for a given token count (`min(token_len - 1, rows - 1)`).
+    #[must_use]
+    pub fn style_row_for_tokens(&self, token_len: usize) -> (usize, &[f32]) {
         let idx = token_len.saturating_sub(1).min(self.rows.saturating_sub(1));
-        &self.data[idx * self.cols..(idx + 1) * self.cols]
+        (idx, &self.data[idx * self.cols..(idx + 1) * self.cols])
+    }
+
+    /// Split a `[2 * style_dim]` style vector into `(timbre_sa, prosody_sp)` halves.
+    #[must_use]
+    pub fn split_style(style: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let half = style.len() / 2;
+        (style[..half].to_vec(), style[half..].to_vec())
     }
 }
 
