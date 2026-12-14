@@ -182,6 +182,7 @@
       <TtsXray
         tts={selectedTurn?.tts ?? null}
         wavBase64={selectedTurn?.wav_base64}
+        likelyHaCached={selectedTurn?.source === 'live' && selectedTurn.agent !== null}
         onLoadSample={loadSampleWalkthrough}
         onOpenSandbox={() => (activeTab = 'cact')}
       />
