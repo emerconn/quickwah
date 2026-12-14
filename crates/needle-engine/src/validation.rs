@@ -426,6 +426,10 @@ pub fn validate_and_ground_calls(
                                 keys_to_drop.push(prop_name.clone());
                                 push_rule(&mut rules_applied, "drop_ungrounded_optional");
                             }
+                        } else if !enum_value_evidenced(&query_norm, emitted) {
+                            ungrounded.push(format!("{}.{prop_name}", call.name));
+                            keys_to_drop.push(prop_name.clone());
+                            push_rule(&mut rules_applied, "drop_ungrounded_optional");
                         }
                     }
                 }
@@ -436,12 +440,18 @@ pub fn validate_and_ground_calls(
             suppressed_calls.push(call);
             push_rule(&mut rules_applied, "withhold_ungrounded_required");
         } else {
+            let had_args = call.arguments.as_object().is_some_and(|m| !m.is_empty());
             if let Some(args_map) = call.arguments.as_object_mut() {
                 for key in keys_to_drop {
                     args_map.remove(&key);
                 }
             }
-            kept_calls.push(call);
+            if had_args && call.arguments.as_object().is_some_and(Map::is_empty) {
+                suppressed_calls.push(call);
+                push_rule(&mut rules_applied, "withhold_ungrounded_required");
+            } else {
+                kept_calls.push(call);
+            }
         }
     }
 
