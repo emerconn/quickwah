@@ -9,13 +9,15 @@
 //! dependencies, keeping static `musl` container images minimal. Never logs `Authorization`
 //! headers or `HA_TOKEN`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::AgentError;
@@ -33,22 +35,143 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Idle keep-alive read timeout per connection.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Periodic keepalive comment interval for streaming SSE responses.
+const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Parsed HTTP request passed to a [`CustomRouteHandler`] for non-OpenAI routes.
+///
+/// Intentionally omits `Authorization` headers so bearer tokens are never exposed to UI handlers.
+#[derive(Debug, Clone)]
+pub struct RawHttpRequest {
+    /// HTTP method (e.g. `"GET"`, `"POST"`).
+    pub method: String,
+    /// Request path without query string (e.g. `"/"`, `"/api/ui/state"`).
+    pub path: String,
+    /// Optional raw query string after `?`.
+    pub query: Option<String>,
+    /// Raw request body bytes.
+    pub body: Vec<u8>,
+    /// Whether the client requested HTTP keep-alive.
+    pub keep_alive: bool,
+}
+
+/// Response returned by a [`CustomRouteHandler`].
+pub enum CustomHttpResponse {
+    /// Complete buffered HTTP/1.1 response.
+    Buffered {
+        /// HTTP status code (e.g. `200`, `400`, `404`).
+        status: u16,
+        /// HTTP reason phrase (e.g. `"OK"`, `"Bad Request"`).
+        reason: &'static str,
+        /// `Content-Type` header value.
+        content_type: &'static str,
+        /// Optional `Cache-Control` header value.
+        cache_control: Option<&'static str>,
+        /// Complete response payload bytes.
+        body: Vec<u8>,
+    },
+    /// Streaming `text/event-stream` Server-Sent Events response.
+    ///
+    /// The server writes the `200 OK` SSE headers and forwards every UTF-8 frame yielded by `rx`
+    /// directly over the socket until `rx` closes, the client disconnects, or shutdown fires.
+    Sse {
+        /// Channel yielding formatted SSE event frames (e.g. `"event: turn\ndata: {...}\n\n"`).
+        rx: mpsc::Receiver<String>,
+    },
+}
+
+impl CustomHttpResponse {
+    /// Constructs a buffered HTTP response without a custom `Cache-Control` header.
+    #[must_use]
+    pub const fn buffered(
+        status: u16,
+        reason: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> Self {
+        Self::Buffered {
+            status,
+            reason,
+            content_type,
+            cache_control: None,
+            body,
+        }
+    }
+
+    /// Constructs a buffered HTTP response with an explicit `Cache-Control` header.
+    #[must_use]
+    pub const fn buffered_with_cache(
+        status: u16,
+        reason: &'static str,
+        content_type: &'static str,
+        cache_control: &'static str,
+        body: Vec<u8>,
+    ) -> Self {
+        Self::Buffered {
+            status,
+            reason,
+            content_type,
+            cache_control: Some(cache_control),
+            body,
+        }
+    }
+
+    /// Constructs a buffered `application/json` HTTP response.
+    #[must_use]
+    pub const fn json(status: u16, reason: &'static str, body: Vec<u8>) -> Self {
+        Self::Buffered {
+            status,
+            reason,
+            content_type: "application/json",
+            cache_control: Some("no-store"),
+            body,
+        }
+    }
+
+    /// Constructs a streaming `text/event-stream` SSE response.
+    #[must_use]
+    pub const fn sse(rx: mpsc::Receiver<String>) -> Self {
+        Self::Sse { rx }
+    }
+}
+
+/// Boxed future returned by [`CustomRouteHandler::handle`].
+pub type BoxRouteFuture<'a> = Pin<Box<dyn Future<Output = Option<CustomHttpResponse>> + Send + 'a>>;
+
+/// Extension hook for serving custom HTTP routes (such as the all-in-one Web UI) on the agent
+/// HTTP listener for paths outside `/healthz`, `/v1/models`, and `/v1/chat/completions`.
+pub trait CustomRouteHandler: Send + Sync + 'static {
+    /// Handles `req` if recognized, returning `Some(response)` or `None` to fall back to `404`.
+    fn handle(&self, req: RawHttpRequest) -> BoxRouteFuture<'_>;
+}
+
 /// Shared state for the HTTP server.
 pub struct HttpServerState {
     /// Conversation agent handling `/v1/chat/completions`.
     pub agent: Arc<ConversationAgent>,
     /// Concurrency limiter for CPU-bound inference turns.
     pub semaphore: Arc<Semaphore>,
+    /// Optional handler for non-OpenAI routes (`None` in standalone `quickwah-agent`).
+    pub custom_handler: Option<Arc<dyn CustomRouteHandler>>,
 }
 
 impl HttpServerState {
-    /// Creates a new [`HttpServerState`] with the given concurrency limit.
+    /// Creates a new [`HttpServerState`] with the given concurrency limit and no custom routes.
     #[must_use]
     pub fn new(agent: Arc<ConversationAgent>, max_concurrent: usize) -> Self {
         Self {
             agent,
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            custom_handler: None,
         }
+    }
+
+    /// Attaches a [`CustomRouteHandler`] invoked only for paths not matching `/healthz`,
+    /// `/v1/models`, or `/v1/chat/completions`.
+    #[must_use]
+    pub fn with_custom_handler(mut self, handler: Arc<dyn CustomRouteHandler>) -> Self {
+        self.custom_handler = Some(handler);
+        self
     }
 }
 
@@ -139,8 +262,7 @@ async fn handle_connection(
             return Ok(());
         };
 
-        let keep_alive = req.keep_alive;
-        dispatch_request(&mut stream, &state, req).await?;
+        let keep_alive = dispatch_request(&mut stream, &state, req, &mut shutdown_rx).await?;
 
         if !keep_alive {
             return Ok(());
@@ -148,18 +270,23 @@ async fn handle_connection(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     state: &Arc<HttpServerState>,
     req: ParsedHttpRequest,
-) -> std::io::Result<()> {
-    // Strip query string if present.
-    let path = req.path.split('?').next().unwrap_or(&req.path);
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::io::Result<bool> {
+    // Split query string if present.
+    let (path, query) = match req.path.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (req.path.clone(), None),
+    };
     debug!(method = %req.method, path = %path, "handling HTTP request");
 
     if path == "/healthz" {
         if req.method != "GET" {
-            return write_json_error(
+            write_json_error(
                 writer,
                 405,
                 "Method Not Allowed",
@@ -167,14 +294,16 @@ async fn dispatch_request<W: AsyncWrite + Unpin>(
                 "expected GET",
                 req.keep_alive,
             )
-            .await;
+            .await?;
+            return Ok(req.keep_alive);
         }
         let body = serde_json::to_vec(&json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
         }))
         .unwrap_or_default();
-        return write_response(writer, 200, "OK", "application/json", &body, req.keep_alive).await;
+        write_response(writer, 200, "OK", "application/json", &body, req.keep_alive).await?;
+        return Ok(req.keep_alive);
     }
 
     // Optional bearer API key check (never log the key or header).
@@ -190,7 +319,7 @@ async fn dispatch_request<W: AsyncWrite + Unpin>(
                 constant_time_eq(presented.as_bytes(), expected_key.as_bytes())
             });
         if !authorized {
-            return write_json_error(
+            write_json_error(
                 writer,
                 401,
                 "Unauthorized",
@@ -198,11 +327,12 @@ async fn dispatch_request<W: AsyncWrite + Unpin>(
                 "invalid or missing bearer token",
                 req.keep_alive,
             )
-            .await;
+            .await?;
+            return Ok(req.keep_alive);
         }
     }
 
-    match (req.method.as_str(), path) {
+    match (req.method.as_str(), path.as_str()) {
         ("GET", "/v1/models") => {
             let models = ModelsResponse {
                 object: "list".to_owned(),
@@ -214,10 +344,12 @@ async fn dispatch_request<W: AsyncWrite + Unpin>(
                 }],
             };
             let body = serde_json::to_vec(&models).unwrap_or_default();
-            write_response(writer, 200, "OK", "application/json", &body, req.keep_alive).await
+            write_response(writer, 200, "OK", "application/json", &body, req.keep_alive).await?;
+            Ok(req.keep_alive)
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions_post(writer, state, &req.body, req.keep_alive).await
+            handle_chat_completions_post(writer, state, &req.body, req.keep_alive).await?;
+            Ok(req.keep_alive)
         }
         (_, "/v1/chat/completions" | "/v1/models") => {
             write_json_error(
@@ -228,9 +360,46 @@ async fn dispatch_request<W: AsyncWrite + Unpin>(
                 "method not allowed for endpoint",
                 req.keep_alive,
             )
-            .await
+            .await?;
+            Ok(req.keep_alive)
         }
         _ => {
+            if let Some(handler) = &state.custom_handler {
+                let raw_req = RawHttpRequest {
+                    method: req.method,
+                    path,
+                    query,
+                    body: req.body,
+                    keep_alive: req.keep_alive,
+                };
+                if let Some(resp) = handler.handle(raw_req).await {
+                    return match resp {
+                        CustomHttpResponse::Buffered {
+                            status,
+                            reason,
+                            content_type,
+                            cache_control,
+                            body,
+                        } => {
+                            write_response_with_cache(
+                                writer,
+                                status,
+                                reason,
+                                content_type,
+                                cache_control,
+                                &body,
+                                req.keep_alive,
+                            )
+                            .await?;
+                            Ok(req.keep_alive)
+                        }
+                        CustomHttpResponse::Sse { rx } => {
+                            write_sse_stream(writer, rx, shutdown_rx).await?;
+                            Ok(false)
+                        }
+                    };
+                }
+            }
             write_json_error(
                 writer,
                 404,
@@ -239,7 +408,8 @@ async fn dispatch_request<W: AsyncWrite + Unpin>(
                 "unknown endpoint",
                 req.keep_alive,
             )
-            .await
+            .await?;
+            Ok(req.keep_alive)
         }
     }
 }
@@ -556,18 +726,92 @@ async fn write_response<W: AsyncWrite + Unpin>(
     body: &[u8],
     keep_alive: bool,
 ) -> std::io::Result<()> {
+    write_response_with_cache(writer, status, reason, content_type, None, body, keep_alive).await
+}
+
+async fn write_response_with_cache<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    cache_control: Option<&str>,
+    body: &[u8],
+    keep_alive: bool,
+) -> std::io::Result<()> {
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Connection: {conn}\r\n\
-         \r\n",
-        body.len()
-    );
+    let header = if let Some(cc) = cache_control {
+        format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: {content_type}\r\n\
+             Cache-Control: {cc}\r\n\
+             Content-Length: {}\r\n\
+             Connection: {conn}\r\n\
+             \r\n",
+            body.len()
+        )
+    } else {
+        format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: {content_type}\r\n\
+             Content-Length: {}\r\n\
+             Connection: {conn}\r\n\
+             \r\n",
+            body.len()
+        )
+    };
     writer.write_all(header.as_bytes()).await?;
     writer.write_all(body).await?;
     writer.flush().await
+}
+
+async fn write_sse_stream<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut rx: mpsc::Receiver<String>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let headers = "HTTP/1.1 200 OK\r\n\
+                   Content-Type: text/event-stream; charset=utf-8\r\n\
+                   Cache-Control: no-cache\r\n\
+                   Connection: close\r\n\
+                   X-Accel-Buffering: no\r\n\
+                   \r\n";
+    writer.write_all(headers.as_bytes()).await?;
+    writer.flush().await?;
+
+    let mut heartbeat = tokio::time::interval(SSE_HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so the first heartbeat waits the full interval.
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_frame = rx.recv() => {
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
+                if writer.write_all(frame.as_bytes()).await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+            _ = heartbeat.tick() => {
+                if writer.write_all(b": keepalive\n\n").await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

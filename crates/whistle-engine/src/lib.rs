@@ -11,12 +11,14 @@ pub mod encoder;
 pub use cact_core::kernels;
 pub mod keywords;
 pub mod stream;
+pub mod trace;
 
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Minimum supported decoder layer count for dynamic depth execution.
 pub const MIN_DECODER_LAYERS: usize = 2;
@@ -165,6 +167,11 @@ impl From<cact_core::CactError> for WhistleError {
 
 pub use keywords::{KeywordAutomaton, KeywordState};
 pub use stream::{StreamConfig, StreamDelta, StreamSession};
+pub use trace::{
+    AudioManifestInfo, BeamHypothesisTrace, CactTensorCategory, CodebookCentroids, KeywordHit,
+    MAX_MEL_TRACE_FRAMES, MAX_WAVEFORM_PEAK_BINS, MelSpectrogramTrace, SttPartialUpdate,
+    SttTurnTrace, WhistleCactHeaderInfo, WhistleCactInfo,
+};
 
 /// Per-request transcription configuration.
 #[derive(Debug, Clone)]
@@ -234,6 +241,18 @@ impl WhistleModel {
         &self.frontend
     }
 
+    /// Returns read-only `.cact` binary archive introspection metadata for this loaded model.
+    #[must_use]
+    pub fn cact_info(&self) -> WhistleCactInfo {
+        trace::introspect_cact_bytes(
+            self.cact.raw_bytes(),
+            &self.cact.header,
+            &self.cact.manifest,
+            &self.cact.codebooks,
+            self.cact.tokenizer.vocab_size(),
+        )
+    }
+
     /// Compiles a list of keyword phrases into a reusable [`KeywordAutomaton`].
     ///
     /// Following the Whistle specification, each non-empty phrase is expanded to
@@ -245,6 +264,7 @@ impl WhistleModel {
     pub fn compile_keywords(&self, keywords: &[String]) -> KeywordAutomaton {
         let tok = &self.cact.tokenizer;
         let mut sequences = Vec::with_capacity(keywords.len() * 6);
+        let mut source_keywords = Vec::with_capacity(keywords.len());
 
         for raw in keywords {
             let trimmed = raw.trim();
@@ -255,6 +275,7 @@ impl WhistleModel {
             let title = title_case(trimmed);
 
             let spellings = [trimmed, lower.as_str(), title.as_str()];
+            let mut added_any = false;
             for spelling in spellings {
                 for with_space in [false, true] {
                     let ids = if with_space {
@@ -264,12 +285,16 @@ impl WhistleModel {
                     };
                     if !ids.is_empty() && ids.iter().all(|&id| !tok.is_special(id)) {
                         sequences.push(ids);
+                        added_any = true;
                     }
                 }
             }
+            if added_any {
+                source_keywords.push(trimmed.to_owned());
+            }
         }
 
-        KeywordAutomaton::from_token_sequences(&sequences)
+        KeywordAutomaton::from_token_sequences(&sequences).with_source_keywords(source_keywords)
     }
 
     /// Allocates a new reusable [`InferenceWorkspace`] sized for this model.
@@ -304,6 +329,140 @@ impl WhistleModel {
         self.transcribe_internal(pcm_16k_f32, opts, beam::BEAM_WIDTH, ws, Some(cancel))
     }
 
+    /// Transcribes 16 kHz mono `f32` PCM audio and captures an opt-in [`SttTurnTrace`]
+    /// containing stage timings, waveform peaks, compact 80-bin log-mel spectrogram,
+    /// final beam hypotheses, and exact [`KeywordAutomaton`] hits.
+    pub fn transcribe_pcm_with_trace(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+        ws: &mut InferenceWorkspace,
+    ) -> Result<(Transcript, SttTurnTrace)> {
+        self.transcribe_traced_internal(pcm_16k_f32, opts, beam::BEAM_WIDTH, ws, None)
+    }
+
+    /// Transcribes 16 kHz mono `f32` PCM audio with cooperative cancellation and captures
+    /// an opt-in [`SttTurnTrace`].
+    pub fn transcribe_pcm_with_trace_cancellable(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+        ws: &mut InferenceWorkspace,
+        cancel: &AtomicBool,
+    ) -> Result<(Transcript, SttTurnTrace)> {
+        self.transcribe_traced_internal(pcm_16k_f32, opts, beam::BEAM_WIDTH, ws, Some(cancel))
+    }
+
+    fn transcribe_traced_internal(
+        &self,
+        pcm_16k_f32: &[f32],
+        opts: &TranscribeOptions,
+        beam_size: usize,
+        ws: &mut InferenceWorkspace,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(Transcript, SttTurnTrace)> {
+        validate_transcribe_inputs(pcm_16k_f32, opts, cancel)?;
+
+        let total_start = Instant::now();
+        let active_layers = decoder::active_layers_for_depth(opts.layers);
+        let audio_duration_ms = trace::audio_duration_ms(pcm_16k_f32.len());
+        let waveform_peaks =
+            trace::compute_waveform_peaks(pcm_16k_f32, trace::MAX_WAVEFORM_PEAK_BINS);
+
+        let mel_start = Instant::now();
+        let features =
+            self.frontend
+                .extract_cancellable(pcm_16k_f32, &self.cact.mel_filterbank, cancel)?;
+        let mel_ms = mel_start.elapsed().as_secs_f64() * 1000.0;
+
+        if features.is_silence {
+            let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(build_silence_traced_result(
+                opts.language.unwrap_or(Language::En),
+                active_layers,
+                audio_duration_ms,
+                mel_ms,
+                total_ms,
+                waveform_peaks,
+                &features,
+            ));
+        }
+
+        let enc_start = Instant::now();
+        let (enc_out, t_enc) = encoder::encode_mel_cancellable(
+            &self.cact,
+            &features.mel,
+            features.frames,
+            &mut ws.encoder,
+            cancel,
+        )?;
+        let mut cross = std::mem::take(&mut ws.encoder.cross_cache);
+        let prep_res = encoder::prepare_cross_attention_for_layers_into(
+            &self.cact,
+            &enc_out,
+            t_enc,
+            &active_layers,
+            &mut cross,
+            &mut ws.encoder,
+            cancel,
+        );
+        if let Err(err) = prep_res {
+            ws.encoder.cross_cache = cross;
+            return Err(err);
+        }
+        let encoder_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
+
+        let dec_start = Instant::now();
+        let beam_res = beam::beam_search_traced(
+            &self.cact,
+            &cross,
+            opts.language,
+            opts.layers,
+            beam_size,
+            opts.keywords.as_deref(),
+            &mut ws.decoder,
+            cancel,
+        );
+        ws.encoder.cross_cache = cross;
+        let (transcript, beam_trace) = beam_res?;
+        let decoder_ms = dec_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        let rtf = if audio_duration_ms > 0.0 {
+            total_ms / audio_duration_ms
+        } else {
+            0.0
+        };
+
+        let mel_spectrogram = trace::build_mel_spectrogram_trace(
+            &features.mel,
+            features.frames,
+            audio::MEL_BINS,
+            t_enc,
+            trace::MAX_MEL_TRACE_FRAMES,
+        );
+
+        let turn_trace = SttTurnTrace {
+            transcript: transcript.text.clone(),
+            language: transcript.language.code().to_owned(),
+            active_layers,
+            max_layers: MAX_DECODER_LAYERS,
+            audio_duration_ms,
+            is_silence: false,
+            band_db_range: features.band_db_range,
+            mel_ms,
+            encoder_ms,
+            decoder_ms,
+            total_ms,
+            rtf,
+            waveform_peaks,
+            mel_spectrogram,
+            beams: beam_trace.beams,
+            keyword_hits: beam_trace.keyword_hits,
+            partials: Vec::new(),
+        };
+        Ok((transcript, turn_trace))
+    }
+
     /// Internal transcription entry point supporting configurable beam width and
     /// optional cooperative cancellation.
     pub(crate) fn transcribe_internal(
@@ -314,23 +473,7 @@ impl WhistleModel {
         ws: &mut InferenceWorkspace,
         cancel: Option<&AtomicBool>,
     ) -> Result<Transcript> {
-        if !(MIN_DECODER_LAYERS..=MAX_DECODER_LAYERS).contains(&opts.layers) {
-            return Err(WhistleError::InvalidLayerCount {
-                requested: opts.layers,
-                min: MIN_DECODER_LAYERS,
-                max: MAX_DECODER_LAYERS,
-            });
-        }
-        if pcm_16k_f32.len() > audio::MAX_AUDIO_SAMPLES {
-            return Err(WhistleError::InvalidAudio(format!(
-                "audio length {} exceeds 30 s single-pass limit ({} samples)",
-                pcm_16k_f32.len(),
-                audio::MAX_AUDIO_SAMPLES
-            )));
-        }
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err(WhistleError::Cancelled);
-        }
+        validate_transcribe_inputs(pcm_16k_f32, opts, cancel)?;
 
         let features =
             self.frontend
@@ -396,6 +539,79 @@ impl WhistleModel {
             encoder::encode_mel(&self.cact, &features.mel, features.frames, &mut ws.encoder);
         Ok(embeddings)
     }
+}
+
+fn validate_transcribe_inputs(
+    pcm_16k_f32: &[f32],
+    opts: &TranscribeOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    if !(MIN_DECODER_LAYERS..=MAX_DECODER_LAYERS).contains(&opts.layers) {
+        return Err(WhistleError::InvalidLayerCount {
+            requested: opts.layers,
+            min: MIN_DECODER_LAYERS,
+            max: MAX_DECODER_LAYERS,
+        });
+    }
+    if pcm_16k_f32.len() > audio::MAX_AUDIO_SAMPLES {
+        return Err(WhistleError::InvalidAudio(format!(
+            "audio length {} exceeds 30 s single-pass limit ({} samples)",
+            pcm_16k_f32.len(),
+            audio::MAX_AUDIO_SAMPLES
+        )));
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(WhistleError::Cancelled);
+    }
+    Ok(())
+}
+
+fn build_silence_traced_result(
+    language: Language,
+    active_layers: Vec<usize>,
+    audio_duration_ms: f64,
+    mel_ms: f64,
+    total_ms: f64,
+    waveform_peaks: Vec<f32>,
+    features: &audio::AudioFeatures,
+) -> (Transcript, SttTurnTrace) {
+    let rtf = if audio_duration_ms > 0.0 {
+        total_ms / audio_duration_ms
+    } else {
+        0.0
+    };
+    let mel_spectrogram = trace::build_mel_spectrogram_trace(
+        &features.mel,
+        features.frames,
+        audio::MEL_BINS,
+        0,
+        trace::MAX_MEL_TRACE_FRAMES,
+    );
+    let transcript = Transcript {
+        text: String::new(),
+        language,
+        tokens: Vec::new(),
+    };
+    let turn_trace = SttTurnTrace {
+        transcript: String::new(),
+        language: language.code().to_owned(),
+        active_layers,
+        max_layers: MAX_DECODER_LAYERS,
+        audio_duration_ms,
+        is_silence: true,
+        band_db_range: features.band_db_range,
+        mel_ms,
+        encoder_ms: 0.0,
+        decoder_ms: 0.0,
+        total_ms,
+        rtf,
+        waveform_peaks,
+        mel_spectrogram,
+        beams: Vec::new(),
+        keyword_hits: Vec::new(),
+        partials: Vec::new(),
+    };
+    (transcript, turn_trace)
 }
 
 /// Converts a phrase to title case (capitalizing the first letter of each word,

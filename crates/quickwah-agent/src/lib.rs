@@ -12,10 +12,12 @@ pub mod http;
 pub mod openai;
 pub mod shortlist;
 pub mod templates;
+pub mod trace;
 
 pub use agent::ConversationAgent;
 pub use backend::{
-    AgentBackend, InferenceRequest, InferenceResult, NeedleBackend, PrefixCacheStats, PrefixKey,
+    AgentBackend, InferenceRequest, InferenceResult, InferenceTraceDetails, NeedleBackend,
+    PrefixCacheStats, PrefixKey,
 };
 pub use config::{
     AgentConfig, ConfidenceThresholds, DEFAULT_ACT_THRESHOLD, DEFAULT_CONFIRM_THRESHOLD,
@@ -26,19 +28,26 @@ pub use gating::{
     ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, ENGINE_CONFIDENCE_FLOOR, evaluate_confidence,
     evaluate_confidence_with_trigger,
 };
-pub use http::{HttpServerState, run_http_server};
+pub use http::{
+    BoxRouteFuture, CustomHttpResponse, CustomRouteHandler, HttpServerState, RawHttpRequest,
+    run_http_server,
+};
 pub use openai::{
     AssistantMessage, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Choice,
     FunctionCallOutput, MessageContent, ModelsResponse, OpenAiErrorResponse, ToolCallOutput, Usage,
 };
 pub use shortlist::{
     EntitySummary, HybridShortlister, ShortlistConfig, ToolShortlister, cosine_similarity,
-    shortlist_entities,
+    score_entities_detailed, score_tools_detailed, shortlist_entities,
 };
 pub use templates::{
     ExecutedToolCall, FollowupResolution, IntentKind, classify_intent, format_action_confirmation,
     format_query_reply, looks_like_raw_json_or_markup, resolve_tool_followup,
     safe_query_followup_fallback,
+};
+pub use trace::{
+    AgentTraceObserver, AgentTurnTimings, AgentTurnTrace, ConfidenceTrace, PrefixCacheTrace,
+    ShortlistTrace, ShortlistedEntityTrace, ShortlistedToolTrace, TracedToolCall, TriggersTrace,
 };
 
 /// Errors produced by `quickwah-agent`.

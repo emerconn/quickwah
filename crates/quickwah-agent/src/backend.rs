@@ -6,15 +6,18 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use needle_engine::prompt::{EOS_TAG, IM_END, TOOL_CALL_OPEN};
 use needle_engine::tokenizer::THINK_OPEN_ID;
 use needle_engine::{
-    DecoderWorkspace, GenerateOptions, KvCache, MAX_LAYERS, NeedleModel, ParsedResponse,
-    PrefixKvCache, ProbeAccumulator, TokenGrammarMask, ToolCall, ToolCallGrammar,
-    ToolCallGrammarOptions, ValidationOptions, cactus_embed, generate_constrained_with_probe,
-    is_negated_request_for_tools, match_triggered_tools, parse_response, validate_and_ground_calls,
+    DecoderWorkspace, GenerateOptions, KvCache, MAX_LAYERS, NeedleModel, NeedleModelIntrospection,
+    ParsedResponse, PrefixKvCache, ProbeAccumulator, TokenDecodeStep, TokenGrammarMask, ToolCall,
+    ToolCallGrammar, ToolCallGrammarOptions, ValidationOptions, cactus_embed,
+    generate_constrained_with_probe, generate_constrained_with_trace, is_negated_request_for_tools,
+    match_triggered_tools, parse_response, validate_and_ground_calls,
 };
+use serde::Serialize;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
@@ -53,12 +56,30 @@ impl PrefixKey {
 }
 
 /// Telemetry counters for prefix KV cache reuse.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct PrefixCacheStats {
     /// Number of utterances that reused a cached tool-schema KV prefix.
     pub hits: u64,
     /// Number of utterances that prefilled a fresh tool-schema KV prefix.
     pub misses: u64,
+    /// Total prefix tokens currently resident across cached KV prefix entries.
+    pub cached_tokens: usize,
+}
+
+impl PrefixCacheStats {
+    /// Returns the cache hit ratio in `0.0..=1.0` (`0.0` if no turns have run yet).
+    #[must_use]
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits.saturating_add(self.misses);
+        if total == 0 {
+            0.0
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                self.hits as f64 / total as f64
+            }
+        }
+    }
 }
 
 /// Complete inference request passed from [`crate::agent::ConversationAgent`] to [`AgentBackend`].
@@ -94,6 +115,40 @@ pub struct InferenceRequest {
     /// alone (avoiding false suppressions from `confidence_head` on multi-tool smart-home
     /// schemas, truncated `<think>` budgets, or STT mishearings).
     pub compute_confidence: bool,
+    /// When `true`, captures detailed per-token decode traces and stage timings (zero overhead
+    /// when `false`).
+    pub capture_trace: bool,
+}
+
+/// Opt-in X-Ray trace details captured during a single [`AgentBackend::infer`] call.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InferenceTraceDetails {
+    /// Elapsed milliseconds spent in prompt prefill (prefix build on miss + turn suffix).
+    pub prefill_ms: f64,
+    /// Elapsed milliseconds spent in autoregressive constrained decoding.
+    pub decode_ms: f64,
+    /// Number of prompt tokens served from the prefix KV cache (`0` on miss).
+    pub cached_prefix_tokens: usize,
+    /// Number of prompt tokens freshly prefilled on this turn.
+    pub prefilled_tokens: usize,
+    /// Normalized tool names matched by `"triggers"` regexes.
+    pub matched_triggers: Vec<String>,
+    /// Whether grammar narrowing with `min_calls = 1` was activated by trigger matches.
+    pub min_calls_forced: bool,
+    /// Per-token grammar-constrained decode trace steps.
+    pub token_steps: Vec<TokenDecodeStep>,
+    /// Probe `confidence_head` sigmoid score (if model carries one).
+    pub head_confidence: Option<f32>,
+    /// Minimum grammar-masked softmax probability observed across non-forced tool-call tokens.
+    pub min_call_token_prob: Option<f32>,
+    /// Whether the utterance was flagged as negated/prohibited/reported speech.
+    pub negated: bool,
+    /// Fully-qualified `<tool>.<property>` names flagged ungrounded during validation.
+    pub ungrounded: Vec<String>,
+    /// Validation/grounding gate rule identifiers applied.
+    pub rules_applied: Vec<String>,
+    /// Number of tool calls suppressed by validation gates.
+    pub suppressed_calls: usize,
 }
 
 /// Result returned by [`AgentBackend::infer`].
@@ -113,6 +168,8 @@ pub struct InferenceResult {
     pub prompt_tokens: usize,
     /// Number of generated completion tokens.
     pub completion_tokens: usize,
+    /// Opt-in X-Ray trace details (always `None` when `req.capture_trace == false`).
+    pub trace: Option<InferenceTraceDetails>,
 }
 
 /// Abstraction over Needle 3 inference for unit/integration testability and clean separation.
@@ -134,6 +191,37 @@ pub trait AgentBackend: Send + Sync + 'static {
     /// Returns prefix KV cache hit/miss counters, if tracked by this backend.
     fn prefix_cache_stats(&self) -> PrefixCacheStats {
         PrefixCacheStats::default()
+    }
+
+    /// Returns full read-only `.cact` model introspection at `depth`, if backed by a [`NeedleModel`].
+    fn model_introspection(&self, _depth: usize) -> Option<NeedleModelIntrospection> {
+        None
+    }
+
+    /// Returns the exact bytes of skipped decoder blocks + Engram tables left unpaged in `mmap`
+    /// at `depth`.
+    fn unpaged_bytes_saved(&self, _depth: usize) -> usize {
+        0
+    }
+
+    /// Returns the Engram site layer indices active at `depth`.
+    fn active_engram_sites(&self, _depth: usize) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Returns the global-attention layer indices (`[4, 9, 14, 19]` for full Needle 3).
+    fn global_attention_layers(&self) -> Vec<usize> {
+        vec![4, 9, 14, 19]
+    }
+
+    /// Returns the local attention sliding window in tokens (`1024` for Needle 3).
+    fn sliding_window(&self) -> usize {
+        1024
+    }
+
+    /// Returns the maximum ladder depth (`num_layers`) supported by this backend.
+    fn max_layers(&self) -> usize {
+        MAX_LAYERS
     }
 }
 
@@ -252,6 +340,11 @@ impl NeedleBackend {
             },
         );
         rt.stats.misses += 1;
+        rt.stats.cached_tokens = rt
+            .prefix_caches
+            .values()
+            .map(|entry| entry.prefix.prefix_len())
+            .sum();
         Ok((prefix_len, compiled_mask, false))
     }
 }
@@ -261,11 +354,12 @@ impl AgentBackend for NeedleBackend {
     fn infer(&self, req: &InferenceRequest) -> Result<InferenceResult, AgentError> {
         let tokenizer = self.model.tokenizer();
         let suffix_tokens = tokenizer.encode(&req.turn_suffix);
-        let use_probe = req.compute_confidence
-            && self
-                .model
-                .probe_heads()
-                .is_some_and(|h| h.confidence.is_some());
+        let has_confidence_head = self
+            .model
+            .probe_heads()
+            .is_some_and(|h| h.confidence.is_some());
+        let use_probe_for_gating = req.compute_confidence && has_confidence_head;
+        let use_probe_for_run = use_probe_for_gating || (req.capture_trace && has_confidence_head);
 
         let mut guard = self
             .state
@@ -275,8 +369,10 @@ impl AgentBackend for NeedleBackend {
 
         // 1. Always reuse the full-toolset PrefixKvCache (100% KV cache hit rate even when
         //    per-turn triggers fire) and restore probe state into persistent `working_probe`.
+        let prefix_start = req.capture_trace.then(Instant::now);
         let (prefix_len, cached_mask, prefix_cache_hit) =
-            self.prepare_prefix_state(rt, req, use_probe)?;
+            self.prepare_prefix_state(rt, req, use_probe_for_run)?;
+        let prefix_prepare_ms = prefix_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         // 2. Match per-tool trigger regexes (skipped on negated utterances) and build a narrowed
         //    per-turn grammar mask (`min_calls: 1`) when triggers fire without busting KV cache.
@@ -317,34 +413,58 @@ impl AgentBackend for NeedleBackend {
             ..GenerateOptions::default()
         };
 
-        let active_probe = if use_probe {
+        let active_probe = if use_probe_for_run {
             rt.working_probe.as_mut()
         } else {
             None
         };
 
-        let generated = generate_constrained_with_probe(
-            &self.model,
-            &suffix_tokens,
-            &opts,
-            active_mask,
-            &mut rt.working_kv,
-            active_probe,
-            &mut rt.ws,
-        )?;
+        let (generated, token_steps, suffix_prefill_ms, decode_ms) = if req.capture_trace {
+            let traced = generate_constrained_with_trace(
+                &self.model,
+                &suffix_tokens,
+                &opts,
+                active_mask,
+                &mut rt.working_kv,
+                active_probe,
+                &mut rt.ws,
+            )?;
+            (
+                traced.output,
+                Some(traced.token_steps),
+                traced.prefill_ms,
+                traced.decode_ms,
+            )
+        } else {
+            let out = generate_constrained_with_probe(
+                &self.model,
+                &suffix_tokens,
+                &opts,
+                active_mask,
+                &mut rt.working_kv,
+                active_probe,
+                &mut rt.ws,
+            )?;
+            (out, None, 0.0, 0.0)
+        };
         let prompt_tokens = prefix_len + suffix_tokens.len();
         let completion_tokens = generated.tokens.len();
         let raw_output = tokenizer.decode(&generated.tokens);
         let mut parsed =
             parse_response_with_recovery(&raw_output, prompt_tokens, completion_tokens);
 
-        // 3. Finalize `confidence_head` (`code = 2`) whenever the model ships a confidence head.
-        let head_confidence = if use_probe {
+        // 3. Finalize `confidence_head` (`code = 2`) whenever accumulated for gating or tracing.
+        let head_confidence = if use_probe_for_run {
             rt.working_probe
                 .as_ref()
                 .map(|acc| acc.finalize_confidence(&self.model))
                 .transpose()?
                 .flatten()
+        } else {
+            None
+        };
+        let gating_head_confidence = if use_probe_for_gating {
+            head_confidence
         } else {
             None
         };
@@ -355,7 +475,7 @@ impl AgentBackend for NeedleBackend {
             &req.normalized_tools,
             &req.utterance,
             req.system.as_deref(),
-            head_confidence,
+            gating_head_confidence,
             generated.min_call_token_prob,
             ValidationOptions {
                 triggered,
@@ -379,7 +499,7 @@ impl AgentBackend for NeedleBackend {
                 triggered,
                 ungrounded = ?validated.ungrounded,
                 rules_applied = ?validated.rules_applied,
-                head_confidence = ?head_confidence,
+                head_confidence = ?gating_head_confidence,
                 min_call_token_prob = ?generated.min_call_token_prob,
                 combined_confidence = ?validated.confidence,
                 "applied post-decode grounding rules"
@@ -391,6 +511,36 @@ impl AgentBackend for NeedleBackend {
             parsed.text = None;
         }
 
+        let trace = if req.capture_trace {
+            let cached_prefix_tokens = if prefix_cache_hit { prefix_len } else { 0 };
+            let prefilled_tokens = if prefix_cache_hit {
+                suffix_tokens.len()
+            } else {
+                prompt_tokens
+            };
+            Some(InferenceTraceDetails {
+                prefill_ms: prefix_prepare_ms + suffix_prefill_ms,
+                decode_ms,
+                cached_prefix_tokens,
+                prefilled_tokens,
+                matched_triggers: matched,
+                min_calls_forced: triggered_mask.is_some(),
+                token_steps: token_steps.unwrap_or_default(),
+                head_confidence,
+                min_call_token_prob: generated.min_call_token_prob,
+                negated: validated.negation,
+                ungrounded: validated.ungrounded,
+                rules_applied: validated
+                    .rules_applied
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                suppressed_calls: validated.suppressed_calls.len(),
+            })
+        } else {
+            None
+        };
+
         Ok(InferenceResult {
             raw_output,
             parsed,
@@ -399,6 +549,7 @@ impl AgentBackend for NeedleBackend {
             prefix_cache_hit,
             prompt_tokens,
             completion_tokens,
+            trace,
         })
     }
 
@@ -421,6 +572,30 @@ impl AgentBackend for NeedleBackend {
 
     fn prefix_cache_stats(&self) -> PrefixCacheStats {
         self.state.lock().map(|g| g.stats).unwrap_or_default()
+    }
+
+    fn model_introspection(&self, depth: usize) -> Option<NeedleModelIntrospection> {
+        self.model.introspect(depth).ok()
+    }
+
+    fn unpaged_bytes_saved(&self, depth: usize) -> usize {
+        self.model.unpaged_bytes_saved(depth).unwrap_or(0)
+    }
+
+    fn active_engram_sites(&self, depth: usize) -> Vec<usize> {
+        self.model.active_engram_sites(depth).unwrap_or_default()
+    }
+
+    fn global_attention_layers(&self) -> Vec<usize> {
+        self.model.global_attention_layers()
+    }
+
+    fn sliding_window(&self) -> usize {
+        self.model.header().sliding_window
+    }
+
+    fn max_layers(&self) -> usize {
+        self.model.header().num_layers
     }
 }
 

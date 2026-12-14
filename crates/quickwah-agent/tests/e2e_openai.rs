@@ -77,6 +77,7 @@ impl AgentBackend for MockBackend {
             prefix_cache_hit: hit,
             prompt_tokens: req.prefix_text.len() / 4 + req.turn_suffix.len() / 4,
             completion_tokens: 16,
+            trace: None,
         })
     }
 
@@ -1132,6 +1133,7 @@ fn real_needle_working_kv_reuse_conditional_probe_and_think_budget() {
             max_think_tokens,
             use_grammar: true,
             compute_confidence,
+            capture_trace: false,
         }
     };
 

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::TtsError;
 
@@ -54,7 +54,7 @@ pub struct ModelEntry {
 }
 
 /// Model architecture hyperparameters shared by `kitten-tts-2-nano` and `kitten-tts-2-pico`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ArchitectureConfig {
     pub hidden_dim: usize,
     pub n_layer: usize,
@@ -68,7 +68,7 @@ pub struct ArchitectureConfig {
 }
 
 /// `istftnet_mini_2` decoder hyperparameters.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DecoderConfig {
     #[serde(rename = "type")]
     pub decoder_type: String,
@@ -82,7 +82,7 @@ pub struct DecoderConfig {
 }
 
 /// Weight-tied PL-BERT (ALBERT) hyperparameters.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AlbertConfig {
     pub vocab_size: usize,
     pub embedding_size: usize,
@@ -102,12 +102,75 @@ const fn default_layer_norm_eps() -> f32 {
 }
 
 /// Voice metadata from `config.json`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct VoiceMeta {
     pub key: String,
     pub name: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// Compact serializable summary of [`ArchitectureConfig`] hyperparameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArchitectureSummary {
+    pub hidden_dim: usize,
+    pub n_layer: usize,
+    pub n_token: usize,
+    pub n_mels: usize,
+    pub style_dim: usize,
+    pub max_dur: usize,
+    pub text_encoder_kernel_size: usize,
+    pub decoder_type: String,
+    pub upsample_rates: Vec<usize>,
+    pub upsample_initial_channel: usize,
+    pub resblock_kernel_sizes: Vec<usize>,
+    pub gen_istft_n_fft: usize,
+    pub gen_istft_hop_size: usize,
+    pub albert_vocab_size: usize,
+    pub albert_embedding_size: usize,
+    pub albert_hidden_size: usize,
+    pub albert_num_hidden_layers: usize,
+    pub albert_num_attention_heads: usize,
+    pub albert_intermediate_size: usize,
+}
+
+impl From<&ArchitectureConfig> for ArchitectureSummary {
+    fn from(arch: &ArchitectureConfig) -> Self {
+        Self {
+            hidden_dim: arch.hidden_dim,
+            n_layer: arch.n_layer,
+            n_token: arch.n_token,
+            n_mels: arch.n_mels,
+            style_dim: arch.style_dim,
+            max_dur: arch.max_dur,
+            text_encoder_kernel_size: arch.text_encoder_kernel_size,
+            decoder_type: arch.decoder.decoder_type.clone(),
+            upsample_rates: arch.decoder.upsample_rates.clone(),
+            upsample_initial_channel: arch.decoder.upsample_initial_channel,
+            resblock_kernel_sizes: arch.decoder.resblock_kernel_sizes.clone(),
+            gen_istft_n_fft: arch.decoder.gen_istft_n_fft,
+            gen_istft_hop_size: arch.decoder.gen_istft_hop_size,
+            albert_vocab_size: arch.albert.vocab_size,
+            albert_embedding_size: arch.albert.embedding_size,
+            albert_hidden_size: arch.albert.hidden_size,
+            albert_num_hidden_layers: arch.albert.num_hidden_layers,
+            albert_num_attention_heads: arch.albert.num_attention_heads,
+            albert_intermediate_size: arch.albert.intermediate_size,
+        }
+    }
+}
+
+/// Infer the `KittenTTS` 2 model tier (`"pico"` vs `"nano"`) from architecture hidden dimensions.
+///
+/// `kitten-tts-2-nano` uses `hidden_dim = 256` and `albert.hidden_size = 768`,
+/// while `kitten-tts-2-pico` uses `hidden_dim = 192` and `albert.hidden_size = 384`.
+#[must_use]
+pub const fn infer_model_tier(arch: &ArchitectureConfig) -> &'static str {
+    if arch.hidden_dim >= 256 || arch.albert.hidden_size >= 768 {
+        "nano"
+    } else {
+        "pico"
+    }
 }
 
 impl RepoConfig {

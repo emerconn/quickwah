@@ -17,15 +17,18 @@ use arc_swap::ArcSwap;
 use ha_client::HaRegistry;
 
 use needle_engine::prompt::{NormalizedTools, to_snake_case};
-use needle_engine::{format_first_user_turn, format_prefix, normalize_openai_tools};
+use needle_engine::{
+    active_layers_for_num_layers, format_first_user_turn, format_prefix, normalize_openai_tools,
+};
 use serde_json::Value;
 use tracing::{debug, info};
 
 use crate::AgentError;
-use crate::backend::{AgentBackend, InferenceRequest, PrefixKey};
+use crate::backend::{AgentBackend, InferenceRequest, InferenceResult, PrefixKey};
 use crate::config::AgentConfig;
 use crate::gating::{
-    ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, evaluate_confidence_with_trigger,
+    ConfidenceDecision, DEFAULT_REFUSAL_MESSAGE, ENGINE_CONFIDENCE_FLOOR,
+    evaluate_confidence_with_trigger,
 };
 use crate::openai::{
     ChatCompletionRequest, ChatCompletionResponse, ChatMessage, FunctionCallOutput, ToolCallOutput,
@@ -33,9 +36,14 @@ use crate::openai::{
 };
 use crate::shortlist::{
     EntitySummary, HybridShortlister, ShortlistConfig, ToolShortlister, extract_tool_search_text,
+    score_entities_detailed, score_tools_detailed,
 };
 use crate::templates::{
     ExecutedToolCall, FollowupResolution, resolve_tool_followup, safe_query_followup_fallback,
+};
+use crate::trace::{
+    AgentTraceObserver, AgentTurnTimings, AgentTurnTrace, ConfidenceTrace, PrefixCacheTrace,
+    ShortlistTrace, TracedToolCall, TriggersTrace, preview_text,
 };
 
 /// Maximum cached tool search-text embeddings retained in [`ConversationAgent`].
@@ -48,6 +56,7 @@ pub struct ConversationAgent {
     config: AgentConfig,
     entities: Vec<EntitySummary>,
     ha_registry: Option<Arc<ArcSwap<HaRegistry>>>,
+    trace_observer: Option<Arc<dyn AgentTraceObserver>>,
     tool_embed_cache: Mutex<HashMap<(String, usize), Vec<f32>>>,
     request_counter: AtomicU64,
 }
@@ -62,6 +71,7 @@ impl ConversationAgent {
             config,
             entities: Vec::new(),
             ha_registry: None,
+            trace_observer: None,
             tool_embed_cache: Mutex::new(HashMap::new()),
             request_counter: AtomicU64::new(1),
         }
@@ -88,6 +98,23 @@ impl ConversationAgent {
         self
     }
 
+    /// Attaches an optional X-Ray trace observer hook for live `/v1/chat/completions` turns.
+    ///
+    /// When `None` (default for standalone `quickwah-agent`) or when
+    /// [`AgentTraceObserver::should_capture`] returns `false`, live turns incur zero tracing
+    /// overhead.
+    #[must_use]
+    pub fn with_trace_observer(mut self, observer: Arc<dyn AgentTraceObserver>) -> Self {
+        self.trace_observer = Some(observer);
+        self
+    }
+
+    /// Returns a reference to the live Home Assistant registry handle, if configured.
+    #[must_use]
+    pub fn ha_registry(&self) -> Option<&Arc<ArcSwap<HaRegistry>>> {
+        self.ha_registry.as_ref()
+    }
+
     /// Returns a reference to the agent's [`AgentConfig`].
     #[must_use]
     pub const fn config(&self) -> &AgentConfig {
@@ -98,6 +125,192 @@ impl ConversationAgent {
     #[must_use]
     pub fn backend(&self) -> &Arc<dyn AgentBackend> {
         &self.backend
+    }
+
+    /// Runs a self-contained dry-run turn with full X-Ray tracing enabled and zero external
+    /// Home Assistant mutations.
+    ///
+    /// Uses the live `HaRegistry` when populated, falling back to configured static entities or
+    /// `fallback_entities`, and uses `fallback_tools` for schema compilation and shortlisting.
+    /// Does not invoke `self.trace_observer` so callers (such as `/api/ui/sandbox/agent`) control
+    /// ring-buffer storage directly without duplicate records.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_sandbox_dry_run(
+        &self,
+        prompt: &str,
+        depth_override: Option<usize>,
+        fallback_tools: Option<&[Value]>,
+        fallback_entities: Option<&[EntitySummary]>,
+    ) -> Result<AgentTurnTrace, AgentError> {
+        let utterance = prompt.trim();
+        if utterance.is_empty() {
+            return Err(AgentError::InvalidRequest(
+                "sandbox prompt must not be empty".to_owned(),
+            ));
+        }
+
+        let max_layers = self.backend.max_layers();
+        let depth = depth_override.unwrap_or(self.config.depth);
+        let active_layers = active_layers_for_num_layers(depth, max_layers)?;
+        let raw_tools = fallback_tools.unwrap_or(&[]);
+
+        let turn_start = Instant::now();
+        let live_registry = self.ha_registry.as_ref().map(|reg| reg.load());
+        let entity_pool: Vec<EntitySummary> = if let Some(ref reg) = live_registry {
+            let from_reg = EntitySummary::from_ha_registry(reg);
+            if from_reg.is_empty() {
+                if self.entities.is_empty() {
+                    fallback_entities.unwrap_or(&[]).to_vec()
+                } else {
+                    self.entities.clone()
+                }
+            } else {
+                from_reg
+            }
+        } else if self.entities.is_empty() {
+            fallback_entities.unwrap_or(&[]).to_vec()
+        } else {
+            self.entities.clone()
+        };
+
+        let shortlist_start = Instant::now();
+        let shortlist_entity_cfg = ShortlistConfig {
+            max_items: self.config.effective_max_entities(),
+            ..ShortlistConfig::for_entities()
+        };
+        let query_embedding = if !raw_tools.is_empty() || !entity_pool.is_empty() {
+            self.backend.embed(utterance, depth)?
+        } else {
+            None
+        };
+        let shortlisted_entities = score_entities_detailed(
+            &entity_pool,
+            utterance,
+            query_embedding.as_deref(),
+            None,
+            &shortlist_entity_cfg,
+        );
+
+        if raw_tools.is_empty() {
+            let shortlist_ms = shortlist_start.elapsed().as_secs_f64() * 1000.0;
+            let total_ms = turn_start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(AgentTurnTrace {
+                prompt_user: utterance.to_owned(),
+                reply_text: Some(DEFAULT_REFUSAL_MESSAGE.to_owned()),
+                thinking: None,
+                tool_calls: Vec::new(),
+                depth,
+                max_layers,
+                active_layers,
+                active_engram_sites: self.backend.active_engram_sites(depth),
+                global_attention_layers: self.backend.global_attention_layers(),
+                sliding_window: self.backend.sliding_window(),
+                unpaged_bytes_saved: self.backend.unpaged_bytes_saved(depth),
+                timings: AgentTurnTimings {
+                    shortlist_ms,
+                    prefill_ms: 0.0,
+                    decode_ms: 0.0,
+                    total_ms,
+                },
+                shortlist: ShortlistTrace {
+                    total_entities: entity_pool.len(),
+                    shortlisted_entities,
+                    total_tools: 0,
+                    shortlisted_tools: Vec::new(),
+                },
+                prefix_cache: PrefixCacheTrace::default(),
+                triggers: TriggersTrace::default(),
+                token_steps: Vec::new(),
+                confidence: ConfidenceTrace {
+                    head_score: None,
+                    min_call_token_prob: None,
+                    combined_score: None,
+                    engine_floor: ENGINE_CONFIDENCE_FLOOR,
+                    confirm_threshold: self.config.confidence.confirm,
+                    act_threshold: self.config.confidence.act,
+                    decision: "refuse".to_owned(),
+                    negated: false,
+                    grounded: true,
+                    notes: vec!["no tools provided for dry-run turn".to_owned()],
+                },
+            });
+        }
+
+        let (shortlisted_tools, shortlisted_tool_traces) = self
+            .shortlist_request_tools_with_trace(
+                raw_tools,
+                utterance,
+                depth,
+                query_embedding.as_deref(),
+            )?;
+        let shortlist_ms = shortlist_start.elapsed().as_secs_f64() * 1000.0;
+
+        let system = if raw_tools_have_target_enums(raw_tools) {
+            None
+        } else {
+            format_entity_context(&entity_pool, &self.config)
+        };
+
+        let mut normalized = normalize_openai_tools(&shortlisted_tools)?;
+        simplify_ha_tool_names(&mut normalized);
+        compact_normalized_tools(&mut normalized.tools);
+
+        let prefix_text = format_prefix(system.as_deref(), &normalized.tools)?;
+        let prefix_key = PrefixKey::compute(&prefix_text, depth);
+        let turn_suffix = format_first_user_turn(utterance);
+
+        let infer_req = InferenceRequest {
+            system,
+            normalized_tools: normalized.tools,
+            triggers: normalized.triggers,
+            utterance: utterance.to_owned(),
+            prefix_key,
+            prefix_text: prefix_text.clone(),
+            turn_suffix: turn_suffix.clone(),
+            depth,
+            max_new_tokens: self.config.max_new_tokens.min(1024),
+            max_think_tokens: self.config.max_think_tokens,
+            use_grammar: self.config.use_grammar,
+            compute_confidence: self.config.confidence.is_enabled(),
+            capture_trace: true,
+        };
+
+        let infer_start = Instant::now();
+        let result = self.backend.infer(&infer_req)?;
+        let infer_ms = infer_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (decision, reply_text, final_calls) = self.finalize_turn_outcome(
+            &result,
+            &normalized.aliases,
+            live_registry.as_deref().map(Arc::as_ref),
+            utterance,
+            raw_tools,
+        );
+
+        let total_ms = turn_start.elapsed().as_secs_f64() * 1000.0;
+        let shortlist = ShortlistTrace {
+            total_entities: entity_pool.len(),
+            shortlisted_entities,
+            total_tools: raw_tools.len(),
+            shortlisted_tools: shortlisted_tool_traces,
+        };
+
+        Ok(self.build_agent_turn_trace(
+            utterance,
+            depth,
+            max_layers,
+            active_layers,
+            &prefix_text,
+            &turn_suffix,
+            &result,
+            shortlist,
+            shortlist_ms,
+            infer_ms,
+            total_ms,
+            decision,
+            reply_text,
+            final_calls,
+        ))
     }
 
     /// Handles a single `/v1/chat/completions` request end-to-end.
@@ -173,6 +386,10 @@ impl ConversationAgent {
         model_name: String,
     ) -> Result<ChatCompletionResponse, AgentError> {
         let turn_start = Instant::now();
+        let capture_trace = self
+            .trace_observer
+            .as_ref()
+            .is_some_and(|obs| obs.should_capture());
 
         // 3. Extract and normalize the static system prompt and latest user utterance.
         // Move dynamic HA clock lines out of `system` into `turn_suffix` so they never bust
@@ -237,7 +454,41 @@ impl ConversationAgent {
 
         // 4. Shortlist tools when count exceeds cap (<= 20–24) using lexical + optional probe embeddings.
         let shortlist_start = Instant::now();
-        let shortlisted_tools = self.shortlist_request_tools(raw_tools, &utterance)?;
+        let (shortlisted_tools, shortlist_trace) = if capture_trace {
+            let query_embedding = self.backend.embed(&utterance, self.config.depth)?;
+            let entity_pool = live_registry.as_deref().map_or_else(
+                || self.entities.clone(),
+                |reg| EntitySummary::from_ha_registry(reg),
+            );
+            let entity_cfg = ShortlistConfig {
+                max_items: self.config.effective_max_entities(),
+                ..ShortlistConfig::for_entities()
+            };
+            let shortlisted_entities = score_entities_detailed(
+                &entity_pool,
+                &utterance,
+                query_embedding.as_deref(),
+                None,
+                &entity_cfg,
+            );
+            let (tools, shortlisted_tools_trace) = self.shortlist_request_tools_with_trace(
+                raw_tools,
+                &utterance,
+                self.config.depth,
+                query_embedding.as_deref(),
+            )?;
+            (
+                tools,
+                Some(ShortlistTrace {
+                    total_entities: entity_pool.len(),
+                    shortlisted_entities,
+                    total_tools: raw_tools.len(),
+                    shortlisted_tools: shortlisted_tools_trace,
+                }),
+            )
+        } else {
+            (self.shortlist_request_tools(raw_tools, &utterance)?, None)
+        };
         let shortlist_elapsed = shortlist_start.elapsed();
 
         // 5. Normalize OpenAI tools: unwrap `function`, `snake_case` + alias table, strip `triggers`/untrained keys,
@@ -276,13 +527,14 @@ impl ConversationAgent {
             triggers: normalized.triggers,
             utterance: utterance.clone(),
             prefix_key,
-            prefix_text,
-            turn_suffix,
+            prefix_text: prefix_text.clone(),
+            turn_suffix: turn_suffix.clone(),
             depth: self.config.depth,
             max_new_tokens,
             max_think_tokens: self.config.max_think_tokens,
             use_grammar: self.config.use_grammar,
             compute_confidence: self.config.confidence.is_enabled(),
+            capture_trace,
         };
 
         let infer_start = Instant::now();
@@ -326,41 +578,112 @@ impl ConversationAgent {
             );
         }
 
-        // 7. Handle explicit refusal `<tool_call>[]</tool_call>` or plain text reply.
-        if result.parsed.is_refusal() {
-            return Ok(ChatCompletionResponse::text_reply(
+        let (decision, reply_text, final_calls) = self.finalize_turn_outcome(
+            &result,
+            &normalized.aliases,
+            live_registry.as_deref().map(Arc::as_ref),
+            &utterance,
+            raw_tools,
+        );
+
+        if let (Some(observer), Some(shortlist)) = (self.trace_observer.as_ref(), shortlist_trace) {
+            let max_layers = self.backend.max_layers();
+            let active_layers =
+                active_layers_for_num_layers(self.config.depth, max_layers).unwrap_or_default();
+            let trace = self.build_agent_turn_trace(
+                &utterance,
+                self.config.depth,
+                max_layers,
+                active_layers,
+                &prefix_text,
+                &turn_suffix,
+                &result,
+                shortlist,
+                shortlist_elapsed.as_secs_f64() * 1000.0,
+                infer_elapsed.as_secs_f64() * 1000.0,
+                turn_start.elapsed().as_secs_f64() * 1000.0,
+                decision,
+                reply_text.clone(),
+                final_calls.clone(),
+            );
+            observer.on_turn_trace(trace);
+        }
+
+        if decision == "act" && !final_calls.is_empty() {
+            let mut openai_calls = Vec::with_capacity(final_calls.len());
+            let mut logged_calls = Vec::with_capacity(final_calls.len());
+            for (idx, call) in final_calls.into_iter().enumerate() {
+                let arguments = serde_json::to_string(&call.arguments)?;
+                logged_calls.push(format!("{}({arguments})", call.name));
+                openai_calls.push(ToolCallOutput {
+                    id: format!("call_{completion_id}_{idx}"),
+                    kind: "function".to_owned(),
+                    function: FunctionCallOutput {
+                        name: call.name,
+                        arguments,
+                    },
+                });
+            }
+            info!(
+                utterance = %utterance,
+                calls = ?logged_calls,
+                "emitted agent tool calls"
+            );
+            Ok(ChatCompletionResponse::tool_calls_reply(
                 completion_id,
                 model_name,
-                DEFAULT_REFUSAL_MESSAGE.to_owned(),
+                openai_calls,
                 usage,
-            ));
+            ))
+        } else {
+            let reply = reply_text.unwrap_or_else(|| DEFAULT_REFUSAL_MESSAGE.to_owned());
+            Ok(ChatCompletionResponse::text_reply(
+                completion_id,
+                model_name,
+                reply,
+                usage,
+            ))
+        }
+    }
+
+    fn finalize_turn_outcome(
+        &self,
+        result: &InferenceResult,
+        aliases: &needle_engine::ToolAliasMap,
+        live_registry: Option<&HaRegistry>,
+        utterance: &str,
+        raw_tools: &[Value],
+    ) -> (&'static str, Option<String>, Vec<TracedToolCall>) {
+        // 7. Handle explicit refusal `<tool_call>[]</tool_call>` or plain text reply.
+        if result.parsed.is_refusal() {
+            return (
+                "refuse",
+                Some(DEFAULT_REFUSAL_MESSAGE.to_owned()),
+                Vec::new(),
+            );
         }
 
         if result.parsed.tool_calls.is_empty() {
             let reply = result
                 .parsed
                 .text
+                .clone()
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_REFUSAL_MESSAGE.to_owned());
-            return Ok(ChatCompletionResponse::text_reply(
-                completion_id,
-                model_name,
-                reply,
-                usage,
-            ));
+            let decision = if reply == DEFAULT_REFUSAL_MESSAGE {
+                "refuse"
+            } else {
+                "text"
+            };
+            return (decision, Some(reply), Vec::new());
         }
 
         // 8. Restore original Home Assistant tool & argument property names, sanitize HA
         //    domain/device_class/placeholder arguments and hallucinated `area`/`floor` values
         //    against the live HA registry, and deduplicate redundant calls.
-        let mut restored_calls = result.parsed.tool_calls;
-        normalized.aliases.restore_calls(&mut restored_calls);
-        sanitize_ha_tool_arguments(
-            &mut restored_calls,
-            live_registry.as_deref().map(Arc::as_ref),
-            &utterance,
-            raw_tools,
-        );
+        let mut restored_calls = result.parsed.tool_calls.clone();
+        aliases.restore_calls(&mut restored_calls);
+        sanitize_ha_tool_arguments(&mut restored_calls, live_registry, utterance, raw_tools);
         dedupe_tool_calls(&mut restored_calls);
 
         // 9. Apply confidence_head sigmoid gating (act / confirm / refuse) with trigger bypass.
@@ -371,45 +694,205 @@ impl ConversationAgent {
             result.triggered,
         ) {
             ConfidenceDecision::Act => {
-                let mut openai_calls = Vec::with_capacity(restored_calls.len());
-                let mut logged_calls = Vec::with_capacity(restored_calls.len());
-                for (idx, call) in restored_calls.into_iter().enumerate() {
-                    let arguments = serde_json::to_string(&call.arguments)?;
-                    logged_calls.push(format!("{}({arguments})", call.name));
-                    openai_calls.push(ToolCallOutput {
-                        id: format!("call_{completion_id}_{idx}"),
-                        kind: "function".to_owned(),
-                        function: FunctionCallOutput {
-                            name: call.name,
-                            arguments,
-                        },
-                    });
-                }
-                info!(
-                    utterance = %utterance,
-                    calls = ?logged_calls,
-                    "emitted agent tool calls"
-                );
-                Ok(ChatCompletionResponse::tool_calls_reply(
-                    completion_id,
-                    model_name,
-                    openai_calls,
-                    usage,
-                ))
+                let traced = restored_calls
+                    .into_iter()
+                    .map(|c| TracedToolCall {
+                        name: c.name,
+                        arguments: c.arguments,
+                    })
+                    .collect();
+                ("act", None, traced)
             }
-            ConfidenceDecision::Confirm { prompt } => Ok(ChatCompletionResponse::text_reply(
-                completion_id,
-                model_name,
-                prompt,
-                usage,
-            )),
-            ConfidenceDecision::Refuse { message } => Ok(ChatCompletionResponse::text_reply(
-                completion_id,
-                model_name,
-                message,
-                usage,
-            )),
+            ConfidenceDecision::Confirm { prompt } => ("confirm", Some(prompt), Vec::new()),
+            ConfidenceDecision::Refuse { message } => ("refuse", Some(message), Vec::new()),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_agent_turn_trace(
+        &self,
+        utterance: &str,
+        depth: usize,
+        max_layers: usize,
+        active_layers: Vec<usize>,
+        prefix_text: &str,
+        turn_suffix: &str,
+        result: &InferenceResult,
+        shortlist: ShortlistTrace,
+        shortlist_ms: f64,
+        infer_ms: f64,
+        total_ms: f64,
+        decision: &'static str,
+        reply_text: Option<String>,
+        tool_calls: Vec<TracedToolCall>,
+    ) -> AgentTurnTrace {
+        let details = result.trace.as_ref();
+        let (prefill_ms, decode_ms) =
+            details.map_or((0.0, infer_ms), |d| (d.prefill_ms, d.decode_ms));
+        let cached_tokens = details.map_or_else(
+            || {
+                if result.prefix_cache_hit {
+                    result.prompt_tokens
+                } else {
+                    0
+                }
+            },
+            |d| d.cached_prefix_tokens,
+        );
+        let prefilled_tokens = details.map_or_else(
+            || result.prompt_tokens.saturating_sub(cached_tokens),
+            |d| d.prefilled_tokens,
+        );
+        let matched_tools = details.map_or_else(Vec::new, |d| d.matched_triggers.clone());
+        let min_calls_forced = details.map_or(result.triggered, |d| d.min_calls_forced);
+        let token_steps = details.map_or_else(Vec::new, |d| d.token_steps.clone());
+
+        let mut notes = Vec::new();
+        if let Some(d) = details {
+            if d.negated {
+                notes.push("negated or prohibited utterance detected".to_owned());
+            }
+            for field in &d.ungrounded {
+                notes.push(format!("ungrounded argument: {field}"));
+            }
+            for rule in &d.rules_applied {
+                notes.push(format!("validation rule: {rule}"));
+            }
+            if d.suppressed_calls > 0 {
+                notes.push(format!(
+                    "suppressed {} tool call(s) during validation",
+                    d.suppressed_calls
+                ));
+            }
+        }
+        if result.triggered {
+            notes.push("trigger regex matched; grammar narrowed with min_calls=1".to_owned());
+        }
+
+        let grounded = details.is_none_or(|d| d.ungrounded.is_empty());
+
+        AgentTurnTrace {
+            prompt_user: utterance.to_owned(),
+            reply_text,
+            thinking: result.parsed.thinking.clone(),
+            tool_calls,
+            depth,
+            max_layers,
+            active_layers,
+            active_engram_sites: self.backend.active_engram_sites(depth),
+            global_attention_layers: self.backend.global_attention_layers(),
+            sliding_window: self.backend.sliding_window(),
+            unpaged_bytes_saved: self.backend.unpaged_bytes_saved(depth),
+            timings: AgentTurnTimings {
+                shortlist_ms,
+                prefill_ms,
+                decode_ms,
+                total_ms,
+            },
+            shortlist,
+            prefix_cache: PrefixCacheTrace {
+                hit: result.prefix_cache_hit,
+                cached_tokens,
+                prefilled_tokens,
+                total_prompt_tokens: result.prompt_tokens,
+                prompt_prefix_preview: preview_text(prefix_text, 1200),
+                prompt_suffix_preview: preview_text(turn_suffix, 600),
+            },
+            triggers: TriggersTrace {
+                matched_tools,
+                min_calls_forced,
+            },
+            token_steps,
+            confidence: ConfidenceTrace {
+                head_score: details.and_then(|d| d.head_confidence),
+                min_call_token_prob: details.and_then(|d| d.min_call_token_prob),
+                combined_score: result.confidence,
+                engine_floor: ENGINE_CONFIDENCE_FLOOR,
+                confirm_threshold: self.config.confidence.confirm,
+                act_threshold: self.config.confidence.act,
+                decision: decision.to_owned(),
+                negated: details.is_some_and(|d| d.negated),
+                grounded,
+                notes,
+            },
+        }
+    }
+
+    fn shortlist_request_tools_with_trace(
+        &self,
+        raw_tools: &[Value],
+        utterance: &str,
+        depth: usize,
+        query_embedding: Option<&[f32]>,
+    ) -> Result<(Vec<Value>, Vec<crate::trace::ShortlistedToolTrace>), AgentError> {
+        let cap = self.config.effective_max_tools();
+        let has_triggers = raw_tools_have_triggers(raw_tools);
+        let raw_bytes = if has_triggers {
+            0
+        } else {
+            estimated_raw_tools_json_bytes(raw_tools)
+        };
+        let oversized_legacy = !has_triggers && raw_tools.len() > 6 && raw_bytes > 9600;
+        let target_cap = if oversized_legacy {
+            cap.min(8)
+        } else if !has_triggers
+            && raw_bytes > 4800
+            && self.config.max_tools == crate::config::DEFAULT_MAX_TOOLS
+        {
+            cap.min(6)
+        } else {
+            cap
+        };
+
+        let tool_embeddings = if query_embedding.is_some() {
+            let mut vecs = Vec::with_capacity(raw_tools.len());
+            for tool in raw_tools {
+                let text = extract_tool_search_text(tool);
+                if let Some(emb) = self.cached_tool_embed(&text, depth)? {
+                    vecs.push(emb);
+                } else {
+                    break;
+                }
+            }
+            if vecs.len() == raw_tools.len() {
+                Some(vecs)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let shortlist_cfg = ShortlistConfig {
+            max_items: target_cap,
+            ..ShortlistConfig::default()
+        };
+
+        let selected_indices: Vec<usize> = if raw_tools.len() <= cap && !oversized_legacy {
+            (0..raw_tools.len()).collect()
+        } else {
+            self.shortlister.shortlist_tools(
+                raw_tools,
+                utterance,
+                query_embedding,
+                tool_embeddings.as_deref(),
+                &shortlist_cfg,
+            )
+        };
+
+        let traces = score_tools_detailed(
+            raw_tools,
+            Some(&selected_indices),
+            utterance,
+            query_embedding,
+            tool_embeddings.as_deref(),
+            &shortlist_cfg,
+        );
+        let retained = selected_indices
+            .into_iter()
+            .map(|i| raw_tools[i].clone())
+            .collect();
+        Ok((retained, traces))
     }
 
     fn shortlist_request_tools(
@@ -2071,6 +2554,7 @@ unit: fahrenheit";
                     prefix_cache_hit: false,
                     prompt_tokens: 16,
                     completion_tokens: 1,
+                    trace: None,
                 })
             }
         }

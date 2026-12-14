@@ -35,6 +35,7 @@ use crate::runtime::{HaArgs, ThreadArgs, init_rayon, init_tracing, wait_for_shut
 pub use crate::stt_cli::DEFAULT_STT_URI;
 use crate::stt_cli::SttOptions;
 use crate::tts_cli::TtsOptions;
+use crate::ui::{AllInOneUiConfig, AllInOneUiHandler, UiEventBus, WhistleUiSource};
 
 /// Pure-Rust all-in-one local voice assistant suite (STT + Conversation Agent + TTS).
 #[derive(Parser, Debug)]
@@ -203,45 +204,73 @@ pub async fn run() -> Result<()> {
         .as_ref()
         .map(|_| Arc::new(ArcSwap::from_pointee(HaRegistry::default())));
 
-    // 3. Build per-stage server states.
+    // 3. Build per-stage server states and shared all-in-one Web UI bus/observers.
+    let ui_bus = Arc::new(UiEventBus::new());
     let stt_max_concurrent = args.stt.stt_max_concurrent.get();
+    let stt_layers = usize::from(args.stt.stt_layers);
     let transcriber = Arc::new(WhistleTranscriber::new(
         Arc::clone(&whistle_model),
         stt_max_concurrent,
+    ));
+    let stt_ui_source = Arc::new(WhistleUiSource::new(
+        Arc::clone(&transcriber),
+        args.stt.stt_language,
+        stt_layers,
     ));
     let stt_state = Arc::new(
         SttServerState::new(
             transcriber,
             args.stt.stt_language,
-            usize::from(args.stt.stt_layers),
+            stt_layers,
             Arc::clone(&keywords),
             stt_max_concurrent,
         )
-        .with_streaming(stt_stream_config),
+        .with_streaming(stt_stream_config)
+        .with_trace_observer(ui_bus.stt_observer()),
     );
 
+    let agent_vocab_size = needle_model
+        .introspect(agent_config.depth)
+        .map_or(8192, |info| info.architecture.vocab_size);
     let agent_backend = Arc::new(NeedleBackend::new(
         needle_model,
         agent_config.prefix_cache_capacity,
     ));
-    let mut agent = ConversationAgent::new(agent_backend, agent_config);
+    let mut agent = ConversationAgent::new(agent_backend, agent_config)
+        .with_trace_observer(ui_bus.agent_observer(agent_vocab_size));
     if let Some(ref registry) = ha_registry {
         agent = agent.with_ha_registry(Arc::clone(registry));
     }
-    let agent_state = Arc::new(HttpServerState::new(
-        Arc::new(agent),
-        args.agent.agent_max_concurrent.get(),
-    ));
+    let agent = Arc::new(agent);
 
-    let tts_state = Arc::new(TtsServerState::new(
-        tts_engine,
-        TtsServerConfig {
-            default_voice: resolved_default_voice,
-            speed: args.tts.tts_speed,
-            chunk_samples: args.tts.tts_chunk_samples.get(),
-            max_concurrent: args.tts.tts_max_concurrent.get(),
-        },
-    ));
+    let tts_synth: Arc<dyn quickwah_tts::Synthesizer> = Arc::<TtsEngine>::clone(&tts_engine);
+    let ui_handler = Arc::new(AllInOneUiHandler::new(AllInOneUiConfig {
+        bus: Arc::clone(&ui_bus),
+        stt: stt_ui_source,
+        agent: Arc::clone(&agent),
+        tts: tts_synth,
+        tts_default_voice: resolved_default_voice.clone(),
+        tts_default_speed: args.tts.tts_speed,
+        ha_registry: ha_registry.clone(),
+        keywords: Arc::clone(&keywords),
+    }));
+    let agent_state = Arc::new(
+        HttpServerState::new(agent, args.agent.agent_max_concurrent.get())
+            .with_custom_handler(ui_handler),
+    );
+
+    let tts_state = Arc::new(
+        TtsServerState::new(
+            tts_engine,
+            TtsServerConfig {
+                default_voice: resolved_default_voice,
+                speed: args.tts.tts_speed,
+                chunk_samples: args.tts.tts_chunk_samples.get(),
+                max_concurrent: args.tts.tts_max_concurrent.get(),
+            },
+        )
+        .with_trace_observer(ui_bus.tts_observer()),
+    );
 
     // 4. Bind all listeners before spawning tasks so port conflicts fail fast.
     let stt_listener = TcpListener::bind(&stt_bind_addr)

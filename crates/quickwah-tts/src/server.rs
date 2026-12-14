@@ -9,7 +9,10 @@ use tokio::io::{AsyncWrite, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
-use tts_engine::{SynthesisOutput, TtsEngine, TtsError, VoiceMeta};
+use tts_engine::{
+    StyleVectorTrace, SynthesisOutput, TtsEngine, TtsError, TtsModelMetadata, TtsStageTimings,
+    TtsTurnTrace, VoiceMeta, compute_waveform_peaks, samples_to_wav_bytes,
+};
 use wyoming::{
     Attribution, AudioFormat, Info, SynthesizeRequest, TtsProgram, TtsVoice, WyomingEvent,
     build_audio_chunk_event, build_audio_start_event, build_audio_stop_event, build_error_event,
@@ -41,6 +44,25 @@ pub const KITTEN_ATTRIBUTION_NAME: &str = "KittenML";
 /// Upstream model attribution URL advertised in Wyoming `info` responses.
 pub const KITTEN_ATTRIBUTION_URL: &str = "https://github.com/KittenML/KittenTTS";
 
+/// Optional observer hook for live Wyoming TTS synthesis turns.
+///
+/// When attached to [`ServerState`] (for example by the all-in-one `quickwah`
+/// Web UI) and [`Self::is_enabled`] returns `true`, synthesis runs in traced
+/// mode and emits a [`TtsTurnTrace`] plus encoded 24 kHz mono PCM16 WAV bytes
+/// once synthesis completes. When unset (`None`, as in standalone `quickwah-tts`)
+/// or when [`Self::is_enabled`] returns `false`, synthesis uses the standard
+/// untraced streaming path with zero extra overhead.
+pub trait TtsTraceObserver: Send + Sync + 'static {
+    /// Returns `true` when detailed live TTS tracing is currently active.
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    /// Invoked after a traced Wyoming TTS turn completes with the full
+    /// [`TtsTurnTrace`] and encoded 44-byte-header RIFF/WAVE PCM16 LE audio.
+    fn on_tts_turn(&self, trace: TtsTurnTrace, wav_bytes: Vec<u8>);
+}
+
 /// Sync text-to-speech synthesis backend abstraction.
 ///
 /// Implemented for [`TtsEngine`] and mockable in offline protocol/streaming tests.
@@ -60,6 +82,11 @@ pub trait Synthesizer: Send + Sync + 'static {
     /// Resolves an optional voice name, key, or description to a canonical voice key.
     fn resolve_voice_key(&self, voice: Option<&str>) -> Result<&str, TtsError>;
 
+    /// Optional model metadata summary (`tier`, weight byte size, tensor counts, architecture).
+    fn metadata(&self) -> Option<TtsModelMetadata> {
+        None
+    }
+
     /// Synthesizes `text` using the given optional voice and speed multiplier.
     fn synthesize(
         &self,
@@ -67,6 +94,60 @@ pub trait Synthesizer: Send + Sync + 'static {
         voice: Option<&str>,
         speed: f32,
     ) -> Result<SynthesisOutput, TtsError>;
+
+    /// Synthesizes `text` with opt-in X-Ray tracing.
+    ///
+    /// The default implementation delegates to [`Self::synthesize`] and returns a
+    /// minimal [`TtsTurnTrace`]; [`TtsEngine`] overrides this with full G2P,
+    /// style-vector, prosody, and stage-timing capture.
+    fn synthesize_with_trace(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+    ) -> Result<(SynthesisOutput, TtsTurnTrace), TtsError> {
+        let started = Instant::now();
+        let resolved_voice = self.resolve_voice_key(voice)?.to_owned();
+        let output = self.synthesize(text, Some(&resolved_voice), speed)?;
+        let total_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let audio_secs = if output.sample_rate > 0 {
+            (output.samples.len() as f64) / f64::from(output.sample_rate)
+        } else {
+            0.0
+        };
+        let trace = TtsTurnTrace {
+            text: text.to_owned(),
+            normalized_text: text.to_owned(),
+            voice: resolved_voice.clone(),
+            speed,
+            sample_rate: output.sample_rate,
+            audio_duration_ms: audio_secs * 1_000.0,
+            timings: TtsStageTimings {
+                g2p_ms: 0.0,
+                encoder_bert_ms: 0.0,
+                prosody_ms: 0.0,
+                vocoder_ms: total_ms,
+                total_ms,
+                rtf: if audio_secs > 0.0 {
+                    (total_ms / 1_000.0) / audio_secs
+                } else {
+                    0.0
+                },
+            },
+            g2p_words: Vec::new(),
+            tokens: Vec::new(),
+            style_vector: StyleVectorTrace {
+                voice: resolved_voice,
+                row_index: 0,
+                timbre_128: Vec::new(),
+                prosody_128: Vec::new(),
+            },
+            f0_curve_hz: Vec::new(),
+            energy_curve: Vec::new(),
+            waveform_peaks: compute_waveform_peaks(&output.samples, tts_engine::MAX_WAVEFORM_PEAKS),
+        };
+        Ok((output, trace))
+    }
 
     /// Synthesizes `text` incrementally, invoking `on_chunk` with each
     /// post-processed `f32` PCM chunk as soon as it finishes synthesizing.
@@ -91,6 +172,26 @@ pub trait Synthesizer: Send + Sync + 'static {
             Ok(0)
         }
     }
+
+    /// Streaming variant of [`Self::synthesize_with_trace`].
+    fn synthesize_streaming_with_trace(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+        on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<(usize, TtsTurnTrace), TtsError> {
+        let (output, trace) = self.synthesize_with_trace(text, voice, speed)?;
+        if output.samples.is_empty() {
+            return Ok((0, trace));
+        }
+        let accepted = if on_chunk(&output.samples) {
+            output.samples.len()
+        } else {
+            0
+        };
+        Ok((accepted, trace))
+    }
 }
 
 impl Synthesizer for TtsEngine {
@@ -114,6 +215,10 @@ impl Synthesizer for TtsEngine {
         Self::resolve_voice_key(self, voice)
     }
 
+    fn metadata(&self) -> Option<TtsModelMetadata> {
+        Some(Self::metadata(self))
+    }
+
     fn synthesize(
         &self,
         text: &str,
@@ -121,6 +226,15 @@ impl Synthesizer for TtsEngine {
         speed: f32,
     ) -> Result<SynthesisOutput, TtsError> {
         Self::synthesize(self, text, voice, speed)
+    }
+
+    fn synthesize_with_trace(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+    ) -> Result<(SynthesisOutput, TtsTurnTrace), TtsError> {
+        Self::synthesize_with_trace(self, text, voice, speed)
     }
 
     fn synthesize_streaming(
@@ -131,6 +245,16 @@ impl Synthesizer for TtsEngine {
         on_chunk: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<usize, TtsError> {
         Self::synthesize_streaming(self, text, voice, speed, on_chunk)
+    }
+
+    fn synthesize_streaming_with_trace(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        speed: f32,
+        on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<(usize, TtsTurnTrace), TtsError> {
+        Self::synthesize_streaming_with_trace(self, text, voice, speed, on_chunk)
     }
 }
 
@@ -166,6 +290,7 @@ pub struct ServerState {
     chunk_samples: usize,
     semaphore: Arc<Semaphore>,
     info_event: WyomingEvent,
+    trace_observer: Option<Arc<dyn TtsTraceObserver>>,
 }
 
 impl ServerState {
@@ -183,7 +308,22 @@ impl ServerState {
             chunk_samples,
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             info_event,
+            trace_observer: None,
         }
+    }
+
+    /// Attaches an optional [`TtsTraceObserver`] invoked for live Wyoming synthesis turns
+    /// whenever [`TtsTraceObserver::is_enabled`] returns `true`.
+    #[must_use]
+    pub fn with_trace_observer(mut self, observer: Arc<dyn TtsTraceObserver>) -> Self {
+        self.trace_observer = Some(observer);
+        self
+    }
+
+    /// Returns the underlying [`Synthesizer`] handle.
+    #[must_use]
+    pub const fn synthesizer(&self) -> &Arc<dyn Synthesizer> {
+        &self.synthesizer
     }
 
     /// Returns the prebuilt Wyoming `info` event for this server.
@@ -447,6 +587,41 @@ where
     Ok(metrics)
 }
 
+fn spawn_synthesis_worker(
+    state: &Arc<ServerState>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    text: String,
+    voice: String,
+    tx: mpsc::Sender<Vec<f32>>,
+) -> tokio::task::JoinHandle<std::result::Result<usize, TtsError>> {
+    let synth = Arc::clone(&state.synthesizer);
+    let sample_rate = synth.sample_rate();
+    let speed = state.speed;
+    let active_observer = state
+        .trace_observer
+        .as_ref()
+        .filter(|obs| obs.is_enabled())
+        .cloned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(observer) = active_observer {
+            let mut captured_samples = Vec::new();
+            let (total, trace) =
+                synth.synthesize_streaming_with_trace(&text, Some(&voice), speed, &mut |pcm| {
+                    captured_samples.extend_from_slice(pcm);
+                    tx.blocking_send(pcm.to_vec()).is_ok()
+                })?;
+            let wav_bytes = samples_to_wav_bytes(&captured_samples, sample_rate);
+            observer.on_tts_turn(trace, wav_bytes);
+            Ok(total)
+        } else {
+            synth.synthesize_streaming(&text, Some(&voice), speed, &mut |pcm| {
+                tx.blocking_send(pcm.to_vec()).is_ok()
+            })
+        }
+    })
+}
+
 async fn handle_synthesize<W>(
     event: &WyomingEvent,
     peer: SocketAddr,
@@ -473,22 +648,14 @@ where
         return Ok(());
     };
 
-    let synth = Arc::clone(&state.synthesizer);
-    let sample_rate = synth.sample_rate();
+    let sample_rate = state.synthesizer.sample_rate();
     let format = AudioFormat::new(sample_rate, 2, 1);
     let text_chars = text.chars().count();
     let text_for_log = text.clone();
-    let voice_for_task = resolved_voice.clone();
-    let speed = state.speed;
     let started = Instant::now();
 
     let (tx, mut rx) = mpsc::channel::<Vec<f32>>(STREAM_CHANNEL_CAPACITY);
-    let synth_handle = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        synth.synthesize_streaming(&text, Some(&voice_for_task), speed, &mut |pcm| {
-            tx.blocking_send(pcm.to_vec()).is_ok()
-        })
-    });
+    let synth_handle = spawn_synthesis_worker(state, permit, text, resolved_voice.clone(), tx);
 
     let mut metrics = match stream_chunks_to_writer(
         &mut rx,
@@ -681,5 +848,176 @@ mod tests {
         assert!(!is_supported_english_language("fr"));
         assert!(!is_supported_english_language("de-DE"));
         assert!(!is_supported_english_language("english"));
+    }
+
+    struct CountingSynth {
+        voices: Vec<VoiceMeta>,
+        untraced_calls: std::sync::atomic::AtomicUsize,
+        traced_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Synthesizer for CountingSynth {
+        fn model_name(&self) -> &'static str {
+            "Kitten TTS 2 Pico"
+        }
+
+        fn sample_rate(&self) -> u32 {
+            24_000
+        }
+
+        fn available_voices(&self) -> &[VoiceMeta] {
+            &self.voices
+        }
+
+        fn default_voice(&self) -> &'static str {
+            "eleanor"
+        }
+
+        fn resolve_voice_key(&self, voice: Option<&str>) -> Result<&str, TtsError> {
+            match voice {
+                None | Some("") => Ok("eleanor"),
+                Some(v) if v.eq_ignore_ascii_case("eleanor") => Ok("eleanor"),
+                Some(v) => Err(TtsError::UnknownVoice(v.to_owned())),
+            }
+        }
+
+        fn synthesize(
+            &self,
+            _text: &str,
+            voice: Option<&str>,
+            _speed: f32,
+        ) -> Result<SynthesisOutput, TtsError> {
+            let _ = self.resolve_voice_key(voice)?;
+            Ok(SynthesisOutput {
+                samples: vec![0.0, 0.25, -0.25, 0.5],
+                sample_rate: 24_000,
+                durations: vec![1],
+            })
+        }
+
+        fn synthesize_streaming(
+            &self,
+            text: &str,
+            voice: Option<&str>,
+            speed: f32,
+            on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+        ) -> Result<usize, TtsError> {
+            self.untraced_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let out = self.synthesize(text, voice, speed)?;
+            if on_chunk(&out.samples) {
+                Ok(out.samples.len())
+            } else {
+                Ok(0)
+            }
+        }
+
+        fn synthesize_streaming_with_trace(
+            &self,
+            text: &str,
+            voice: Option<&str>,
+            speed: f32,
+            on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+        ) -> Result<(usize, TtsTurnTrace), TtsError> {
+            self.traced_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (out, trace) = self.synthesize_with_trace(text, voice, speed)?;
+            let accepted = if on_chunk(&out.samples) {
+                out.samples.len()
+            } else {
+                0
+            };
+            Ok((accepted, trace))
+        }
+    }
+
+    struct RecordingObserver {
+        enabled: std::sync::atomic::AtomicBool,
+        events: std::sync::Mutex<Vec<(TtsTurnTrace, Vec<u8>)>>,
+    }
+
+    impl TtsTraceObserver for RecordingObserver {
+        fn is_enabled(&self) -> bool {
+            self.enabled.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn on_tts_turn(&self, trace: TtsTurnTrace, wav_bytes: Vec<u8>) {
+            self.events.lock().unwrap().push((trace, wav_bytes));
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_observer_is_zero_overhead_when_disabled_and_emits_wav_when_enabled() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use tokio::io::BufReader;
+
+        let synth = Arc::new(CountingSynth {
+            voices: vec![VoiceMeta {
+                key: "eleanor".to_owned(),
+                name: "Eleanor".to_owned(),
+                description: "Test voice".to_owned(),
+            }],
+            untraced_calls: AtomicUsize::new(0),
+            traced_calls: AtomicUsize::new(0),
+        });
+        let observer = Arc::new(RecordingObserver {
+            enabled: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(
+            ServerState::new(
+                Arc::clone(&synth) as Arc<dyn Synthesizer>,
+                ServerConfig::default(),
+            )
+            .with_trace_observer(Arc::clone(&observer) as Arc<dyn TtsTraceObserver>),
+        );
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+        let mut data = serde_json::Map::new();
+        data.insert(
+            "text".to_owned(),
+            serde_json::Value::String("Hello kitchen.".to_owned()),
+        );
+        let synth_event = WyomingEvent::with_data("synthesize", data);
+
+        // 1. Disabled observer -> untraced streaming path, zero observer invocations.
+        let mut wire_disabled = Vec::new();
+        handle_synthesize(&synth_event, peer, &state, &mut wire_disabled)
+            .await
+            .expect("disabled handle_synthesize");
+        assert_eq!(synth.untraced_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(synth.traced_calls.load(Ordering::SeqCst), 0);
+        assert!(observer.events.lock().unwrap().is_empty());
+
+        // 2. Enabled observer -> traced streaming path + observer receives trace & WAV bytes.
+        observer.enabled.store(true, Ordering::SeqCst);
+        let mut wire_enabled = Vec::new();
+        handle_synthesize(&synth_event, peer, &state, &mut wire_enabled)
+            .await
+            .expect("enabled handle_synthesize");
+        assert_eq!(synth.untraced_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(synth.traced_calls.load(Ordering::SeqCst), 1);
+
+        {
+            let recorded = observer.events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let (trace, wav_bytes) = &recorded[0];
+            assert_eq!(trace.text, "Hello kitchen.");
+            assert_eq!(trace.voice, "eleanor");
+            assert_eq!(trace.sample_rate, 24_000);
+            assert_eq!(&wav_bytes[..4], b"RIFF");
+            assert_eq!(&wav_bytes[8..12], b"WAVE");
+            assert_eq!(wav_bytes.len(), 44 + 4 * 2);
+        }
+
+        // Verify valid Wyoming event sequence was still streamed to the TCP client.
+        let mut reader = BufReader::new(wire_enabled.as_slice());
+        let mut types = Vec::new();
+        while let Some(ev) = read_event(&mut reader).await.expect("read wyoming event") {
+            types.push(ev.event_type);
+        }
+        assert_eq!(types, vec!["audio-start", "audio-chunk", "audio-stop"]);
     }
 }

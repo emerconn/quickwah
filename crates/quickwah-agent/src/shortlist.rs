@@ -4,9 +4,11 @@
 //! L2-normalized 3,072-float `probe_pool` embeddings (`cactus_embed`). Designed to match
 //! the `ha-client::shortlist` contract so `ha-client` can be plugged in seamlessly.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{DEFAULT_MAX_ENTITIES, DEFAULT_MAX_TOOLS, HARD_MAX_TOOLS};
+use crate::trace::{ShortlistedEntityTrace, ShortlistedToolTrace};
 
 /// Shortlisting weights and item cap.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,7 +50,7 @@ impl ShortlistConfig {
 }
 
 /// Lightweight Home Assistant entity summary used for optional entity context shortlisting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntitySummary {
     /// Full entity ID (e.g. `"light.kitchen_ceiling"`).
     pub entity_id: String,
@@ -201,6 +203,137 @@ pub fn shortlist_entities<'a>(
         .take(cap)
         .map(|(i, _)| &entities[i])
         .collect()
+}
+
+/// Scores and shortlists Home Assistant entities with full lexical + embedding score breakdown
+/// for opt-in X-Ray tracing (`ShortlistTrace`).
+#[must_use]
+pub fn score_entities_detailed(
+    entities: &[EntitySummary],
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    entity_embeddings: Option<&[Vec<f32>]>,
+    config: &ShortlistConfig,
+) -> Vec<ShortlistedEntityTrace> {
+    let cap = config.effective_max_items();
+    let query_tokens = tokenize(query);
+    let mut scored: Vec<(usize, ShortlistedEntityTrace)> = entities
+        .iter()
+        .enumerate()
+        .map(|(idx, entity)| {
+            let mut text = format!("{} {} {}", entity.name, entity.domain, entity.entity_id);
+            if let Some(area) = &entity.area {
+                text.push(' ');
+                text.push_str(area);
+            }
+            let lex = lexical_score(&query_tokens, query, &text, &entity.aliases);
+            let emb = match (query_embedding, entity_embeddings.and_then(|e| e.get(idx))) {
+                (Some(q), Some(e)) => cosine_similarity(q, e).max(0.0),
+                _ => 0.0,
+            };
+            let combined = if query_embedding.is_some() && entity_embeddings.is_some() {
+                config.lexical_weight * lex + config.embedding_weight * emb
+            } else {
+                lex
+            };
+            (
+                idx,
+                ShortlistedEntityTrace {
+                    entity_id: entity.entity_id.clone(),
+                    name: entity.name.clone(),
+                    domain: entity.domain.clone(),
+                    area: entity.area.clone(),
+                    lexical_score: lex,
+                    embedding_score: emb,
+                    combined_score: combined,
+                },
+            )
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.1.combined_score
+            .total_cmp(&a.1.combined_score)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    scored.into_iter().take(cap).map(|(_, t)| t).collect()
+}
+
+/// Scores tools with full lexical + embedding score breakdown for opt-in X-Ray tracing.
+///
+/// If `selected_indices` is `Some`, scores and returns those exact shortlisted tool indices
+/// sorted by descending `combined_score`; otherwise scores all `tools` up to `config.effective_max_items()`.
+#[must_use]
+pub fn score_tools_detailed(
+    tools: &[Value],
+    selected_indices: Option<&[usize]>,
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    tool_embeddings: Option<&[Vec<f32>]>,
+    config: &ShortlistConfig,
+) -> Vec<ShortlistedToolTrace> {
+    let query_tokens = tokenize(query);
+    let filtered_query_tokens = filter_query_tokens(&query_tokens);
+    let query_lower = query.to_lowercase();
+    let intents = QueryIntents::from_query(&query_tokens, &query_lower);
+
+    let score_one = |idx: usize, tool: &Value| -> ShortlistedToolTrace {
+        let inner = unwrap_tool_function(tool);
+        let tool_name = inner.get("name").and_then(Value::as_str).unwrap_or("");
+        let description = inner
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let text = extract_tool_search_text(tool);
+        let synonyms = ha_tool_synonyms(tool_name);
+        let lex =
+            lexical_score_with_synonyms(&filtered_query_tokens, &query_lower, &text, synonyms, &[]);
+        let emb = match (query_embedding, tool_embeddings.and_then(|e| e.get(idx))) {
+            (Some(q), Some(t)) => cosine_similarity(q, t).max(0.0),
+            _ => 0.0,
+        };
+        let base_score = if query_embedding.is_some() && tool_embeddings.is_some() {
+            config.lexical_weight * lex + config.embedding_weight * emb
+        } else {
+            lex
+        };
+        let intent_boost = ha_intent_boost(tool_name, &intents, &query_tokens);
+        let core_priority = ha_core_priority(tool_name);
+        ShortlistedToolTrace {
+            name: tool_name.to_owned(),
+            description,
+            lexical_score: lex,
+            embedding_score: emb,
+            combined_score: base_score + intent_boost + core_priority,
+        }
+    };
+
+    let mut scored: Vec<(usize, ShortlistedToolTrace)> = if let Some(indices) = selected_indices {
+        indices
+            .iter()
+            .filter_map(|&idx| tools.get(idx).map(|t| (idx, score_one(idx, t))))
+            .collect()
+    } else {
+        tools
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (idx, score_one(idx, t)))
+            .collect()
+    };
+
+    scored.sort_by(|a, b| {
+        b.1.combined_score
+            .total_cmp(&a.1.combined_score)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let cap = if selected_indices.is_some() {
+        scored.len()
+    } else {
+        config.effective_max_items()
+    };
+    scored.into_iter().take(cap).map(|(_, t)| t).collect()
 }
 
 /// Computes cosine similarity between two equal-length float vectors.

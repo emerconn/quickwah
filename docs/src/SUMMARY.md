@@ -3,6 +3,7 @@
 - [Overview](index.md)
 - [Installation](installation.md)
 - [Usage & Configuration](usage.md)
+- [Web UI](web-ui.md)
 - [Home Assistant LLM API](ha-llm-api.md)
 - [Benchmarks](benchmarks.md)
 
