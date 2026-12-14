@@ -571,8 +571,6 @@ function clampPct(v: number): number {
     color: var(--text-muted);
   }
   .prompt-box {
-    max-height: 120px;
-    overflow-y: auto;
     padding: 8px 10px;
     border-radius: var(--radius-md);
     background: var(--bg);

@@ -7,10 +7,47 @@ interface Props {
   selectedId: string | null;
   livePartial: SttPartialEvent | null;
   onSelect: (id: string) => void;
+  onClear: () => void;
   onLoadSample: () => void;
 }
 
-let { turns, selectedId, livePartial, onSelect, onLoadSample }: Props = $props();
+let { turns, selectedId, livePartial, onSelect, onClear, onLoadSample }: Props = $props();
+
+let stripEl: HTMLDivElement | undefined = $state();
+let canScrollLeft = $state(false);
+let canScrollRight = $state(false);
+
+function syncScrollBounds() {
+  if (!stripEl) {
+    canScrollLeft = false;
+    canScrollRight = false;
+    return;
+  }
+  canScrollLeft = stripEl.scrollLeft > 1;
+  canScrollRight = stripEl.scrollLeft + stripEl.clientWidth < stripEl.scrollWidth - 1;
+}
+
+$effect(() => {
+  void turns.length;
+  const el = stripEl;
+  if (!el) return;
+  syncScrollBounds();
+  const ro = new ResizeObserver(syncScrollBounds);
+  ro.observe(el);
+  return () => ro.disconnect();
+});
+
+function scrollStrip(dir: -1 | 1) {
+  stripEl?.scrollBy({ left: dir * 360, behavior: 'smooth' });
+}
+
+function handleWheel(ev: WheelEvent) {
+  if (!stripEl || stripEl.scrollWidth <= stripEl.clientWidth) return;
+  if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+    ev.preventDefault();
+    stripEl.scrollLeft += ev.deltaY;
+  }
+}
 
 function sourceLabel(src: PipelineTurnRecord['source']): string {
   switch (src) {
@@ -41,7 +78,25 @@ function sourceLabel(src: PipelineTurnRecord['source']): string {
     {/if}
   </div>
 
-  <div class="turn-strip">
+  {#if canScrollLeft || canScrollRight}
+    <button
+      type="button"
+      class="btn nav-btn"
+      disabled={!canScrollLeft}
+      onclick={() => scrollStrip(-1)}
+      aria-label="Scroll ring buffer left"
+      title="Scroll left"
+    >
+      ‹
+    </button>
+  {/if}
+
+  <div
+    class="turn-strip"
+    bind:this={stripEl}
+    onscroll={syncScrollBounds}
+    onwheel={handleWheel}
+  >
     {#if turns.length === 0}
       <div class="empty-strip">
         <span class="muted">No voice turns captured yet — speak to Assist, run the Sandbox, or load a sample trace.</span>
@@ -73,16 +128,45 @@ function sourceLabel(src: PipelineTurnRecord['source']): string {
     {/if}
   </div>
 
-  <button type="button" class="btn sample-btn" onclick={onLoadSample} title="Populate an educational Whistle + Needle 3 + KittenTTS 2 walkthrough trace">
-    Load Sample Walkthrough
-  </button>
+  {#if canScrollLeft || canScrollRight}
+    <button
+      type="button"
+      class="btn nav-btn"
+      disabled={!canScrollRight}
+      onclick={() => scrollStrip(1)}
+      aria-label="Scroll ring buffer right"
+      title="Scroll right"
+    >
+      ›
+    </button>
+  {/if}
+
+  <div class="history-actions">
+    <button
+      type="button"
+      class="btn clear-btn"
+      disabled={turns.length === 0 && !livePartial}
+      onclick={onClear}
+      title="Clear all turns from the ring buffer"
+    >
+      Clear
+    </button>
+    <button
+      type="button"
+      class="btn sample-btn"
+      onclick={onLoadSample}
+      title="Populate an educational Whistle + Needle 3 + KittenTTS 2 walkthrough trace"
+    >
+      Load Sample Walkthrough
+    </button>
+  </div>
 </section>
 
 <style>
   .history-bar {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     padding: 7px 16px;
     background: rgba(14, 20, 31, 0.72);
     border-bottom: 1px solid var(--border);
@@ -113,14 +197,34 @@ function sourceLabel(src: PipelineTurnRecord['source']): string {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .nav-btn {
+    flex-shrink: 0;
+    width: 24px;
+    height: 36px;
+    padding: 0;
+    font-size: 16px;
+    line-height: 1;
+  }
   .turn-strip {
     display: flex;
     align-items: center;
     gap: 7px;
     overflow-x: auto;
+    min-width: 0;
     flex: 1;
-    padding: 2px 0;
+    padding: 2px 0 5px;
     scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .turn-strip::-webkit-scrollbar {
+    height: 5px;
+  }
+  .turn-strip::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .turn-strip::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 3px;
   }
   .empty-strip {
     font-size: 12px;
@@ -192,9 +296,21 @@ function sourceLabel(src: PipelineTurnRecord['source']): string {
     font-size: 9.5px;
     color: var(--text-dim);
   }
+  .history-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .clear-btn,
   .sample-btn {
     flex-shrink: 0;
     font-size: 11.5px;
     padding: 5px 10px;
+  }
+  .clear-btn:hover:not(:disabled) {
+    border-color: rgba(244, 63, 94, 0.45);
+    background: var(--danger-bg);
+    color: #fecdd3;
   }
 </style>

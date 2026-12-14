@@ -1,6 +1,7 @@
 <script lang="ts">
 import { onMount } from 'svelte';
 import {
+  clearTurns,
   fetchCactInspection,
   fetchTurns,
   fetchUiState,
@@ -60,6 +61,17 @@ function loadSampleWalkthrough() {
   }
 }
 
+async function handleClearTurns() {
+  turns = [];
+  selectedTurnId = null;
+  livePartial = null;
+  try {
+    await clearTurns();
+  } catch {
+    // Keep cleared local state on network failure
+  }
+}
+
 async function handleToggleCapture(enabled: boolean) {
   capturePending = true;
   try {
@@ -105,6 +117,11 @@ onMount(() => {
     onTurn: (turn) => {
       livePartial = null;
       upsertTurn(turn, true);
+    },
+    onTurnsCleared: () => {
+      turns = [];
+      selectedTurnId = null;
+      livePartial = null;
     },
     onPartial: (p) => {
       livePartial = p;
@@ -159,6 +176,7 @@ const TABS: ReadonlyArray<{ id: TabId; label: string; dot: string }> = [
     selectedId={selectedTurn?.id ?? null}
     {livePartial}
     onSelect={(id) => (selectedTurnId = id)}
+    onClear={handleClearTurns}
     onLoadSample={loadSampleWalkthrough}
   />
 

@@ -7,7 +7,7 @@
 //! - `GET /`, `GET /assets/app.js`, `GET /assets/app.css`
 //! - `GET /api/ui/state`
 //! - `GET /api/ui/cact`
-//! - `GET /api/ui/turns`
+//! - `GET /api/ui/turns`, `DELETE /api/ui/turns`
 //! - `POST /api/ui/capture`
 //! - `GET /api/ui/events` (`text/event-stream` SSE)
 //! - `POST /api/ui/sandbox/stt`
@@ -666,6 +666,7 @@ impl SttUiSource for WhistleUiSource {
 enum UiSseFrame {
     State(String),
     Turn(String),
+    TurnsCleared,
     SttPartial(String),
 }
 
@@ -674,6 +675,7 @@ impl UiSseFrame {
         match self {
             Self::State(json) => format!("event: state\ndata: {json}\n\n"),
             Self::Turn(json) => format!("event: turn\ndata: {json}\n\n"),
+            Self::TurnsCleared => "event: turns_cleared\ndata: {}\n\n".to_owned(),
             Self::SttPartial(json) => format!("event: stt_partial\ndata: {json}\n\n"),
         }
     }
@@ -746,6 +748,20 @@ impl UiEventBus {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.iter().cloned().collect()
+    }
+
+    /// Clears all stored turns from the ring buffer and notifies connected SSE clients.
+    pub fn clear_turns(&self) {
+        {
+            let mut guard = self
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear();
+        }
+        if self.sse_clients.load(Ordering::Relaxed) > 0 {
+            let _ = self.events_tx.send(UiSseFrame::TurnsCleared);
+        }
     }
 
     /// Allocates the next monotonic turn ID (`"turn-1"`, `"turn-2"`, ...).
@@ -1666,6 +1682,10 @@ impl CustomRouteHandler for AllInOneUiHandler {
                         turns: self.bus.snapshot_turns(),
                     };
                     Some(json_ok(&resp))
+                }
+                ("DELETE", "/api/ui/turns") => {
+                    self.bus.clear_turns();
+                    Some(json_ok(&UiTurnsResponse { turns: Vec::new() }))
                 }
                 ("POST", "/api/ui/capture") => {
                     match serde_json::from_slice::<CaptureToggleRequest>(&req.body) {
@@ -2986,5 +3006,8 @@ mod tests {
         let turns = bus.snapshot_turns();
         assert_eq!(turns.len(), MAX_TURN_HISTORY);
         assert_eq!(turns[0].label, format!("turn {}", MAX_TURN_HISTORY + 4));
+
+        bus.clear_turns();
+        assert_eq!(bus.snapshot_turns().len(), 0);
     }
 }

@@ -803,6 +803,32 @@ mod web_ui_integration {
         assert_eq!(turns.len(), 4);
         assert_eq!(turns[0]["source"], "sandbox_pipeline");
 
+        // Verify DELETE /api/ui/turns empties the ring buffer and emits `event: turns_cleared`
+        let (del_status, _, del_body) = http_request(addr, "DELETE", "/api/ui/turns", None).await;
+        assert_eq!(del_status, 200);
+        let del_json: Value = serde_json::from_slice(&del_body).unwrap();
+        assert_eq!(del_json["turns"].as_array().unwrap().len(), 0);
+
+        let mut saw_cleared_event = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..20 {
+                let mut line = String::new();
+                sse_reader.read_line(&mut line).await.unwrap();
+                if line.trim() == "event: turns_cleared" {
+                    saw_cleared_event = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("SSE turns_cleared event");
+        assert!(saw_cleared_event);
+
+        let (after_status, _, after_body) = http_request(addr, "GET", "/api/ui/turns", None).await;
+        assert_eq!(after_status, 200);
+        let after_json: Value = serde_json::from_slice(&after_body).unwrap();
+        assert_eq!(after_json["turns"].as_array().unwrap().len(), 0);
+
         drop(sse_reader);
         let _ = stop_tx.send(true);
         server_task.await.unwrap().unwrap();

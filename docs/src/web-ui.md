@@ -67,6 +67,7 @@ All endpoints below are served exclusively by the all-in-one `quickwah` binary o
 | `GET /api/ui/state` | Version, uptime, CPU SIMD tier, thread count, RSS, model metadata, and `HaRegistry` / `PrefixKvCache` health |
 | `GET /api/ui/cact` | Live `.cact` binary headers, 28 Lloyd-Max centroids, tensor breakdowns, and unpaged `mmap` stats |
 | `GET /api/ui/turns` | In-memory 24-turn ring buffer of live and sandbox turn traces |
+| `DELETE /api/ui/turns` | Clear all turns from the in-memory ring buffer |
 | `POST /api/ui/capture` | Toggle persistent detailed tensor capture (`trace_capture_enabled`) |
 | `GET /api/ui/events` | Server-Sent Events (`text/event-stream`) stream for live `turn`, `stt_partial`, and `state` updates |
 | `POST /api/ui/sandbox/stt` | Run traced Whistle STT on base64 16 kHz PCM16LE audio |
