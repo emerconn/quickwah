@@ -1,131 +1,135 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { fetchCactInspection, fetchTurns, fetchUiState, setCaptureEnabled, subscribeUiEvents } from './lib/api';
-  import { buildFallbackCactData, buildSampleWalkthroughTurn } from './lib/sampleTrace';
-  import type {
-    CactInspectorResponse,
-    PipelineTurnRecord,
-    SttPartialEvent,
-    TabId,
-    UiStateResponse,
-  } from './lib/types';
+import { onMount } from 'svelte';
+import {
+  fetchCactInspection,
+  fetchTurns,
+  fetchUiState,
+  setCaptureEnabled,
+  subscribeUiEvents,
+} from './lib/api';
+import { buildFallbackCactData, buildSampleWalkthroughTurn } from './lib/sampleTrace';
+import type {
+  CactInspectorResponse,
+  PipelineTurnRecord,
+  SttPartialEvent,
+  TabId,
+  UiStateResponse,
+} from './lib/types';
 
-  import HeaderStrip from './components/HeaderStrip.svelte';
-  import TurnHistoryBar from './components/TurnHistoryBar.svelte';
-  import OverviewWaterfall from './components/OverviewWaterfall.svelte';
-  import SttXray from './components/SttXray.svelte';
-  import AgentXray from './components/AgentXray.svelte';
-  import TtsXray from './components/TtsXray.svelte';
-  import CactExplorer from './components/CactExplorer.svelte';
-  import DryRunSandbox from './components/DryRunSandbox.svelte';
+import HeaderStrip from './components/HeaderStrip.svelte';
+import TurnHistoryBar from './components/TurnHistoryBar.svelte';
+import OverviewWaterfall from './components/OverviewWaterfall.svelte';
+import SttXray from './components/SttXray.svelte';
+import AgentXray from './components/AgentXray.svelte';
+import TtsXray from './components/TtsXray.svelte';
+import CactExplorer from './components/CactExplorer.svelte';
+import DryRunSandbox from './components/DryRunSandbox.svelte';
 
-  const MAX_TURNS = 20;
+const MAX_TURNS = 20;
 
-  let activeTab = $state<TabId>('overview');
-  let uiState = $state<UiStateResponse | null>(null);
-  let cactData = $state<CactInspectorResponse | null>(null);
-  let turns = $state<PipelineTurnRecord[]>([]);
-  let selectedTurnId = $state<string | null>(null);
-  let sseStatus = $state<'connecting' | 'live' | 'reconnecting'>('connecting');
-  let livePartial = $state<SttPartialEvent | null>(null);
-  let capturePending = $state(false);
+let activeTab = $state<TabId>('overview');
+let uiState = $state<UiStateResponse | null>(null);
+let cactData = $state<CactInspectorResponse | null>(null);
+let turns = $state<PipelineTurnRecord[]>([]);
+let selectedTurnId = $state<string | null>(null);
+let sseStatus = $state<'connecting' | 'live' | 'reconnecting'>('connecting');
+let livePartial = $state<SttPartialEvent | null>(null);
+let capturePending = $state(false);
 
-  let selectedTurn = $derived(
-    turns.find((t) => t.id === selectedTurnId) ?? turns[0] ?? null,
-  );
+let selectedTurn = $derived(turns.find((t) => t.id === selectedTurnId) ?? turns[0] ?? null);
 
-  function upsertTurn(turn: PipelineTurnRecord, select = true) {
-    const existingIdx = turns.findIndex((t) => t.id === turn.id);
-    if (existingIdx >= 0) {
-      const next = [...turns];
-      next[existingIdx] = turn;
-      turns = next;
-    } else {
-      turns = [turn, ...turns].slice(0, MAX_TURNS);
-    }
-    if (select) {
-      selectedTurnId = turn.id;
-    }
+function upsertTurn(turn: PipelineTurnRecord, select = true) {
+  const existingIdx = turns.findIndex((t) => t.id === turn.id);
+  if (existingIdx >= 0) {
+    const next = [...turns];
+    next[existingIdx] = turn;
+    turns = next;
+  } else {
+    turns = [turn, ...turns].slice(0, MAX_TURNS);
   }
-
-  function loadSampleWalkthrough() {
-    const sample = buildSampleWalkthroughTurn();
-    upsertTurn(sample, true);
-    if (!cactData) {
-      cactData = buildFallbackCactData();
-    }
+  if (select) {
+    selectedTurnId = turn.id;
   }
+}
 
-  async function handleToggleCapture(enabled: boolean) {
-    capturePending = true;
-    try {
-      const res = await setCaptureEnabled(enabled);
-      if (uiState) {
-        uiState = { ...uiState, trace_capture_enabled: res.trace_capture_enabled };
+function loadSampleWalkthrough() {
+  const sample = buildSampleWalkthroughTurn();
+  upsertTurn(sample, true);
+  if (!cactData) {
+    cactData = buildFallbackCactData();
+  }
+}
+
+async function handleToggleCapture(enabled: boolean) {
+  capturePending = true;
+  try {
+    const res = await setCaptureEnabled(enabled);
+    if (uiState) {
+      uiState = { ...uiState, trace_capture_enabled: res.trace_capture_enabled };
+    }
+  } catch {
+    // Keep current state on network failure
+  } finally {
+    capturePending = false;
+  }
+}
+
+function handleSandboxResult(turn: PipelineTurnRecord, jumpTab?: TabId) {
+  upsertTurn(turn, true);
+  if (jumpTab) activeTab = jumpTab;
+}
+
+onMount(() => {
+  void fetchUiState()
+    .then((s) => (uiState = s))
+    .catch(() => undefined);
+
+  void fetchTurns()
+    .then((res) => {
+      if (res.turns.length > 0) {
+        turns = res.turns.slice(0, MAX_TURNS);
+        selectedTurnId = turns[0].id;
       }
-    } catch {
-      // Keep current state on network failure
-    } finally {
-      capturePending = false;
-    }
-  }
+    })
+    .catch(() => undefined);
 
-  function handleSandboxResult(turn: PipelineTurnRecord, jumpTab?: TabId) {
-    upsertTurn(turn, true);
-    if (jumpTab) activeTab = jumpTab;
-  }
+  void fetchCactInspection()
+    .then((c) => (cactData = c))
+    .catch(() => {
+      if (!cactData) cactData = buildFallbackCactData();
+    });
 
-  onMount(() => {
+  const unsub = subscribeUiEvents({
+    onStatus: (st) => (sseStatus = st),
+    onState: (st) => (uiState = st),
+    onTurn: (turn) => {
+      livePartial = null;
+      upsertTurn(turn, true);
+    },
+    onPartial: (p) => {
+      livePartial = p;
+    },
+  });
+
+  const poll = setInterval(() => {
     void fetchUiState()
       .then((s) => (uiState = s))
       .catch(() => undefined);
+  }, 10_000);
 
-    void fetchTurns()
-      .then((res) => {
-        if (res.turns.length > 0) {
-          turns = res.turns.slice(0, MAX_TURNS);
-          selectedTurnId = turns[0].id;
-        }
-      })
-      .catch(() => undefined);
+  return () => {
+    unsub();
+    clearInterval(poll);
+  };
+});
 
-    void fetchCactInspection()
-      .then((c) => (cactData = c))
-      .catch(() => {
-        if (!cactData) cactData = buildFallbackCactData();
-      });
-
-    const unsub = subscribeUiEvents({
-      onStatus: (st) => (sseStatus = st),
-      onState: (st) => (uiState = st),
-      onTurn: (turn) => {
-        livePartial = null;
-        upsertTurn(turn, true);
-      },
-      onPartial: (p) => {
-        livePartial = p;
-      },
-    });
-
-    const poll = setInterval(() => {
-      void fetchUiState()
-        .then((s) => (uiState = s))
-        .catch(() => undefined);
-    }, 10_000);
-
-    return () => {
-      unsub();
-      clearInterval(poll);
-    };
-  });
-
-  const TABS: ReadonlyArray<{ id: TabId; label: string; dot: string }> = [
-    { id: 'overview', label: '1. Live Overview & Waterfall', dot: 'dot-ok' },
-    { id: 'stt', label: '2. STT X-Ray (Whistle)', dot: 'dot-stt' },
-    { id: 'agent', label: '3. Agent X-Ray (Needle 3)', dot: 'dot-agent' },
-    { id: 'tts', label: '4. TTS X-Ray (KittenTTS 2)', dot: 'dot-tts' },
-    { id: 'cact', label: '5. Inside .cact & Sandbox', dot: 'dot-ok' },
-  ];
+const TABS: ReadonlyArray<{ id: TabId; label: string; dot: string }> = [
+  { id: 'overview', label: '1. Live Overview & Waterfall', dot: 'dot-ok' },
+  { id: 'stt', label: '2. STT X-Ray (Whistle)', dot: 'dot-stt' },
+  { id: 'agent', label: '3. Agent X-Ray (Needle 3)', dot: 'dot-agent' },
+  { id: 'tts', label: '4. TTS X-Ray (KittenTTS 2)', dot: 'dot-tts' },
+  { id: 'cact', label: '5. Inside .cact & Sandbox', dot: 'dot-ok' },
+];
 </script>
 
 <div class="shell">

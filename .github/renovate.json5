@@ -75,10 +75,31 @@
       ],
     },
     {
+      // wait 3 days before opening npm PRs to blunt compromised package publishes
+      matchManagers: [
+        'npm',
+      ],
+      addLabels: [
+        'renovate/source/npm',
+      ],
+      minimumReleaseAge: '3 days',
+    },
+    {
       // one PR for all non-major Cargo updates (keep major updates separate for review)
       groupName: 'cargo dependencies (non-major)',
       matchManagers: [
         'cargo',
+      ],
+      matchUpdateTypes: [
+        'minor',
+        'patch',
+      ],
+    },
+    {
+      // one PR for all non-major npm updates (keep major updates separate for review)
+      groupName: 'npm dependencies (non-major)',
+      matchManagers: [
+        'npm',
       ],
       matchUpdateTypes: [
         'minor',

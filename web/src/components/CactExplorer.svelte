@@ -1,26 +1,28 @@
 <script lang="ts">
-  import { fmtBytes, fmtMB } from '../lib/format';
-  import type { CactInspectorResponse, CactModelInspection } from '../lib/types';
+import { fmtBytes, fmtMB } from '../lib/format';
+import type { CactInspectorResponse, CactModelInspection } from '../lib/types';
 
-  interface Props {
-    cact: CactInspectorResponse | null;
-  }
+interface Props {
+  cact: CactInspectorResponse | null;
+}
 
-  let { cact }: Props = $props();
+let { cact }: Props = $props();
 
-  let selectedModel = $state<'needle' | 'whistle'>('needle');
+let selectedModel = $state<'needle' | 'whistle'>('needle');
 
-  let active = $derived<CactModelInspection | null>(
-    selectedModel === 'needle' ? (cact?.needle ?? cact?.whistle ?? null) : (cact?.whistle ?? cact?.needle ?? null),
-  );
+let active = $derived<CactModelInspection | null>(
+  selectedModel === 'needle'
+    ? (cact?.needle ?? cact?.whistle ?? null)
+    : (cact?.whistle ?? cact?.needle ?? null),
+);
 
-  const CAT_COLORS = ['#22d3ee', '#f59e0b', '#a78bfa', '#34d399', '#fb7185', '#64748b'];
+const CAT_COLORS = ['#22d3ee', '#f59e0b', '#a78bfa', '#34d399', '#fb7185', '#64748b'];
 
-  function centroidX(val: number): number {
-    // Map [-0.26, +0.26] -> [30, 570]
-    const norm = (val + 0.26) / 0.52;
-    return 30 + Math.max(0, Math.min(1, norm)) * 540;
-  }
+function centroidX(val: number): number {
+  // Map [-0.26, +0.26] -> [30, 570]
+  const norm = (val + 0.26) / 0.52;
+  return 30 + Math.max(0, Math.min(1, norm)) * 540;
+}
 </script>
 
 <section class="panel cact-panel">

@@ -1,20 +1,20 @@
 <script lang="ts">
-  import { fmtBytes, fmtMB, fmtUptime } from '../lib/format';
-  import type { UiStateResponse } from '../lib/types';
+import { fmtBytes, fmtMB, fmtUptime } from '../lib/format';
+import type { UiStateResponse } from '../lib/types';
 
-  interface Props {
-    uiState: UiStateResponse | null;
-    sseStatus: 'connecting' | 'live' | 'reconnecting';
-    capturePending: boolean;
-    onToggleCapture: (enabled: boolean) => void;
-  }
+interface Props {
+  uiState: UiStateResponse | null;
+  sseStatus: 'connecting' | 'live' | 'reconnecting';
+  capturePending: boolean;
+  onToggleCapture: (enabled: boolean) => void;
+}
 
-  let { uiState, sseStatus, capturePending, onToggleCapture }: Props = $props();
+let { uiState, sseStatus, capturePending, onToggleCapture }: Props = $props();
 
-  let captureOn = $derived(uiState?.trace_capture_enabled ?? false);
-  let simdTier = $derived(uiState?.hardware.simd_tier ?? 'Detecting…');
-  let rssLabel = $derived(uiState ? fmtBytes(uiState.hardware.rss_bytes) : '—');
-  let threads = $derived(uiState?.hardware.rayon_threads ?? 0);
+let captureOn = $derived(uiState?.trace_capture_enabled ?? false);
+let simdTier = $derived(uiState?.hardware.simd_tier ?? 'Detecting…');
+let rssLabel = $derived(uiState ? fmtBytes(uiState.hardware.rss_bytes) : '—');
+let threads = $derived(uiState?.hardware.rayon_threads ?? 0);
 </script>
 
 <header class="header">

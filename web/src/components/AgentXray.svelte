@@ -1,35 +1,43 @@
 <script lang="ts">
-  import { fmtBytes, fmtMs, fmtPct, NEEDLE3_ENGRAM_SITES, NEEDLE3_GLOBAL_LAYERS } from '../lib/format';
-  import type { AgentTurnTrace } from '../lib/types';
+import {
+  fmtBytes,
+  fmtMs,
+  fmtPct,
+  NEEDLE3_ENGRAM_SITES,
+  NEEDLE3_GLOBAL_LAYERS,
+} from '../lib/format';
+import type { AgentTurnTrace } from '../lib/types';
 
-  interface Props {
-    agent: AgentTurnTrace | null;
-    onLoadSample: () => void;
-    onOpenSandbox: () => void;
+interface Props {
+  agent: AgentTurnTrace | null;
+  onLoadSample: () => void;
+  onOpenSandbox: () => void;
+}
+
+let { agent, onLoadSample, onOpenSandbox }: Props = $props();
+
+let selectedStepIdx = $state(0);
+
+$effect(() => {
+  if (!agent || agent.token_steps.length === 0) {
+    selectedStepIdx = 0;
+    return;
   }
-
-  let { agent, onLoadSample, onOpenSandbox }: Props = $props();
-
-  let selectedStepIdx = $state(0);
-
-  $effect(() => {
-    if (!agent || agent.token_steps.length === 0) {
-      selectedStepIdx = 0;
-      return;
-    }
-    if (selectedStepIdx >= agent.token_steps.length) {
-      selectedStepIdx = 0;
-    }
-  });
-
-  let selectedStep = $derived(agent?.token_steps[selectedStepIdx] ?? null);
-  let activeSet = $derived(new Set(agent?.active_layers ?? []));
-  let activeEngramSet = $derived(new Set(agent?.active_engram_sites ?? []));
-  let globalSet = $derived(new Set(agent?.global_attention_layers ?? Array.from(NEEDLE3_GLOBAL_LAYERS)));
-
-  function clampPct(v: number): number {
-    return Math.max(0, Math.min(100, v * 100));
+  if (selectedStepIdx >= agent.token_steps.length) {
+    selectedStepIdx = 0;
   }
+});
+
+let selectedStep = $derived(agent?.token_steps[selectedStepIdx] ?? null);
+let activeSet = $derived(new Set(agent?.active_layers ?? []));
+let activeEngramSet = $derived(new Set(agent?.active_engram_sites ?? []));
+let globalSet = $derived(
+  new Set(agent?.global_attention_layers ?? Array.from(NEEDLE3_GLOBAL_LAYERS)),
+);
+
+function clampPct(v: number): number {
+  return Math.max(0, Math.min(100, v * 100));
+}
 </script>
 
 {#if !agent}

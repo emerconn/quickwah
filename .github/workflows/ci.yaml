@@ -38,6 +38,7 @@ jobs:
       ha: ${{ steps.filter.outputs.ha }}
       sast: ${{ steps.filter.outputs.sast }}
       actions: ${{ steps.filter.outputs.actions }}
+      web: ${{ steps.filter.outputs.web }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -67,29 +68,30 @@ jobs:
             echo "ha=${8}" >> "$GITHUB_OUTPUT"
             echo "sast=${9}" >> "$GITHUB_OUTPUT"
             echo "actions=${10}" >> "$GITHUB_OUTPUT"
+            echo "web=${11}" >> "$GITHUB_OUTPUT"
           }
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            emit true true true true true true true true true true
+            emit true true true true true true true true true true true
             exit 0
           fi
 
           if [[ "$EVENT_NAME" == "schedule" ]]; then
-            # Weekly cache refresh on main + default-branch SAST/actions scan
-            emit true true true false true true true false true true
+            # Weekly cache refresh on main + default-branch SAST/actions/web audit
+            emit true true true false true true true false true true true
             exit 0
           fi
 
           if [[ "$EVENT_NAME" == "pull_request" && "$HEAD_REF" == release-please--* ]]; then
             # Pre-release gate: full Rust (amd64 + arm64), all 4 container variants (amd64 + arm64)
-            # via cached host musl builds, plus HA integration validation.
-            emit true true true true true false false true false false
+            # via cached host musl builds, plus HA integration and web validation.
+            emit true true true true true false false true false false true
             exit 0
           fi
 
           if [[ "$EVENT_NAME" == "push" ]]; then
             if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == "0000000000000000000000000000000000000000" ]]; then
-              emit true true true false true true true false true true
+              emit true true true false true true true false true true true
               exit 0
             fi
             changed="$(git diff --name-only "${BEFORE_SHA}" HEAD)"
@@ -97,6 +99,7 @@ jobs:
             dockerfile=false
             docker=false
             python=false
+            web=false
             if grep -Eq '^((crates/[^/]+/)?Cargo\.toml$|Cargo\.lock$|\.cargo/|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
               rust=true
               docker=true
@@ -108,7 +111,10 @@ jobs:
             if grep -Eq '^(pyproject\.toml$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
               python=true
             fi
-            emit "$rust" "$rust" "$docker" false "$docker" "$dockerfile" "$python" false true true
+            if grep -Eq '^(web/|crates/quickwah/ui-dist/|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+              web=true
+            fi
+            emit "$rust" "$rust" "$docker" false "$docker" "$dockerfile" "$python" false true true "$web"
             exit 0
           fi
 
@@ -124,6 +130,7 @@ jobs:
           ha=false
           sast=false
           actions=false
+          web=false
 
           if grep -Eq '^(crates/|tests/fixtures/|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.config/nextest\.toml$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
             rust=true
@@ -154,7 +161,7 @@ jobs:
             ha=true
           fi
 
-          if grep -Eq '^(crates/|Dockerfile$|pyproject\.toml$|\.github/workflows/ci\.yaml$)|\.py$' <<< "$changed"; then
+          if grep -Eq '^(crates/|web/|Dockerfile$|pyproject\.toml$|\.github/workflows/ci\.yaml$)|\.py$' <<< "$changed"; then
             sast=true
           fi
 
@@ -162,7 +169,11 @@ jobs:
             actions=true
           fi
 
-          emit "$rust" "$rust_arm64" "$docker" "$docker_all_variants" "$docker_arm64" "$dockerfile" "$python" "$ha" "$sast" "$actions"
+          if grep -Eq '^(web/|crates/quickwah/ui-dist/|\.github/workflows/ci\.yaml$)' <<< "$changed"; then
+            web=true
+          fi
+
+          emit "$rust" "$rust_arm64" "$docker" "$docker_all_variants" "$docker_arm64" "$dockerfile" "$python" "$ha" "$sast" "$actions" "$web"
 
       - name: Scan secrets
         if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
@@ -605,6 +616,51 @@ jobs:
         if: github.event_name != 'push' && github.event_name != 'schedule' && needs.preflight.outputs.ha == 'true'
         run: pytest -v tests/ha
 
+  web:
+    name: Validate [ts / svelte]
+    needs: preflight
+    if: needs.preflight.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        run: npm --prefix web ci --ignore-scripts
+      - name: Audit runtime dependencies
+        run: npm --prefix web audit --omit=dev
+      - name: Audit build dependencies
+        run: npm --prefix web audit --audit-level=high
+      - name: Check formatting
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        run: npm --prefix web run fmt:check
+      - name: Lint TypeScript & Svelte
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        run: npm --prefix web run lint
+      - name: Type-check & Svelte diagnostics
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        run: npm --prefix web run check
+      - name: Reject raw HTML XSS sinks
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        run: "! grep -rn '{@html' web/src/"
+      - name: Verify embedded ui-dist bundle matches source
+        if: github.event_name != 'push' && github.event_name != 'schedule'
+        run: |
+          set -euo pipefail
+          npm --prefix web run build
+          git diff --exit-code crates/quickwah/ui-dist
+          test -z "$(git status --porcelain crates/quickwah/ui-dist)"
+
   opengrep:
     name: Opengrep
     needs: preflight
@@ -632,8 +688,10 @@ jobs:
           rm -f "${RUNNER_TEMP}/opengrep-rules/rust/lang/security/unsafe-usage.yml"
       - name: Run Opengrep
         run: |
+          set -euo pipefail
           "${RUNNER_TEMP}/opengrep" scan \
             --force-color \
+            --exclude crates/quickwah/ui-dist \
             --config "${RUNNER_TEMP}/opengrep-rules/rust" \
             --config "${RUNNER_TEMP}/opengrep-rules/dockerfile" \
             --config "${RUNNER_TEMP}/opengrep-rules/python" \
@@ -641,8 +699,23 @@ jobs:
             crates Dockerfile custom_components scripts
           jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
             "${RUNNER_TEMP}/opengrep-raw.sarif" > "${RUNNER_TEMP}/opengrep.sarif"
+          # Run TS/JS rules only on web source so JS regex rules do not misfire on Rust/Python
+          # and minified crates/quickwah/ui-dist assets are not scanned.
+          "${RUNNER_TEMP}/opengrep" scan \
+            --force-color \
+            --config "${RUNNER_TEMP}/opengrep-rules/typescript" \
+            --config "${RUNNER_TEMP}/opengrep-rules/javascript" \
+            --sarif-output "${RUNNER_TEMP}/opengrep-web-raw.sarif" \
+            web/src web/vite.config.ts
+          jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
+            "${RUNNER_TEMP}/opengrep-web-raw.sarif" > "${RUNNER_TEMP}/opengrep-web.sarif"
       - name: Upload SARIF
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           sarif_file: ${{ runner.temp }}/opengrep.sarif
           category: opengrep
+      - name: Upload SARIF [web]
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          sarif_file: ${{ runner.temp }}/opengrep-web.sarif
+          category: opengrep-web

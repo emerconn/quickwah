@@ -1,219 +1,230 @@
 <script lang="ts">
-  import { fmtMs, makeWavDataUrl } from '../lib/format';
-  import type { TtsTurnTrace } from '../lib/types';
+import { fmtMs, makeWavDataUrl } from '../lib/format';
+import type { TtsTurnTrace } from '../lib/types';
 
-  interface Props {
-    tts: TtsTurnTrace | null;
-    wavBase64: string | null | undefined;
-    likelyHaCached?: boolean;
-    onLoadSample: () => void;
-    onOpenSandbox: () => void;
+interface Props {
+  tts: TtsTurnTrace | null;
+  wavBase64: string | null | undefined;
+  likelyHaCached?: boolean;
+  onLoadSample: () => void;
+  onOpenSandbox: () => void;
+}
+
+let { tts, wavBase64, likelyHaCached = false, onLoadSample, onOpenSandbox }: Props = $props();
+
+let selectedWordIdx = $state(0);
+let playProgress = $state(0);
+let audioEl: HTMLAudioElement | undefined = $state();
+let timbreCanvas: HTMLCanvasElement | undefined = $state();
+let prosodyCanvas: HTMLCanvasElement | undefined = $state();
+let prosodyStackCanvas: HTMLCanvasElement | undefined = $state();
+
+let wavUrl = $derived(wavBase64 ? makeWavDataUrl(wavBase64) : null);
+
+$effect(() => {
+  if (!tts || selectedWordIdx >= tts.g2p_words.length) {
+    selectedWordIdx = 0;
   }
+});
 
-  let { tts, wavBase64, likelyHaCached = false, onLoadSample, onOpenSandbox }: Props = $props();
+let selectedWord = $derived(tts?.g2p_words[selectedWordIdx] ?? null);
 
-  let selectedWordIdx = $state(0);
-  let playProgress = $state(0);
-  let audioEl: HTMLAudioElement | undefined = $state();
-  let timbreCanvas: HTMLCanvasElement | undefined = $state();
-  let prosodyCanvas: HTMLCanvasElement | undefined = $state();
-  let prosodyStackCanvas: HTMLCanvasElement | undefined = $state();
+function stageBadgeClass(stage: string): string {
+  const s = stage.toLowerCase();
+  if (s.includes('norm')) return 'st-norm';
+  if (s.includes('hetero') || s.includes('pos')) return 'st-pos';
+  if (s.includes('cmu')) return 'st-cmu';
+  if (s.includes('bart') || s.includes('oov')) return 'st-bart';
+  if (s.includes('punct')) return 'st-punct';
+  return 'st-lex';
+}
 
-  let wavUrl = $derived(wavBase64 ? makeWavDataUrl(wavBase64) : null);
+function stageLabel(stage: string): string {
+  const s = stage.toLowerCase();
+  if (s.includes('norm')) return 'Text Norm';
+  if (s.includes('hetero') || s.includes('pos')) return 'POS Heteronym';
+  if (s.includes('cmu')) return 'CMUdict';
+  if (s.includes('bart') || s.includes('oov')) return '0.75M BART OOV';
+  if (s.includes('punct')) return 'Punctuation';
+  return 'Misaki Lexicon';
+}
 
-  $effect(() => {
-    if (!tts || selectedWordIdx >= tts.g2p_words.length) {
-      selectedWordIdx = 0;
-    }
-  });
+function drawStyleVector(
+  canvas: HTMLCanvasElement,
+  values: number[],
+  colorPos: string,
+  colorNeg: string,
+) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = canvas.clientWidth || 320;
+  const h = canvas.clientHeight || 44;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  ctx.scale(dpr, dpr);
 
-  let selectedWord = $derived(tts?.g2p_words[selectedWordIdx] ?? null);
+  ctx.fillStyle = '#080c12';
+  ctx.fillRect(0, 0, w, h);
 
-  function stageBadgeClass(stage: string): string {
-    const s = stage.toLowerCase();
-    if (s.includes('norm')) return 'st-norm';
-    if (s.includes('hetero') || s.includes('pos')) return 'st-pos';
-    if (s.includes('cmu')) return 'st-cmu';
-    if (s.includes('bart') || s.includes('oov')) return 'st-bart';
-    if (s.includes('punct')) return 'st-punct';
-    return 'st-lex';
+  const n = Math.max(1, values.length);
+  const maxAbs = Math.max(0.1, ...values.map((v) => Math.abs(v)));
+  const step = w / n;
+
+  ctx.strokeStyle = 'rgba(148,163,184,0.16)';
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2);
+  ctx.lineTo(w, h / 2);
+  ctx.stroke();
+
+  for (let i = 0; i < n; i++) {
+    const v = values[i] / maxAbs;
+    const barH = Math.abs(v) * (h * 0.44);
+    ctx.fillStyle = v >= 0 ? colorPos : colorNeg;
+    const y = v >= 0 ? h / 2 - barH : h / 2;
+    ctx.fillRect(i * step, y, Math.max(1.2, step - 0.5), Math.max(1, barH));
   }
+}
 
-  function stageLabel(stage: string): string {
-    const s = stage.toLowerCase();
-    if (s.includes('norm')) return 'Text Norm';
-    if (s.includes('hetero') || s.includes('pos')) return 'POS Heteronym';
-    if (s.includes('cmu')) return 'CMUdict';
-    if (s.includes('bart') || s.includes('oov')) return '0.75M BART OOV';
-    if (s.includes('punct')) return 'Punctuation';
-    return 'Misaki Lexicon';
-  }
+$effect(() => {
+  if (!tts) return;
+  if (timbreCanvas)
+    drawStyleVector(timbreCanvas, tts.style_vector.timbre_128, '#a78bfa', '#6366f1');
+  if (prosodyCanvas)
+    drawStyleVector(prosodyCanvas, tts.style_vector.prosody_128, '#34d399', '#06b6d4');
+});
 
-  function drawStyleVector(canvas: HTMLCanvasElement, values: number[], colorPos: string, colorNeg: string) {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = canvas.clientWidth || 320;
-    const h = canvas.clientHeight || 44;
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    ctx.scale(dpr, dpr);
+$effect(() => {
+  if (!tts || !prosodyStackCanvas) return;
+  const ctx = prosodyStackCanvas.getContext('2d');
+  if (!ctx) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = prosodyStackCanvas.clientWidth || 860;
+  const h = prosodyStackCanvas.clientHeight || 210;
+  prosodyStackCanvas.width = Math.round(w * dpr);
+  prosodyStackCanvas.height = Math.round(h * dpr);
+  ctx.scale(dpr, dpr);
 
-    ctx.fillStyle = '#080c12';
-    ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#080c12';
+  ctx.fillRect(0, 0, w, h);
 
-    const n = Math.max(1, values.length);
-    const maxAbs = Math.max(0.1, ...values.map((v) => Math.abs(v)));
-    const step = w / n;
-
-    ctx.strokeStyle = 'rgba(148,163,184,0.16)';
+  const laneH = h / 3;
+  // Lane dividers
+  ctx.strokeStyle = 'rgba(148,163,184,0.16)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 3; i++) {
     ctx.beginPath();
-    ctx.moveTo(0, h / 2);
-    ctx.lineTo(w, h / 2);
+    ctx.moveTo(0, Math.round(i * laneH) + 0.5);
+    ctx.lineTo(w, Math.round(i * laneH) + 0.5);
     ctx.stroke();
-
-    for (let i = 0; i < n; i++) {
-      const v = values[i] / maxAbs;
-      const barH = Math.abs(v) * (h * 0.44);
-      ctx.fillStyle = v >= 0 ? colorPos : colorNeg;
-      const y = v >= 0 ? h / 2 - barH : h / 2;
-      ctx.fillRect(i * step, y, Math.max(1.2, step - 0.5), Math.max(1, barH));
-    }
   }
 
-  $effect(() => {
-    if (!tts) return;
-    if (timbreCanvas) drawStyleVector(timbreCanvas, tts.style_vector.timbre_128, '#a78bfa', '#6366f1');
-    if (prosodyCanvas) drawStyleVector(prosodyCanvas, tts.style_vector.prosody_128, '#34d399', '#06b6d4');
-  });
-
-  $effect(() => {
-    if (!tts || !prosodyStackCanvas) return;
-    const ctx = prosodyStackCanvas.getContext('2d');
-    if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = prosodyStackCanvas.clientWidth || 860;
-    const h = prosodyStackCanvas.clientHeight || 210;
-    prosodyStackCanvas.width = Math.round(w * dpr);
-    prosodyStackCanvas.height = Math.round(h * dpr);
-    ctx.scale(dpr, dpr);
-
-    ctx.fillStyle = '#080c12';
-    ctx.fillRect(0, 0, w, h);
-
-    const laneH = h / 3;
-    // Lane dividers
-    ctx.strokeStyle = 'rgba(148,163,184,0.16)';
-    ctx.lineWidth = 1;
-    for (let i = 1; i < 3; i++) {
-      ctx.beginPath();
-      ctx.moveTo(0, Math.round(i * laneH) + 0.5);
-      ctx.lineTo(w, Math.round(i * laneH) + 0.5);
-      ctx.stroke();
-    }
-
-    // Lane 1: 80 Hz F0 Pitch Contour (Hz)
-    const f0 = tts.f0_curve_hz;
-    if (f0.length > 1) {
-      const voiced = f0.filter((v) => v > 1);
-      const minHz = voiced.length ? Math.min(...voiced) * 0.85 : 60;
-      const maxHz = voiced.length ? Math.max(...voiced) * 1.1 : 320;
-      const span = Math.max(10, maxHz - minHz);
-      ctx.strokeStyle = '#a78bfa';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      let drawing = false;
-      for (let i = 0; i < f0.length; i++) {
-        const val = f0[i];
-        const x = (i / (f0.length - 1)) * w;
-        if (val <= 1) {
-          drawing = false;
-          continue;
-        }
-        const y = laneH - 8 - ((val - minHz) / span) * (laneH - 18);
-        if (!drawing) {
-          ctx.moveTo(x, y);
-          drawing = true;
-        } else {
-          ctx.lineTo(x, y);
-        }
+  // Lane 1: 80 Hz F0 Pitch Contour (Hz)
+  const f0 = tts.f0_curve_hz;
+  if (f0.length > 1) {
+    const voiced = f0.filter((v) => v > 1);
+    const minHz = voiced.length ? Math.min(...voiced) * 0.85 : 60;
+    const maxHz = voiced.length ? Math.max(...voiced) * 1.1 : 320;
+    const span = Math.max(10, maxHz - minHz);
+    ctx.strokeStyle = '#a78bfa';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let drawing = false;
+    for (let i = 0; i < f0.length; i++) {
+      const val = f0[i];
+      const x = (i / (f0.length - 1)) * w;
+      if (val <= 1) {
+        drawing = false;
+        continue;
       }
-      ctx.stroke();
-
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '10px ui-monospace, monospace';
-      ctx.fillText(`F0 PITCH (80 Hz) · ${Math.round(minHz)}–${Math.round(maxHz)} Hz`, 8, 13);
-    }
-
-    // Lane 2: Energy (N) Curve
-    const en = tts.energy_curve;
-    if (en.length > 1) {
-      const maxE = Math.max(0.1, ...en);
-      ctx.fillStyle = 'rgba(52, 211, 153, 0.22)';
-      ctx.strokeStyle = '#34d399';
-      ctx.lineWidth = 1.7;
-      ctx.beginPath();
-      const baseY = laneH * 2 - 6;
-      ctx.moveTo(0, baseY);
-      for (let i = 0; i < en.length; i++) {
-        const x = (i / (en.length - 1)) * w;
-        const y = baseY - (Math.max(0, en[i]) / maxE) * (laneH - 18);
+      const y = laneH - 8 - ((val - minHz) / span) * (laneH - 18);
+      if (!drawing) {
+        ctx.moveTo(x, y);
+        drawing = true;
+      } else {
         ctx.lineTo(x, y);
       }
-      ctx.lineTo(w, baseY);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '10px ui-monospace, monospace';
-      ctx.fillText('ENERGY (N) ENVELOPE (80 Hz)', 8, laneH + 13);
     }
+    ctx.stroke();
 
-    // Lane 3: 24 kHz ISTFT Output Waveform
-    const peaks = tts.waveform_peaks;
-    const midY = laneH * 2.5;
-    if (peaks.length > 0) {
-      const step = w / peaks.length;
-      ctx.fillStyle = '#c4b5fd';
-      for (let i = 0; i < peaks.length; i++) {
-        const amp = Math.min(1, Math.abs(peaks[i]));
-        const bh = Math.max(1.5, amp * (laneH * 0.72));
-        ctx.fillRect(i * step, midY - bh / 2, Math.max(1.2, step - 0.6), bh);
-      }
-      ctx.fillStyle = '#94a3b8';
-      ctx.font = '10px ui-monospace, monospace';
-      ctx.fillText(`24 kHz ISTFT WAVEFORM (${(tts.audio_duration_ms / 1000).toFixed(2)}s)`, 8, laneH * 2 + 13);
-    }
-
-    // Playhead cursor
-    if (playProgress > 0 && playProgress <= 1) {
-      const px = playProgress * w;
-      ctx.strokeStyle = '#f59e0b';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(px, 0);
-      ctx.lineTo(px, h);
-      ctx.stroke();
-    }
-  });
-
-  function onTimeUpdate() {
-    if (!audioEl || !audioEl.duration || Number.isNaN(audioEl.duration)) return;
-    playProgress = audioEl.currentTime / audioEl.duration;
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '10px ui-monospace, monospace';
+    ctx.fillText(`F0 PITCH (80 Hz) · ${Math.round(minHz)}–${Math.round(maxHz)} Hz`, 8, 13);
   }
 
-  function scrubCanvas(ev: MouseEvent) {
-    if (!prosodyStackCanvas || !audioEl || !audioEl.duration) return;
-    const rect = prosodyStackCanvas.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-    audioEl.currentTime = ratio * audioEl.duration;
-    playProgress = ratio;
+  // Lane 2: Energy (N) Curve
+  const en = tts.energy_curve;
+  if (en.length > 1) {
+    const maxE = Math.max(0.1, ...en);
+    ctx.fillStyle = 'rgba(52, 211, 153, 0.22)';
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    const baseY = laneH * 2 - 6;
+    ctx.moveTo(0, baseY);
+    for (let i = 0; i < en.length; i++) {
+      const x = (i / (en.length - 1)) * w;
+      const y = baseY - (Math.max(0, en[i]) / maxE) * (laneH - 18);
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(w, baseY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '10px ui-monospace, monospace';
+    ctx.fillText('ENERGY (N) ENVELOPE (80 Hz)', 8, laneH + 13);
   }
 
-  let totalFrames = $derived(
-    Math.max(1, tts?.tokens.reduce((acc, t) => acc + Math.max(1, t.duration_frames), 0) ?? 1),
-  );
+  // Lane 3: 24 kHz ISTFT Output Waveform
+  const peaks = tts.waveform_peaks;
+  const midY = laneH * 2.5;
+  if (peaks.length > 0) {
+    const step = w / peaks.length;
+    ctx.fillStyle = '#c4b5fd';
+    for (let i = 0; i < peaks.length; i++) {
+      const amp = Math.min(1, Math.abs(peaks[i]));
+      const bh = Math.max(1.5, amp * (laneH * 0.72));
+      ctx.fillRect(i * step, midY - bh / 2, Math.max(1.2, step - 0.6), bh);
+    }
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '10px ui-monospace, monospace';
+    ctx.fillText(
+      `24 kHz ISTFT WAVEFORM (${(tts.audio_duration_ms / 1000).toFixed(2)}s)`,
+      8,
+      laneH * 2 + 13,
+    );
+  }
+
+  // Playhead cursor
+  if (playProgress > 0 && playProgress <= 1) {
+    const px = playProgress * w;
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+  }
+});
+
+function onTimeUpdate() {
+  if (!audioEl?.duration || Number.isNaN(audioEl.duration)) return;
+  playProgress = audioEl.currentTime / audioEl.duration;
+}
+
+function scrubCanvas(ev: MouseEvent) {
+  if (!prosodyStackCanvas || !audioEl?.duration) return;
+  const rect = prosodyStackCanvas.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+  audioEl.currentTime = ratio * audioEl.duration;
+  playProgress = ratio;
+}
+
+let totalFrames = $derived(
+  Math.max(1, tts?.tokens.reduce((acc, t) => acc + Math.max(1, t.duration_frames), 0) ?? 1),
+);
 </script>
 
 {#if !tts}

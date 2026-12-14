@@ -1,189 +1,198 @@
 <script lang="ts">
-  import { runSandboxAgent, runSandboxPipeline, runSandboxStt, runSandboxTts } from '../lib/api';
-  import { float32ToPcm16Base64, generateSpeechBandTone, makeWavDataUrl, resampleLinear } from '../lib/format';
-  import type { PipelineTurnRecord, TabId, UiStateResponse } from '../lib/types';
+import { runSandboxAgent, runSandboxPipeline, runSandboxStt, runSandboxTts } from '../lib/api';
+import {
+  float32ToPcm16Base64,
+  generateSpeechBandTone,
+  makeWavDataUrl,
+  resampleLinear,
+} from '../lib/format';
+import type { PipelineTurnRecord, TabId, UiStateResponse } from '../lib/types';
 
-  interface Props {
-    uiState: UiStateResponse | null;
-    onTurnResult: (turn: PipelineTurnRecord, jumpTab?: TabId) => void;
-    onLoadSample: () => void;
+interface Props {
+  uiState: UiStateResponse | null;
+  onTurnResult: (turn: PipelineTurnRecord, jumpTab?: TabId) => void;
+  onLoadSample: () => void;
+}
+
+let { uiState, onTurnResult, onLoadSample }: Props = $props();
+
+const PRESETS = [
+  'Turn off the kitchen pendant lights',
+  'Set the living room thermostat to 71 degrees',
+  'Dim the bedroom lamp to 35 percent',
+  'Is the garage door closed?',
+];
+
+let prompt = $state(PRESETS[0]);
+let depth = $state(12);
+let useDemoTools = $state(true);
+let ttsText = $state('Turned off the kitchen pendant lights and set the thermostat to 71 degrees.');
+let voice = $state('Eleanor');
+let speed = $state(1.0);
+let language = $state('en');
+
+let busy = $state<string | null>(null);
+let errorMsg = $state<string | null>(null);
+let lastWavUrl = $state<string | null>(null);
+
+// Mic recording state (Web Audio API resampled to 16 kHz mono s16le)
+let recording = $state(false);
+let audioCtx: AudioContext | null = null;
+let mediaStream: MediaStream | null = null;
+let recordedChunks: Float32Array[] = [];
+let recordedPcmBase64 = $state<string | null>(null);
+let recordedInfo = $state<string>('No audio loaded (click Record, drop WAV, or use Test Tone)');
+
+let availableVoices = $derived(
+  uiState?.models.tts.voices.length
+    ? uiState.models.tts.voices
+    : ['Eleanor', 'Martha', 'Serena', 'Otis'],
+);
+
+$effect(() => {
+  if (uiState?.models.tts.default_voice && !availableVoices.includes(voice)) {
+    voice = uiState.models.tts.default_voice;
+  }
+});
+
+async function toggleMic() {
+  errorMsg = null;
+  if (recording) {
+    recording = false;
+    for (const t of mediaStream?.getTracks() ?? []) {
+      t.stop();
+    }
+    const srcRate = audioCtx?.sampleRate ?? 48000;
+    await audioCtx?.close();
+    audioCtx = null;
+    mediaStream = null;
+    const totalLen = recordedChunks.reduce((a, b) => a + b.length, 0);
+    const merged = new Float32Array(totalLen);
+    let off = 0;
+    for (const c of recordedChunks) {
+      merged.set(c, off);
+      off += c.length;
+    }
+    const resampled = resampleLinear(merged, srcRate, 16000);
+    recordedPcmBase64 = float32ToPcm16Base64(resampled);
+    recordedInfo = `Mic captured: ${(resampled.length / 16000).toFixed(2)}s @ 16 kHz s16le`;
+    return;
   }
 
-  let { uiState, onTurnResult, onLoadSample }: Props = $props();
-
-  const PRESETS = [
-    'Turn off the kitchen pendant lights',
-    'Set the living room thermostat to 71 degrees',
-    'Dim the bedroom lamp to 35 percent',
-    'Is the garage door closed?',
-  ];
-
-  let prompt = $state(PRESETS[0]);
-  let depth = $state(12);
-  let useDemoTools = $state(true);
-  let ttsText = $state('Turned off the kitchen pendant lights and set the thermostat to 71 degrees.');
-  let voice = $state('Eleanor');
-  let speed = $state(1.0);
-  let language = $state('en');
-
-  let busy = $state<string | null>(null);
-  let errorMsg = $state<string | null>(null);
-  let lastWavUrl = $state<string | null>(null);
-
-  // Mic recording state (Web Audio API resampled to 16 kHz mono s16le)
-  let recording = $state(false);
-  let audioCtx: AudioContext | null = null;
-  let mediaStream: MediaStream | null = null;
-  let recordedChunks: Float32Array[] = [];
-  let recordedPcmBase64 = $state<string | null>(null);
-  let recordedInfo = $state<string>('No audio loaded (click Record, drop WAV, or use Test Tone)');
-
-  let availableVoices = $derived(
-    uiState?.models.tts.voices.length ? uiState.models.tts.voices : ['Eleanor', 'Martha', 'Serena', 'Otis'],
-  );
-
-  $effect(() => {
-    if (uiState?.models.tts.default_voice && !availableVoices.includes(voice)) {
-      voice = uiState.models.tts.default_voice;
-    }
-  });
-
-  async function toggleMic() {
-    errorMsg = null;
-    if (recording) {
-      recording = false;
-      mediaStream?.getTracks().forEach((t) => t.stop());
-      const srcRate = audioCtx?.sampleRate ?? 48000;
-      await audioCtx?.close();
-      audioCtx = null;
-      mediaStream = null;
-      const totalLen = recordedChunks.reduce((a, b) => a + b.length, 0);
-      const merged = new Float32Array(totalLen);
-      let off = 0;
-      for (const c of recordedChunks) {
-        merged.set(c, off);
-        off += c.length;
-      }
-      const resampled = resampleLinear(merged, srcRate, 16000);
-      recordedPcmBase64 = float32ToPcm16Base64(resampled);
-      recordedInfo = `Mic captured: ${(resampled.length / 16000).toFixed(2)}s @ 16 kHz s16le`;
-      return;
-    }
-
-    try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      audioCtx = new AudioContext();
-      const src = audioCtx.createMediaStreamSource(mediaStream);
-      const proc = audioCtx.createScriptProcessor(4096, 1, 1);
-      recordedChunks = [];
-      proc.onaudioprocess = (ev) => {
-        if (!recording) return;
-        recordedChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-      };
-      src.connect(proc);
-      proc.connect(audioCtx.destination);
-      recording = true;
-      recordedInfo = 'Recording microphone… click Stop when done';
-    } catch (err) {
-      errorMsg = `Microphone unavailable: ${err instanceof Error ? err.message : String(err)}`;
-    }
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new AudioContext();
+    const src = audioCtx.createMediaStreamSource(mediaStream);
+    const proc = audioCtx.createScriptProcessor(4096, 1, 1);
+    recordedChunks = [];
+    proc.onaudioprocess = (ev) => {
+      if (!recording) return;
+      recordedChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+    };
+    src.connect(proc);
+    proc.connect(audioCtx.destination);
+    recording = true;
+    recordedInfo = 'Recording microphone… click Stop when done';
+  } catch (err) {
+    errorMsg = `Microphone unavailable: ${err instanceof Error ? err.message : String(err)}`;
   }
+}
 
-  async function handleWavFile(ev: Event) {
-    errorMsg = null;
-    const input = ev.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    if (!file) return;
-    try {
-      const buf = await file.arrayBuffer();
-      const decCtx = new AudioContext();
-      const decoded = await decCtx.decodeAudioData(buf);
-      await decCtx.close();
-      const mono = decoded.getChannelData(0);
-      const resampled = resampleLinear(mono, decoded.sampleRate, 16000);
-      recordedPcmBase64 = float32ToPcm16Base64(resampled);
-      recordedInfo = `WAV loaded: ${file.name} (${(resampled.length / 16000).toFixed(2)}s @ 16 kHz)`;
-    } catch (err) {
-      errorMsg = `Failed to decode audio file: ${err instanceof Error ? err.message : String(err)}`;
-    }
+async function handleWavFile(ev: Event) {
+  errorMsg = null;
+  const input = ev.currentTarget as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    const decCtx = new AudioContext();
+    const decoded = await decCtx.decodeAudioData(buf);
+    await decCtx.close();
+    const mono = decoded.getChannelData(0);
+    const resampled = resampleLinear(mono, decoded.sampleRate, 16000);
+    recordedPcmBase64 = float32ToPcm16Base64(resampled);
+    recordedInfo = `WAV loaded: ${file.name} (${(resampled.length / 16000).toFixed(2)}s @ 16 kHz)`;
+  } catch (err) {
+    errorMsg = `Failed to decode audio file: ${err instanceof Error ? err.message : String(err)}`;
   }
+}
 
-  function loadTestTone() {
-    const tone = generateSpeechBandTone(1.6, 16000);
-    recordedPcmBase64 = float32ToPcm16Base64(tone);
-    recordedInfo = 'Synthetic speech-band test tone (1.60s @ 16 kHz s16le)';
-  }
+function loadTestTone() {
+  const tone = generateSpeechBandTone(1.6, 16000);
+  recordedPcmBase64 = float32ToPcm16Base64(tone);
+  recordedInfo = 'Synthetic speech-band test tone (1.60s @ 16 kHz s16le)';
+}
 
-  async function submitStt() {
-    errorMsg = null;
-    if (!recordedPcmBase64) loadTestTone();
-    if (!recordedPcmBase64) return;
-    busy = 'stt';
-    try {
-      const res = await runSandboxStt({
-        pcm16_base64: recordedPcmBase64,
-        sample_rate: 16000,
-        language,
-        label: recordedInfo,
-      });
-      onTurnResult(res.turn, 'stt');
-    } catch (err) {
-      errorMsg = `STT Sandbox failed: ${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-      busy = null;
-    }
+async function submitStt() {
+  errorMsg = null;
+  if (!recordedPcmBase64) loadTestTone();
+  if (!recordedPcmBase64) return;
+  busy = 'stt';
+  try {
+    const res = await runSandboxStt({
+      pcm16_base64: recordedPcmBase64,
+      sample_rate: 16000,
+      language,
+      label: recordedInfo,
+    });
+    onTurnResult(res.turn, 'stt');
+  } catch (err) {
+    errorMsg = `STT Sandbox failed: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    busy = null;
   }
+}
 
-  async function submitAgent() {
-    errorMsg = null;
-    busy = 'agent';
-    try {
-      const res = await runSandboxAgent({ prompt, depth, use_demo_tools: useDemoTools });
-      onTurnResult(res.turn, 'agent');
-    } catch (err) {
-      errorMsg = `Agent Sandbox failed: ${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-      busy = null;
-    }
+async function submitAgent() {
+  errorMsg = null;
+  busy = 'agent';
+  try {
+    const res = await runSandboxAgent({ prompt, depth, use_demo_tools: useDemoTools });
+    onTurnResult(res.turn, 'agent');
+  } catch (err) {
+    errorMsg = `Agent Sandbox failed: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    busy = null;
   }
+}
 
-  async function submitTts() {
-    errorMsg = null;
-    busy = 'tts';
-    try {
-      const res = await runSandboxTts({ text: ttsText, voice, speed });
-      const wav = res.wav_base64 ?? res.turn.wav_base64;
-      if (wav) lastWavUrl = makeWavDataUrl(wav);
-      onTurnResult({ ...res.turn, wav_base64: wav }, 'tts');
-    } catch (err) {
-      errorMsg = `TTS Sandbox failed: ${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-      busy = null;
-    }
+async function submitTts() {
+  errorMsg = null;
+  busy = 'tts';
+  try {
+    const res = await runSandboxTts({ text: ttsText, voice, speed });
+    const wav = res.wav_base64 ?? res.turn.wav_base64;
+    if (wav) lastWavUrl = makeWavDataUrl(wav);
+    onTurnResult({ ...res.turn, wav_base64: wav }, 'tts');
+  } catch (err) {
+    errorMsg = `TTS Sandbox failed: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    busy = null;
   }
+}
 
-  async function submitPipeline() {
-    errorMsg = null;
-    busy = 'pipeline';
-    try {
-      const res = await runSandboxPipeline({
-        pcm16_base64: recordedPcmBase64 ?? undefined,
-        sample_rate: 16000,
-        text: prompt,
-        depth,
-        voice,
-        speed,
-        use_demo_tools: useDemoTools,
-      });
-      const wav = res.wav_base64 ?? res.turn.wav_base64;
-      if (wav) lastWavUrl = makeWavDataUrl(wav);
-      onTurnResult({ ...res.turn, wav_base64: wav }, 'overview');
-    } catch (err) {
-      errorMsg = `Full Pipeline Dry-Run failed: ${err instanceof Error ? err.message : String(err)}`;
-    } finally {
-      busy = null;
-    }
+async function submitPipeline() {
+  errorMsg = null;
+  busy = 'pipeline';
+  try {
+    const res = await runSandboxPipeline({
+      pcm16_base64: recordedPcmBase64 ?? undefined,
+      sample_rate: 16000,
+      text: prompt,
+      depth,
+      voice,
+      speed,
+      use_demo_tools: useDemoTools,
+    });
+    const wav = res.wav_base64 ?? res.turn.wav_base64;
+    if (wav) lastWavUrl = makeWavDataUrl(wav);
+    onTurnResult({ ...res.turn, wav_base64: wav }, 'overview');
+  } catch (err) {
+    errorMsg = `Full Pipeline Dry-Run failed: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    busy = null;
   }
+}
 </script>
 
 <section class="panel sandbox-panel">
