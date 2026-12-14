@@ -33,6 +33,7 @@ Deploy everything in one **All-in-One** container (`ghcr.io/emerconn/quickwah`, 
 
 - [Installation](installation.md) — Deploy with Docker Compose, Docker CLI, Kubernetes, or build from source, and install the Home Assistant integration.
 - [Usage & Configuration](usage.md) — Connect to Home Assistant, choose voices/languages, and tune environment variables.
+- [Web UI](web-ui.md) — Built-in all-in-one profiler, pipeline X-Ray views, `.cact` explorer, and safe dry-run sandbox.
 - [Home Assistant Integration](ha-llm-api.md) — Compact `Quickwah` LLM API tools, setup wizard, and built-in updates.
 - [Benchmarks](benchmarks.md) — Full NAS (Celeron J4125) and Desktop (Ryzen 9 5950X) latency, CPU, and memory benchmarks.
 - [Development](development.md) — Architecture, workspace crate layout, testing helpers, and roadmap.

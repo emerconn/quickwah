@@ -54,7 +54,7 @@ services:
     read_only: true
     ports:
       - "127.0.0.1:10300:10300" # Speech-to-Text (Wyoming)
-      - "127.0.0.1:8080:8080"   # Conversation Agent
+      - "127.0.0.1:8080:8080"   # Conversation Agent & Web UI
       - "127.0.0.1:10200:10200" # Text-to-Speech (Wyoming)
     environment:
       QUICKWAH_STT_LANGUAGE: en
@@ -72,12 +72,30 @@ services:
 2. Go to **Settings → Devices & services → + Add integration → Quickwah**.
 3. Follow the 3-step setup wizard—connect the agent, confirm Wyoming STT & TTS, and create your Assist voice pipeline.
 
+## Built-in Web UI (All-in-One)
+
+Open **`http://<host>:8080/`** to inspect Quickwah in real time. The Web UI is compiled from **Svelte 5** with zero external network assets and embedded via `include_bytes!` **exclusively in the `quickwah` all-in-one binary**—standalone `quickwah-stt`, `quickwah-agent`, and `quickwah-tts` binaries remain completely UI-free.
+
+- **Zero overhead when idle:** Detailed tensor and logit tracing only runs while a browser is attached via SSE, capture is explicitly enabled, or a dry-run sandbox request is triggered.
+- **5 interactive views:**
+  1. **Live Turn Waterfall & Shared HA Cache** — End-to-end stage latency waterfall, 24-turn in-memory history, runtime SIMD/RSS telemetry, `HaRegistry` counts, STT keyword count, and `PrefixKvCache` hit rate.
+  2. **Whistle STT X-Ray** — Synchronized waveform + 80-bin Log-Mel spectrogram with 80 ms conv-stem markers, streaming partials, beam candidates, and Home Assistant `KeywordAutomaton` boosts.
+  3. **Needle 3 Agent X-Ray** — Hybrid HA shortlisting funnel, Prefix KV cache map, 20-layer `NEEDLE3_LADDER_ORDER` + Engram diagram with cold `mmap` savings, clickable grammar-masked token logits, and dual-signal confidence gauge.
+  4. **KittenTTS 2 X-Ray** — 4-stage espeak-free G2P word attribution, `[510, 256]` timbre/prosody style vector, time-aligned phoneme durations, 80 Hz F0 pitch & energy curves, and an in-browser 24 kHz WAV player.
+  5. **Inside `.cact` Quantization & Safe Dry-Run Sandbox** — Live 196-byte `.cact` header + 28 Lloyd-Max centroid explorer (`whistle.cact` / `needle3.cact`) plus interactive STT, Agent, TTS, and full-pipeline dry-run testing with zero Home Assistant side effects.
+
+> [!WARNING]
+> **Security & LAN Privacy:** In v1, the embedded Web UI is served **without authentication** on port `:8080` alongside `/v1/chat/completions`. Any unauthenticated LAN client that can reach `:8080` can view recent in-memory turn transcripts, shortlisted Home Assistant entity/area names, and live SSE telemetry, or invoke CPU-bound dry-run sandbox endpoints (`/api/ui/sandbox/*`). Standalone `quickwah-{stt,agent,tts}` binaries do not expose the UI, `QUICKWAH_HA_TOKEN` / `Authorization` headers are never exposed or logged, and sandbox runs never mutate Home Assistant devices. Keep `:8080` bound to `127.0.0.1` or behind a firewall/reverse proxy; planned auth, bind separation (`--no-ui` / `--ui-bind`), and redaction controls are tracked in [#293](https://github.com/emerconn/quickwah/issues/293).
+
+See the full [Web UI guide](https://emerconn.github.io/quickwah/web-ui.html) for endpoint details and walkthroughs.
+
 ## Documentation
 
 Full guides and technical specs live at **[emerconn.github.io/quickwah](https://emerconn.github.io/quickwah/)**:
 
 - [Installation](https://emerconn.github.io/quickwah/installation.html) — All-in-one or standalone containers via Docker Compose, Docker CLI, Kubernetes, or source.
 - [Usage & Configuration](https://emerconn.github.io/quickwah/usage.html) — Tuning languages, voices, model depth, and environment variables.
+- [Web UI](https://emerconn.github.io/quickwah/web-ui.html) — All-in-one real-time X-Ray profiler, `.cact` quantization explorer, and dry-run sandbox.
 - [Home Assistant Integration](https://emerconn.github.io/quickwah/ha-llm-api.html) — Compact local tool-calling API and pipeline details.
 - [Benchmarks](https://emerconn.github.io/quickwah/benchmarks.html) — Full latency, CPU, memory, and comparison benchmarks.
 - [Development & Specs](https://emerconn.github.io/quickwah/development.html) — Architecture, workspace layout, and specs for [Whistle STT](https://emerconn.github.io/quickwah/whistle-spec.html), [Needle 3 Agent](https://emerconn.github.io/quickwah/needle-spec.html), and [KittenTTS 2](https://emerconn.github.io/quickwah/tts-spec.html).
