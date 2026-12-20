@@ -7,7 +7,7 @@
 # =============================================================================
 # $BUILDPLATFORM avoids QEMU emulation in this arch-independent stage
 # nosemgrep
-FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS model-base
+FROM --platform=$BUILDPLATFORM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS model-base
 
 RUN apk add --no-cache ca-certificates curl
 
@@ -89,7 +89,7 @@ RUN set -eu; \
 # AVX flags) so binaries run on Celeron J4125 (no AVX) with runtime SIMD
 # dispatch.
 # =============================================================================
-FROM rust:1-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b AS builder-base
+FROM rust:1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder-base
 
 RUN apk add --no-cache musl-dev
 
